@@ -2806,11 +2806,25 @@ def wait_external_dc_done(
             # Manual intermediate review is a normal dependency wait. It must
             # neither approve DC nor discard the pending D5 attachment.
             unapprovable.add("done")
-        blockers = {
-            lane: statuses.get(lane)
-            for lane in need
-            if statuses.get(lane) in unapprovable
-        }
+        blockers = {}
+        for lane in need:
+            status = statuses.get(lane)
+            if status not in unapprovable:
+                continue
+            if status == "stopped" and not automatic:
+                state = read_state(run, lane=lane) or {}
+                hold = state.get("hold") if isinstance(state.get("hold"), dict) else {}
+                # A decision is first persisted as stopped, then the gate worker
+                # continues/refits. This intermediate state is not a user Stop.
+                changed = state and state.get("status") != "stopped"
+                resuming = (
+                    not state.get("stop_requested")
+                    and hold.get("decision") in DECIDE_ACTIONS
+                    and hold.get("decision") != "stop"
+                )
+                if changed or resuming:
+                    continue
+            blockers[lane] = status
         if blockers:
             runner.fail(
                 f"run{int(run):05d}: DC lane cannot reach approval while "

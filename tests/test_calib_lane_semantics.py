@@ -136,6 +136,36 @@ class LaneSemanticsTests(unittest.TestCase):
                 self.assertEqual(failed.exception.code, 1)
                 sleep.assert_not_called()
 
+    def test_wait_external_preserves_manual_decision_transition(self):
+        for action in ("continue", "refit", "resi-again"):
+            with self.subTest(action=action), \
+                 mock.patch.object(self.cd, "stop_requested", return_value=False), \
+                 mock.patch.object(self.cd, "read_state", return_value={
+                     "status": "stopped", "stop_requested": False,
+                     "hold": {"decision": action},
+                 }), \
+                 mock.patch.object(self.cd, "collect_lane_statuses", side_effect=[
+                     {"bcin": "stopped", "bcout": "approved"},
+                     {"bcin": "held", "bcout": "approved"},
+                     {"bcin": "approved", "bcout": "approved"},
+                 ]), \
+                 mock.patch.object(self.cd.time, "sleep") as sleep:
+                self.cd.wait_external_dc_done(12, {})
+                self.assertEqual(sleep.call_count, 2)
+
+    def test_wait_external_does_not_ignore_explicit_stop_decision(self):
+        with mock.patch.object(self.cd, "stop_requested", return_value=False), \
+             mock.patch.object(self.cd, "read_state", return_value={
+                 "status": "stopped", "stop_requested": False,
+                 "hold": {"decision": "stop"},
+             }), \
+             mock.patch.object(self.cd, "collect_lane_statuses",
+                               return_value={"bcin": "stopped", "bcout": "approved"}), \
+             mock.patch.object(self.cd.time, "sleep") as sleep:
+            with self.assertRaises(SystemExit):
+                self.cd.wait_external_dc_done(12, {})
+            sleep.assert_not_called()
+
     def test_wait_external_obeys_stop_before_approvals(self):
         with mock.patch.object(self.cd, "stop_requested", return_value=True), \
              mock.patch.object(self.cd, "collect_lane_statuses",
