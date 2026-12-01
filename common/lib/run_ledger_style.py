@@ -19,15 +19,16 @@ def color(name):
 #_____________________________________________________________________________
 def rules_for(sheet_id, headers, row_count=1000):
     rules = []
-    def add(column, predicate, shade):
+    def add(column, predicate, shade, *, mirror=None):
+        columns = [column] if mirror is None else [column, mirror]
         rules.append({'ranges': [{'sheetId': sheet_id, 'startRowIndex': 1, 'endRowIndex': row_count,
-                                 'startColumnIndex': column, 'endColumnIndex': column+1}],
+                                 'startColumnIndex': target, 'endColumnIndex': target+1} for target in columns],
                       'booleanRule': {'condition': {'type': 'CUSTOM_FORMULA', 'values': [
                           {'userEnteredValue': f'=AND(N("{MARKER}")=0,{predicate})'}]},
                           'format': {'backgroundColor': color(shade)}}})
     for header in STATUS_COLUMNS:
         column = headers.index(header)
-        cell = column_name(column)+'2'
+        cell = ('$' if header == '較正状態' else '')+column_name(column)+'2'
         for pattern, shade in [
             ('^(失敗|状態不整合)', 'red'),
             ('^(実行中|待機中)', 'blue'),
@@ -35,7 +36,8 @@ def rules_for(sheet_id, headers, row_count=1000):
             ('^(較正完了|対象範囲の承認済み|自動処理完了（承認不要）)', 'green'),
             ('^(未連携|工程別の記録あり)', 'gray'),
         ]:
-            add(column, f'REGEXMATCH(TO_TEXT({cell}),"{pattern}")', shade)
+            add(column, f'REGEXMATCH(TO_TEXT({cell}),"{pattern}")', shade,
+                mirror=headers.index('run_key') if header == '較正状態' else None)
     group_cell = column_name(headers.index('Hodoグループ'))+'2'
     add(headers.index('Hodoグループ'), f'LEN(TO_TEXT({group_cell}))>0', 'calibration')
     usage_cell = '$'+column_name(headers.index('用途'))+'2'

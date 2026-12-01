@@ -702,13 +702,21 @@ class UsageAndStyleTests(unittest.TestCase):
         from common.lib import run_ledger_style
         headers = list(reversed(HEADERS))
         rules = run_ledger_style.rules_for(5, headers)
-        allowed = set(run_ledger_style.STATUS_COLUMNS) | {'run番号', 'タイトル', 'Hodoグループ'}
+        allowed = set(run_ledger_style.STATUS_COLUMNS) | {'run_key', 'run番号', 'タイトル', 'Hodoグループ'}
         for rule in rules:
             self.assertTrue(run_ledger_style.owned(rule))
             for region in rule['ranges']:
                 self.assertIn(headers[region['startColumnIndex']], allowed)
                 self.assertEqual(1, region['startRowIndex'])
                 self.assertEqual(region['startColumnIndex']+1, region['endColumnIndex'])
+        status_rules = [rule for rule in rules
+                        if rule['ranges'][0]['startColumnIndex'] == headers.index('較正状態')]
+        key_rules = [rule for rule in rules if any(
+            region['startColumnIndex'] == headers.index('run_key') for region in rule['ranges'])]
+        self.assertEqual(status_rules, key_rules)
+        for rule in key_rules:
+            formula = rule['booleanRule']['condition']['values'][0]['userEnteredValue']
+            self.assertIn('$'+run_ledger_style.column_name(headers.index('較正状態'))+'2', formula)
         usage_rules = {header: [rule for rule in rules if rule['ranges'][0]['startColumnIndex'] == headers.index(header)]
                        for header in ('run番号', 'タイトル')}
         for run_rule, title_rule in zip(usage_rules['run番号'], usage_rules['タイトル']):
