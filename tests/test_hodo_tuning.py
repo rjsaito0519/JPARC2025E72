@@ -138,6 +138,60 @@ class HodoReviewTests(unittest.TestCase):
         self.assertEqual(["kvc-5-s-tdc"], list(stored))
         self.assertEqual(["K"], list(stored["kvc-5-s-tdc"]["tdc_fit"]))
 
+    def test_two_kvc_writes_refit_same_gate_and_preserve_saved_window(self):
+        state_path = self.app.base/"lanes/hodo/calib_dispatch_state.json"
+        state = {"status": "held", "index": 0, "finished": False,
+                 "hold": {"id": "hold-1", "source": "step_gate", "step": "hodo_hdprm", "rc": 0}}
+        web.write_json(state_path, state)
+
+        def current_gate():
+            current = web.read_json(state_path, {})
+            return state_path, current, current["hold"]
+
+        self.app.gate = current_gate
+        replay_calls = []
+
+        def request_refit(command, run, *, hold_id, background_resume):
+            replay_calls.append((command, run, hold_id, background_resume))
+            return True, "accepted"
+
+        def finish_retry(hold_id):
+            current = web.read_json(state_path, {})
+            current.update(status="held", finished=False)
+            current["hold"] = {"id": hold_id, "source": "step_gate", "step": "hodo_hdprm", "rc": 0}
+            web.write_json(state_path, current)
+
+        with patch("common.lib.calib_ops.run_dispatch", side_effect=request_refit), \
+             patch.object(web.calib_lanes, "process_status", return_value="alive"), \
+             patch.object(web.calib_lanes, "heartbeat_status", return_value="active"):
+            for current_hold, next_hold in (("hold-1", "hold-2"), ("hold-2", "hold-3")):
+                preview = self.app.fit(self.request(settings=self.settings))
+                staged = self.app.stage(self.request(receipt=preview["receipt"]))
+                written = self.app.write(self.request(revision=staged["revision"], hold_id=current_hold))
+                self.assertEqual("running", written["job"]["status"])
+                self.assertEqual("launching", written["job"]["phase"])
+
+                active_state = web.read_json(state_path, {})
+                active_state.update(status="running", worker={"host": "cw06", "pid": 90001,
+                                                                "start_ticks": "123"})
+                web.write_json(state_path, active_state)
+                active = self.app.state()["job"]
+                self.assertEqual("running", active["status"])
+                self.assertEqual("running", active["phase"])
+
+                finish_retry(next_hold)
+                completed = self.app.state()
+                self.assertEqual("done", completed["job"]["status"])
+                self.assertEqual("completed", completed["job"]["phase"])
+                self.assertFalse(completed["staged"])
+                saved = fit_overrides.load(12)["fit"]["KVC"]["hdprm"]["kvc-5-s-tdc"]["tdc_fit"]["K"]
+                self.assertEqual(self.settings, saved)
+
+        self.assertEqual([
+            ("retry", 12, "hold-1", True),
+            ("retry", 12, "hold-2", True),
+        ], replay_calls)
+
     def test_forged_and_failed_receipt_never_clear_flags(self):
         self.flag("KVC:seg5:tdc")
         with self.assertRaises(ValueError):

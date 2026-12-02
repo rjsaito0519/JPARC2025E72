@@ -177,6 +177,81 @@ class MipWebTests(unittest.TestCase):
         self.assertEqual("done", result["job"]["status"])
         self.assertFalse(result["staged"])
 
+    def test_active_heartbeat_beats_unobservable_pid_and_terminal_phase_is_normalized(self):
+        path, _ = self.install_gate()
+        owner = {"host": "cw06", "pid": 435995, "start_ticks": "24869241",
+                 "heartbeat": str(Path(self.directory.name)/"heartbeat.json")}
+        job = {"status": "running", "phase": "launching", "hold_id": "hold-1",
+               "state_path": str(path), "worker": owner, "started_at": 1.}
+        doc = self.app.document()
+        doc["job"] = job
+        web.write_json(self.app.staging_path, doc)
+        web.write_json(path, {"status": "running", "worker": owner, "hold": None})
+        with patch.object(web.calib_lanes, "process_status", return_value="dead"), \
+             patch.object(web.calib_lanes, "heartbeat_status", return_value="active"):
+            active = self.app.state()["job"]
+        self.assertEqual("running", active["status"])
+        self.assertEqual("running", active["phase"])
+
+        web.write_json(path, {"status": "held", "hold": {
+            "id": "hold-2", "step": "hodo_hdprm", "rc": 0}})
+        completed = self.app.state()["job"]
+        self.assertEqual("done", completed["status"])
+        self.assertEqual("completed", completed["phase"])
+
+    def test_failed_retry_is_terminal_and_does_not_remain_launching(self):
+        path, _ = self.install_gate()
+        doc = self.app.document()
+        doc["job"] = {"status": "running", "phase": "launching", "hold_id": "hold-1",
+                       "state_path": str(path), "started_at": 1.}
+        web.write_json(self.app.staging_path, doc)
+        web.write_json(path, {"status": "held", "hold": {
+            "id": "hold-2", "step": "other_step", "rc": 3}})
+        failed = self.app.state()["job"]
+        self.assertEqual("failed", failed["status"])
+        self.assertEqual("failed", failed["phase"])
+
+    def test_advanced_lane_step_finishes_older_web_job(self):
+        path, _ = self.install_gate()
+        owner = {"host": "cw06", "pid": 435995, "start_ticks": "24869241",
+                 "heartbeat": str(Path(self.directory.name)/"heartbeat.json")}
+        web.write_json(path, {"status": "running", "step": "hodo_t0", "index": 1,
+                              "plan": {"steps": [{"name": "hodo_hdprm"}, {"name": "hodo_t0"}]},
+                              "worker": owner, "hold": None})
+        doc = self.app.document()
+        doc["job"] = {"status": "running", "phase": "running", "hold_id": "old-hold",
+                       "state_path": str(path), "worker": owner, "started_at": 1.}
+        web.write_json(self.app.staging_path, doc)
+        with patch.object(web.calib_lanes, "process_status", return_value="alive"), \
+             patch.object(web.calib_lanes, "heartbeat_status", return_value="active"):
+            job = self.app.state()["job"]
+        self.assertEqual("done", job["status"])
+        self.assertEqual("completed", job["phase"])
+        self.assertIn("次の段階", job["message"])
+
+    def test_failed_refit_returns_to_editing_at_new_failed_hold(self):
+        path, _ = self.install_gate()
+        doc = self.app.document()
+        doc["job"] = {"status": "running", "phase": "running", "hold_id": "hold-1",
+                       "state_path": str(path), "started_at": 1.}
+        web.write_json(self.app.staging_path, doc)
+        web.write_json(path, {"status": "held", "hold": {
+            "id": "hold-2", "step": "hodo_hdprm", "rc": 3}})
+
+        def current_gate():
+            state = web.read_json(path, {})
+            return path, state, state["hold"]
+
+        self.app.gate = current_gate
+        result = self.app.state()
+        self.assertEqual("failed", result["job"]["status"])
+        self.assertEqual("failed", result["job"]["phase"])
+        self.assertEqual("hold-2", result["gate"]["hold_id"])
+        fitted = self.app.fit(self.request)
+        self.assertIn("receipt", fitted)
+        staged = self.app.stage({**self.request, "receipt": fitted["receipt"]})
+        self.assertIn(self.request["key"], staged["staged"])
+
     def test_invalid_values_never_reach_root(self):
         for changes in ({"parameters": [1., 2., float("nan"), 0.]}, {"range": [300., 100.]},
                         {"function": "shell"}, {"parameters": [1., 2., 0., 0.]}):

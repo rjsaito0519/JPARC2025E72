@@ -155,22 +155,42 @@ class App:
                 owner = (state.get("worker") or job.get("worker")) if state.get("status") == "running" else (
                     state.get("gate_waiter_owner") or job.get("worker") if hold.get("decision") == "refit" else None)
                 process = calib_lanes.process_status(owner)
-                heartbeat = calib_lanes.heartbeat_status(owner) if process == "unknown" else "unknown"
-                if process == "dead" or heartbeat == "stopped":
-                    job.update(status="failed", message="較正workerの終了を検出しました。子処理が残る可能性があるため自動で再実行しません。Slackとログで停止状態を確認してください")
-                elif heartbeat in ("unconfirmed", "stale"):
+                heartbeat = calib_lanes.heartbeat_status(owner)
+                worker_active = process == "alive" or heartbeat == "active"
+                if (process == "dead" and heartbeat != "active") or heartbeat == "stopped":
+                    job.update(status="failed", phase="failed",
+                               message="較正workerの終了を検出しました。子処理が残る可能性があるため自動で再実行しません。Slackとログで停止状態を確認してください")
+                elif not worker_active and heartbeat in ("unconfirmed", "stale"):
                     first_error = "heartbeat_error_at" not in job
                     job.setdefault("heartbeat_error_at", time.time())
                     job["message"] = "別ノードの較正workerの生存記録を取得できません。復旧を待っています。自動で再実行はしません"
                     if heartbeat == "stale" or time.time()-job["heartbeat_error_at"] > 120:
-                        job.update(status="failed", message="別ノードの較正workerの生存記録を120秒以上確認できません。通信・ログと実プロセスを確認してください。終了とは断定せず、自動再実行もしません")
+                        job.update(status="failed", phase="failed",
+                                   message="別ノードの較正workerの生存記録を120秒以上確認できません。通信・ログと実プロセスを確認してください。終了とは断定せず、自動再実行もしません")
                     if first_error:
                         write_json(self.staging_path, doc)
-                elif job.pop("heartbeat_error_at", None) is not None:
-                    job["message"] = "生存記録の取得が復旧しました。再実行の完了と新しいQAを待っています"
-                    write_json(self.staging_path, doc)
+                else:
+                    if job.pop("heartbeat_error_at", None) is not None:
+                        job["message"] = "生存記録の取得が復旧しました。再実行の完了と新しいQAを待っています"
+                    if worker_active and job.get("phase") == "launching":
+                        job.update(phase="running", message=f"{self.stage_label}を再実行中です。完了後にSlackの新しいQAで確認待ちになります")
+                    if worker_active and job.get("phase") == "running":
+                        write_json(self.staging_path, doc)
                 if state.get("status") == "held" and hold.get("decision") == "stop":
                     job.update(status="failed", message="再実行は停止操作で止まりました。設定とSlackの状態を確認してください")
+            plan_steps = (state.get("plan") or {}).get("steps") or []
+            expected_indices = [index for index, step in enumerate(plan_steps)
+                                if (step.get("name") if isinstance(step, dict) else step) == self.expected_step]
+            expected_index = job.get("step_index")
+            if type(expected_index) is not int and len(expected_indices) == 1:
+                expected_index = expected_indices[0]
+            state_index = state.get("index")
+            advanced = (type(expected_index) is int and type(state_index) is int
+                        and state_index > expected_index and state.get("step") != self.expected_step)
+            if (job.get("status") == "running" and advanced
+                    and state.get("status") in ("running", "held", "awaiting_final_approval", "approved", "done")):
+                job.update(status="done", phase="completed",
+                           message=f"{self.stage_label}の再実行は完了し、較正は次の段階へ進みました。次の操作は現在の確認gateに従ってください")
             if job["status"] == "running" and state.get("status") == "held" and hold.get("id") != job["hold_id"]:
                 job["status"] = "done" if hold.get("step") == self.expected_step and hold.get("rc") == 0 else "failed"
                 job["message"] = "再実行完了・Slackの新しいQAを確認してください" if job["status"] == "done" else "再実行が確認待ちで停止しました。Slackとログを確認してください"
@@ -196,6 +216,10 @@ class App:
                 doc["revision"] = doc.get("revision", 0) + 1
                 self.cache.clear()
                 write_json(self.staging_path, doc)
+        terminal_phase = {"done": "completed", "failed": "failed"}.get(job.get("status"))
+        if terminal_phase and job.get("phase") != terminal_phase:
+            job["phase"] = terminal_phase
+            write_json(self.staging_path, doc)
         if doc["fingerprint"] != current and job.get("status") != "running":
             had_staged = bool(doc.get("staged"))
             doc.update(fingerprint=current, staged={}, receipts={}, revision=doc.get("revision", 0) + 1)
@@ -570,8 +594,9 @@ class App:
                 if target.exists():
                     backup = self.work / (time.strftime("overrides_%Y%m%dT%H%M%S_") + secrets.token_hex(4) + ".json")
                     shutil.copy2(target, backup)
-                doc["job"] = {"status": "running", "hold_id": hold["id"], "state_path": str(state_path),
-                              "started_at": time.time(), "phase": "saving", "settings_saved": False,
+                doc["job"] = {"status": "running", "hold_id": hold["id"], "step_index": state.get("index"),
+                              "state_path": str(state_path), "started_at": time.time(),
+                              "phase": "saving", "settings_saved": False,
                               "worker": calib_lanes.waiter_identity(state, self.run),
                               "message": "設定の保存と対象段階の再実行を準備しています"}
                 write_json(self.staging_path, doc)
