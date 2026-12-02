@@ -280,7 +280,8 @@ def worker_heartbeat_path(run):
     path = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}"
     if active_lane():
         path = path / "lanes" / active_lane()
-    return path / "worker_heartbeat.json"
+    from . import calib_recovery
+    return calib_recovery.heartbeat_path(run, active_lane(), path / "worker_heartbeat.json")
 
 
 def heartbeat_status(identity, *, max_age=120.):
@@ -309,37 +310,45 @@ def heartbeat_status(identity, *, max_age=120.):
 
 
 def with_worker_heartbeat(function):
-    """Keep a worker observable on shared storage while decode/fit/gate blocks."""
+    """Keep a fenced worker observable while decode/fit/gate blocks."""
     @wraps(function)
     def wrapped(cfg, dry_run, *args, **kwargs):
         if dry_run:
             return function(cfg, dry_run, *args, **kwargs)
+        from contextlib import nullcontext
         from .calib_state_io import write_json
-        owner = process_identity(cfg["run"])
-        path = Path(owner["heartbeat"])
-        stop = threading.Event()
-        def publish(status):
-            write_json(path, {"owner": owner, "status": status, "epoch": time.time()})
-        def pulse():
-            while not stop.wait(10.):
-                try:
-                    publish("active")
-                except OSError:
-                    # A lost storage connection is reported by the reader's age check.
-                    pass
-        publish("active")
-        thread = threading.Thread(target=pulse, daemon=True)
-        thread.start()
-        try:
-            return function(cfg, dry_run, *args, **kwargs)
-        finally:
-            stop.set()
-            thread.join(timeout=2.)
-            if not thread.is_alive():
-                try:
-                    publish("stopped")
-                except OSError:
-                    pass
+        from . import calib_recovery
+        lane = active_lane()
+        lease = calib_recovery.execution(cfg["run"], lane) if lane else nullcontext()
+        with lease:
+            owner = process_identity(cfg["run"])
+            path = Path(owner["heartbeat"])
+            stop = threading.Event()
+            def publish(status):
+                calib_recovery.assert_current()
+                write_json(path, {"owner": owner, "status": status, "epoch": time.time()})
+            def pulse():
+                while not stop.wait(10.):
+                    try:
+                        publish("active")
+                    except RuntimeError:
+                        stop.set()
+                        return
+                    except OSError:
+                        pass
+            publish("active")
+            thread = threading.Thread(target=pulse, daemon=True)
+            thread.start()
+            try:
+                return function(cfg, dry_run, *args, **kwargs)
+            finally:
+                stop.set()
+                thread.join(timeout=2.)
+                if not thread.is_alive():
+                    try:
+                        publish("stopped")
+                    except (OSError, RuntimeError):
+                        pass
     return wrapped
 
 #_____________________________________________________________________________

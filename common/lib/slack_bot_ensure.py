@@ -241,7 +241,7 @@ def _spawn_bot_tmux() -> tuple[bool, str]:
     # Login-less pane: cd repo and run bot; append to shared log.
     inner = (
         f"cd {PROJECT_ROOT} && "
-        f"{sys.executable} {BOT_SCRIPT} "
+        f"env -u E72_CALIB_EXECUTION -u E72_CALIB_LANE {sys.executable} {BOT_SCRIPT} "
         f">> {log_path} 2>&1"
     )
     try:
@@ -274,6 +274,8 @@ def _spawn_bot_popen() -> tuple[bool, str]:
         try:
             proc = subprocess.Popen(
                 [sys.executable, str(BOT_SCRIPT)],
+                env={key: value for key, value in os.environ.items()
+                     if key not in ("E72_CALIB_EXECUTION", "E72_CALIB_LANE")},
                 cwd=str(PROJECT_ROOT),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,

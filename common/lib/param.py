@@ -36,6 +36,8 @@ def exclusive_param_lock(path, *, timeout_s=600.0):
                         f"param lock timeout ({timeout_s}s): {lock_path}"
                     )
                 time.sleep(0.05)
+        from . import calib_recovery
+        calib_recovery.assert_current()
         yield lock_path
     finally:
         try:

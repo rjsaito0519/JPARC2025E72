@@ -27,6 +27,11 @@ def _entry(run, path, subject_builder):
     try:
         text = path.read_text(encoding='utf-8')
         state = json.loads(text)
+        from . import calib_recovery
+        preferred = calib_recovery.prefer_state(path, state) if isinstance(state, dict) else state
+        if preferred is not state:
+            state = preferred
+            text = json.dumps(state, sort_keys=True)
         if not isinstance(state, dict) or not isinstance(state.get('status'), str):
             raise ValueError('missing state status')
     except (OSError, ValueError) as error:

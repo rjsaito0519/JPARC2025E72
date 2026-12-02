@@ -39,18 +39,59 @@ def decode_cmd(runlist, *, local=False):
 
 #_____________________________________________________________________________
 def attempt_runlist(runlist):
-    """Use a new myrun tag so an abandoned segment cannot overwrite a retry."""
+    """A unique myrun tag and, for fenced workers, private output ROOT paths."""
+    from . import calib_recovery
+    ctx = calib_recovery.assert_current()
     label = os.environ.get("E72_DECODE_ATTEMPT_TAG", "").strip()
-    if not label:
+    if not label and not ctx:
         return Path(runlist)
+    label = label or ("exec_"+ctx["execution_id"])
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label):
         runner.fail("E72_DECODE_ATTEMPT_TAG must contain only letters, digits, _ or -")
     folder = Path(config.WORK_DIR) / "decode_attempt_runlists"
     folder.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f"{Path(runlist).stem}_{label}_", suffix=".yml", dir=folder)
     with os.fdopen(fd, "wb") as stream:
-        stream.write(Path(runlist).read_bytes())
+        raw = Path(runlist).read_bytes()
+        if ctx:
+            doc = yaml.safe_load(raw)
+            private = Path(config.SCRATCH_DIR)/"decode_attempts"/Path(name).stem
+            private.mkdir(parents=True, exist_ok=True)
+            for entry in doc["RUN"].values():
+                if isinstance(entry, dict) and "root" in entry:
+                    entry["root"] = str(private/Path(str(entry["root"])).name)
+            raw = yaml.safe_dump(doc, sort_keys=False).encode()
+        stream.write(raw)
     return Path(name)
+
+
+def publish_attempt_roots(effective, original):
+    """Publish only a verified current worker's private outputs."""
+    from . import calib_recovery
+    if not calib_recovery.assert_current():
+        return
+    from .param import exclusive_param_lock
+    import secrets
+    source = yaml.safe_load(Path(effective).read_text())
+    destination = yaml.safe_load(Path(original).read_text())
+    for key, entry in destination["RUN"].items():
+        if not isinstance(entry, dict) or "root" not in entry:
+            continue
+        target = Path(str(entry["root"])).expanduser()
+        if not target.is_absolute():
+            target = _workdir(destination)/target
+        produced = Path(str(source["RUN"][key]["root"])).resolve()
+        if not produced.is_file():
+            runner.fail(f"verified decode output missing before publication: {produced}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_param_lock(target):
+            calib_recovery.assert_current()
+            staged = target.with_name(target.name+".publish_"+secrets.token_hex(6))
+            try:
+                staged.symlink_to(produced)
+                os.replace(staged, target)
+            finally:
+                staged.unlink(missing_ok=True)
 
 
 #_____________________________________________________________________________
@@ -229,7 +270,9 @@ def run_decode(runlist, *, dry_run=False, local=False):
         before = calibration_inputs(yml)
         effective = attempt_runlist(yml)
         if effective != yml:
-            if hashlib.sha256(effective.read_bytes()).hexdigest() != before.get(str(yml)):
+            from . import calib_recovery
+            if (not calib_recovery.context()
+                    and hashlib.sha256(effective.read_bytes()).hexdigest() != before.get(str(yml))):
                 runner.fail("runlist changed while preparing the decode attempt; stop before launching")
             runner.info(f"isolated decode attempt: {effective}")
         t0 = time.time()
@@ -239,6 +282,7 @@ def run_decode(runlist, *, dry_run=False, local=False):
         changed = sorted(path for path in before.keys() | after.keys()
                          if before.get(path) != after.get(path))
         if not changed:
+            publish_attempt_roots(effective, yml)
             return runner.EXIT_OK
         reason = "calibration inputs changed during decode: " + ", ".join(changed)
         if attempt == 2:

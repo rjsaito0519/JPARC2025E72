@@ -53,7 +53,7 @@ def parse_args():
     p.add_argument(
         "command",
         choices=(
-            "status", "stop", "resume", "rewind", "refresh-qa", "hold",
+            "status", "stop", "resume", "rewind", "recover", "refresh-qa", "hold",
             "decide", "approve", "revoke",
         ),
     )
@@ -79,6 +79,14 @@ def parse_args():
                    help="resume: myrun --local")
     p.add_argument("--dry", "--dry-run", dest="dry_run", action="store_true",
                    help="resume: print iterate commands only")
+    p.add_argument("--assume-host-down", action="store_true",
+                   help="recover only: explicit operator assumption; not a process-death claim")
+    p.add_argument("--from-host", help="recover: previous worker host")
+    p.add_argument("--owner-sha", help="recover: SHA256 of the inspected worker owner")
+    p.add_argument("--retire-job-dir", action="append", type=Path, default=[],
+                   help="recover: explicit obsolete runmanager_local attempt directory")
+    p.add_argument("--resume-after-recovery", action="store_true",
+                   help="recover: rewind the interrupted stage and resume with manual gates")
     p.add_argument("--note", default=None, help="decide/approve note")
     p.add_argument("--reason", default=None, help="hold/revoke reason")
     return p.parse_args()
@@ -92,6 +100,9 @@ def main():
 
     if a.command == "status":
         _, cfg = resolve_cfg(a.run)
+        if a.lane:
+            from common.lib import calib_recovery
+            runner.info(f"worker inspection: {calib_recovery.inspect_worker(a.run, a.lane)}")
         cd.do_status(cfg)
 
     if a.command == "stop":
@@ -101,6 +112,31 @@ def main():
     if a.command == "resume":
         _, cfg = resolve_cfg(a.run, local=True if a.local else None)
         cd.do_resume(cfg, a.dry_run, lane=a.lane)
+
+    if a.command == "recover":
+        from common.lib import calib_recovery
+        if not a.lane or not a.from_host or not a.owner_sha:
+            runner.fail("recover requires --lane, --from-host and --owner-sha from the inspected heartbeat")
+        _, cfg = resolve_cfg(a.run, local=True if a.local else None)
+        state = cd.read_state(a.run, lane=a.lane) or {}
+        try:
+            recovery = calib_recovery.recover_lane(
+                cfg, a.lane, from_host=a.from_host, assume_host_down=a.assume_host_down,
+                expected_owner_sha=a.owner_sha, reason=a.reason,
+                job_dirs=a.retire_job_dir, dry_run=a.dry_run,
+            )
+        except (ValueError, RuntimeError, TimeoutError) as error:
+            runner.fail(str(error))
+        runner.info(f"recovery: {recovery}")
+        if a.dry_run or not a.resume_after_recovery:
+            return
+        try:
+            cd.do_rewind(cfg, a.lane, state["step"], target_index=state["index"])
+        except SystemExit as error:
+            if error.code != runner.EXIT_OK:
+                raise
+        cd.do_resume(cfg, False, lane=a.lane)
+        return
 
     if a.command == "rewind":
         if not a.lane or not a.step:

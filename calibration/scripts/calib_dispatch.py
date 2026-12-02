@@ -36,6 +36,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import socket
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -197,7 +198,8 @@ def read_state_file(path):
     except (OSError, json.JSONDecodeError) as exc:
         runner.warn(f"state file unreadable: {path} ({exc})")
         return None
-    return data if isinstance(data, dict) else None
+    from common.lib import calib_recovery
+    return calib_recovery.prefer_state(path, data) if isinstance(data, dict) else None
 
 
 #_____________________________________________________________________________
@@ -620,7 +622,8 @@ def step_cmd(name, opts, cfg, dry_run):
 def write_state(run, payload, *, lane=None):
     path = state_path(run, lane=lane)
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(path, payload)
+    from common.lib import calib_recovery
+    write_json(path, calib_recovery.stamp_state(path, payload))
     return path
 
 
@@ -1981,6 +1984,12 @@ def do_rewind(
                 f"run{run:05d}: lane [{lane}] is running with a stop request; "
                 "verify its worker has exited and pass --dead-pid <pid>"
             )
+        from common.lib import calib_recovery
+        inspected = calib_recovery.inspect_worker(run, lane).get("owner") or {}
+        if inspected.get("host") and inspected["host"].split(".")[0] != socket.gethostname().split(".")[0]:
+            runner.fail("A remote PID cannot be checked in local /proc; use explicit recover --assume-host-down")
+        if inspected.get("pid") and inspected["pid"] != confirmed_dead_pid:
+            runner.fail("--dead-pid does not match the recorded worker identity")
         try:
             os.kill(confirmed_dead_pid, 0)
         except ProcessLookupError:

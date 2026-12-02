@@ -238,7 +238,8 @@ def ensure_data_symlink(link_path: Path, target: Path):
     try:
         if link_path.is_symlink() or link_path.exists() or link_path.is_file():
             link_path.unlink()
-        os.symlink(target.resolve(), link_path)
+        # Keep the stage path: recovery publishes a new private ROOT behind it.
+        os.symlink(target.absolute(), link_path)
     except OSError as e:
         print(colored(f"Warning: Failed to create symlink: {e}", "yellow"))
 

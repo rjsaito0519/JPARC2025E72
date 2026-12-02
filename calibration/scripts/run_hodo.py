@@ -479,6 +479,9 @@ def main():
         runner.fail("--adopted-round must be >= 0")
     if args.adopted_round is not None and not args.qa_only:
         runner.fail("--adopted-round requires --qa-only")
+    from common.lib import calib_recovery
+    for run in args.runs:
+        calib_recovery.assert_current(run, "hodo")
     configure_group_input(args)
     suffix = runner.suffix_of(args)
     runner.info(f"mode {args.mode}, suffix {suffix}" + (", FTOF set" if args.ftof else "")

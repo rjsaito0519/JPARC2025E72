@@ -364,7 +364,10 @@ def merge_inputs(group: dict[str, Any], inputs: list[Path]) -> Path:
         raise FileNotFoundError("missing or empty Hodo inputs: " + ", ".join(map(str, missing)))
     output = input_path(group["name"], group["representative_run"])
     output.parent.mkdir(parents=True, exist_ok=True)
-    partial = output.with_name(output.name + f".{os.getpid()}.partial")
+    import secrets
+    from . import calib_recovery
+    calib_recovery.assert_current()
+    partial = output.with_name(output.name + f".{os.getpid()}.{secrets.token_hex(4)}.partial")
     try:
         result = subprocess.run(
             ["hadd", "-f", str(partial), *map(str, paths)],
@@ -373,6 +376,7 @@ def merge_inputs(group: dict[str, Any], inputs: list[Path]) -> Path:
         if result.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
             message = (result.stderr or result.stdout or "hadd produced no output").strip()
             raise RuntimeError(f"Hodo group merge failed (rc={result.returncode}): {message[-500:]}")
+        calib_recovery.assert_current()
         os.replace(partial, output)
     finally:
         if partial.exists():
@@ -405,6 +409,8 @@ def load_status(name: str) -> dict[str, Any]:
 
 #_____________________________________________________________________________
 def save_status(name: str, status: dict[str, Any]) -> bool:
+    from . import calib_recovery
+    calib_recovery.assert_current()
     path = status_path(name)
     try:
         with locked_path(path):

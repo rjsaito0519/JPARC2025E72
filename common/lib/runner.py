@@ -50,8 +50,11 @@ def fail(msg):
 
 def sh(cmd, capture=False, check=True, ok=(EXIT_OK,), env=None):
     """Run a shell command; (return code, output if capture). check=True stops unless the code is in ok."""
+    from . import calib_recovery
+    calib_recovery.assert_current()
     print(colored(f"Running: {cmd}", "cyan"))
     res = subprocess.run(cmd, shell=True, capture_output=capture, text=True, env=env)
+    calib_recovery.assert_current()
     out = (res.stdout or "") + (res.stderr or "")
     if check and res.returncode not in ok:
         if out:
