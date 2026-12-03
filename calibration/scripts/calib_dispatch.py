@@ -2871,12 +2871,14 @@ def _coordinator_outcome_for_lane(run, lane, rc):
 #_____________________________________________________________________________
 def run_lane_coordinator(
     cfg, dry_run, lane_steps: dict, *, prior_lanes=None, resume_lanes=None,
+    deferred_lanes=None,
 ):
     """Run Hodo and DC lanes in parallel; start D5 after both DC approvals."""
+    deferred_lanes = dict(deferred_lanes or {})
     if dry_run:
         codes = []
         for lane in calib_lanes.LANE_ORDER:
-            if lane not in lane_steps:
+            if lane not in lane_steps or lane in deferred_lanes:
                 continue
             if isinstance(prior_lanes, dict) and calib_lanes.lane_complete_for_deps(prior_lanes.get(lane)):
                 runner.info(f"[dry-run] lane [{lane}] already complete; skip")
@@ -2896,6 +2898,7 @@ def run_lane_coordinator(
         for lane, lane_st in prior_lanes.items():
             if lane in status and calib_lanes.lane_complete_for_deps(lane_st):
                 status[lane] = str(lane_st)
+    status.update(deferred_lanes)
     procs: dict[str, subprocess.Popen] = {}
     hist = []
     stop_request_seen = False
@@ -2924,7 +2927,7 @@ def run_lane_coordinator(
 
     def write_parent():
         merged = dict(collect_lane_statuses(run))
-        merged.update(status)
+        merged.update({lane: value for lane, value in status.items() if lane not in deferred_lanes})
         write_parent_state({
             "run": run,
             "status": "running",
@@ -2958,7 +2961,7 @@ def run_lane_coordinator(
         return should_start
 
     for lane in calib_lanes.parallel_ready_lanes(lane_steps):
-        if calib_lanes.lane_complete_for_deps(status.get(lane)):
+        if lane in deferred_lanes or calib_lanes.lane_complete_for_deps(status.get(lane)):
             continue
         if not start_lane(lane):
             break
@@ -3313,9 +3316,10 @@ def validate_residual_before_resume(run, lane_cfg, start_index, *, lane=None):
 
 
 #_____________________________________________________________________________
-def do_resume(cfg, dry_run, *, lane=None):
-    """Resume stopped dispatch. lane= forces that lane worker state."""
-    prepare_group_user_params(cfg, dry_run)
+def do_resume(cfg, dry_run, *, lane=None, preserve_held_hodo=False):
+    """Resume stopped dispatch, optionally leaving an independent Hodo hold in place."""
+    if not preserve_held_hodo:
+        prepare_group_user_params(cfg, dry_run)
     run = int(cfg["run"])
     lane = str(lane or "").strip() or calib_lanes.active_lane()
     if lane:
@@ -3421,6 +3425,7 @@ def do_resume(cfg, dry_run, *, lane=None):
             sys.exit(runner.EXIT_OK)
         resume_lanes = set()
         prior_lanes = {}
+        deferred_lanes = {}
         for lane in lane_steps:
             lane_state = read_state(run, lane=lane)
             if lane_state is None:
@@ -3434,6 +3439,17 @@ def do_resume(cfg, dry_run, *, lane=None):
                 if status in (None, "", "pending"):
                     # No lane checkpoint and no prior work: start this lane.
                     continue
+                if (
+                    preserve_held_hodo
+                    and lane == calib_lanes.LANE_D5
+                    and status == "stopped"
+                    and st.get("reason") == "coordinator stop requested"
+                    and not lane_state_path.parent.exists()
+                    and all(item.get("lane") != lane for item in st.get("steps") or [])
+                ):
+                    # A coordinator stop labels pending lanes as stopped too.
+                    # With no work recorded for D5, it can enter the DC approval wait.
+                    continue
                 if status in {"running", "held"}:
                     runner.fail(
                         f"run{run:05d}: lane [{lane}] is {status} but has no "
@@ -3444,6 +3460,11 @@ def do_resume(cfg, dry_run, *, lane=None):
                     f"{status!r} without its lane state; refusing to infer a checkpoint"
                 )
             lane_status = str(lane_state.get("status") or "")
+            if preserve_held_hodo and lane == calib_lanes.LANE_HODO:
+                if lane_status != "held":
+                    runner.fail(f"run{run:05d}: Hodo hold changed; retry D5 continuation")
+                deferred_lanes[lane] = lane_status
+                continue
             if lane_status in {"running", "held"}:
                 runner.fail(
                     f"run{run:05d}: lane [{lane}] is {lane_status}; "
@@ -3471,6 +3492,7 @@ def do_resume(cfg, dry_run, *, lane=None):
         run_lane_coordinator(
             cfg, dry_run, lane_steps,
             prior_lanes=prior_lanes, resume_lanes=resume_lanes,
+            **({"deferred_lanes": deferred_lanes} if deferred_lanes else {}),
         )
         return
     require_resume_plan(cfg, st)

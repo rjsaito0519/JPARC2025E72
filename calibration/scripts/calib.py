@@ -419,6 +419,15 @@ def continue_from_state(cfg, st, dry_run, want_lanes=None):
             f"use ./ops.py status {run}"
         )
 
+    if (
+        st.get("mode") == "lane_coordinator"
+        and status == "stopped"
+        and set(want) == {calib_lanes.LANE_BCOUT, calib_lanes.LANE_BCIN, calib_lanes.LANE_D5}
+        and lane_status.get(calib_lanes.LANE_HODO) == "held"
+    ):
+        cd.do_resume(cfg, dry_run, preserve_held_hodo=True)
+        return
+
     # A full request on a stopped coordinator must resume all lane checkpoints
     # together. Resuming only the first requested lane silently strands siblings.
     if (

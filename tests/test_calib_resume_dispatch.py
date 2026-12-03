@@ -59,6 +59,45 @@ class CalibResumeDispatchTests(unittest.TestCase):
                 )
         resume.assert_called_once_with(self.cfg, False)
 
+    def test_d5_request_continues_beside_held_hodo(self):
+        statuses = {"hodo": "held", "bcout": "approved",
+                    "bcin": "awaiting_final_approval", "d5": "stopped"}
+        with (
+            patch.object(calib.cd, "collect_lane_statuses", return_value=statuses),
+            patch.object(calib.cd, "do_resume") as resume,
+        ):
+            calib.continue_from_state(
+                self.cfg, self.coordinator, False, want_lanes=["bcout", "bcin", "d5"],
+            )
+        resume.assert_called_once_with(self.cfg, False, preserve_held_hodo=True)
+
+    def test_d5_without_checkpoint_waits_with_existing_dc_approvals(self):
+        lane_states = {
+            "hodo": {"status": "held"},
+            "bcout": {"status": "approved"},
+            "bcin": {"status": "awaiting_final_approval"},
+        }
+        parent = dict(self.coordinator, reason="coordinator stop requested",
+                      steps=[{"lane": "bcin"}])
+        statuses = {lane: state["status"] for lane, state in lane_states.items()}
+        statuses["d5"] = "stopped"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(dispatch, "read_state",
+                         side_effect=lambda run, lane=None: parent if lane == "" else lane_states.get(lane)),
+            patch.object(dispatch, "collect_lane_statuses", return_value=statuses),
+            patch.object(dispatch, "_ensure_slack_bot_for_gates"),
+            patch.object(dispatch, "clear_coordinator_stop_request_for_resume"),
+            patch.object(dispatch, "run_lane_coordinator") as coordinator,
+        ):
+            with patch.object(dispatch, "state_path", return_value=Path(directory) / "d5" / "state.json"):
+                dispatch.do_resume(self.cfg, False, preserve_held_hodo=True)
+        self.assertEqual(coordinator.call_args.kwargs["deferred_lanes"], {"hodo": "held"})
+        self.assertEqual(coordinator.call_args.kwargs["prior_lanes"], {
+            "bcout": "approved", "bcin": "awaiting_final_approval",
+        })
+        self.assertEqual(coordinator.call_args.kwargs["resume_lanes"], set())
+
     def test_partial_request_resumes_only_the_requested_lane(self):
         statuses = dict(self.coordinator["lanes"])
         with (
