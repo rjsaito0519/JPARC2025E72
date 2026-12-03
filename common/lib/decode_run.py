@@ -11,13 +11,14 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 import yaml
 
-from . import config, input_check, runner
+from . import config, input_check, local_key_preflight, runner
 
 MTIME_SLACK_SEC = 2.0
 STAT_DIR = config.ANALYZER_DIR / "runmanager" / "stat"
@@ -257,8 +258,80 @@ def calibration_inputs(yml):
 
 
 #_____________________________________________________________________________
+def _run_number(runlist, *, required=True):
+    match = re.search(r"(?:hodo_)?run(\d{5})", Path(runlist).stem)
+    if match:
+        return int(match.group(1))
+    try:
+        doc = yaml.safe_load(Path(runlist).read_text())
+        for key in (doc.get("RUN") or {}):
+            run_match = re.search(r"(\d{5})", str(key))
+            if run_match:
+                return int(run_match.group(1))
+    except (OSError, TypeError, ValueError, yaml.YAMLError):
+        pass
+    if required:
+        runner.fail(f"cannot determine run number for decode log: {runlist}")
+    return None
+
+
+#_____________________________________________________________________________
+def _attempt_stat_summary(path):
+    info = read_stat(stat_path(path))
+    if not isinstance(info, dict) or not info:
+        return info, 0
+    progress_count = 0
+    for row in info.values():
+        if not isinstance(row, dict):
+            continue
+        try:
+            progress_count += max(0, int(row.get("prog") or 0))
+        except (TypeError, ValueError):
+            continue
+    return info, progress_count
+
+
+#_____________________________________________________________________________
+def _confirmed_local_prestart_exception(stderr_text):
+    """Require a runmanager startup traceback, not merely an empty STAGED stat."""
+    text = str(stderr_text or "").lower()
+    has_startup_frame = "lnodemanager.py" in text and (
+        "in __start_agent" in text or "in start" in text
+    )
+    exact_startup_error = (
+        "runtimeerror: ssh-add failed" in text
+        or "runtimeerror: no work server is reachable via ssh" in text
+        or "runtimeerror: xdg_runtime_dir is not available" in text
+    )
+    return has_startup_frame and exact_startup_error
+
+
+#_____________________________________________________________________________
+def _save_decode_failure(attempt_dir, run, lane, kind, reason, check,
+                         stdout_path, stderr_path, myrun_rc, effective,
+                         segments_started=None, prestart_confirmed=False):
+    from . import calib_recovery
+    calib_recovery.assert_current()
+    stat, progress_count = _attempt_stat_summary(effective)
+    failure = local_key_preflight.save_failure(
+        attempt_dir, run=run, lane=lane, kind=kind, reason=reason,
+        check=check, stdout_path=stdout_path, stderr_path=stderr_path,
+        myrun_rc=myrun_rc, runmanager_stat=stat,
+        segments_started=segments_started,
+        prestart_confirmed=prestart_confirmed,
+    )
+    failure["segment_progress_observed"] = progress_count
+    local_key_preflight.write_json(Path(failure["failure_path"]), failure)
+    runner.warn(
+        f"local decode failure recorded: {failure['failure_path']} "
+        f"(target={failure['host']}, stdout={stdout_path}, stderr={stderr_path})"
+    )
+    return failure
+
+
+#_____________________________________________________________________________
 def run_decode(runlist, *, dry_run=False, local=False):
-    """Run myrun and verify stat DONE + fresh roots. dry_run: print only."""
+    """Run myrun, keep per-attempt logs, and verify stat DONE + fresh ROOTs."""
     yml = Path(runlist).expanduser().resolve()
     cmd = decode_cmd(yml, local=local)
     if dry_run:
@@ -266,7 +339,43 @@ def run_decode(runlist, *, dry_run=False, local=False):
         return runner.EXIT_OK
     if not yml.is_file():
         runner.fail(f"runlist not found: {yml}")
+    from . import calib_lanes, calib_recovery
+    calib_recovery.assert_current()
+    active_lane = calib_lanes.active_lane() or "decode"
+    context = calib_recovery.context()
+    try:
+        run = int(context["run"]) if context and context.get("run") is not None else _run_number(yml, required=False)
+    except (TypeError, ValueError, OverflowError):
+        run = _run_number(yml, required=False)
     for attempt in range(3):
+        calib_recovery.assert_current()
+        check = local_key_preflight.probe() if local else {
+            "ok": True, "host": os.uname().nodename.split(".")[0],
+            "socket": None, "checked_at": None, "identity_count": 0,
+            "reason": "local mode is disabled",
+        }
+        calib_recovery.assert_current()
+        attempt_dir = local_key_preflight.new_attempt_directory(run, active_lane, yml.stem)
+        calib_recovery.assert_current()
+        local_key_preflight.save_preflight(attempt_dir, check)
+        if local and not check.get("ok"):
+            reason = (
+                f"local_key_preflight: no local runmanager key on {check.get('host')}; "
+                f"socket={check.get('socket')}; {check.get('reason')}"
+            )
+            calib_recovery.assert_current()
+            failure = local_key_preflight.save_failure(
+                attempt_dir, run=run, lane=active_lane, kind="local_key_missing",
+                reason=reason, check=check,
+            )
+            if run is not None:
+                calib_recovery.assert_current()
+                from . import calib_anomaly
+                calib_anomaly.remember_check_reason(
+                    run, reason + f"; failure={failure['failure_path']}"
+                )
+            raise SystemExit(runner.EXIT_CHECK)
+
         before = calibration_inputs(yml)
         effective = attempt_runlist(yml)
         if effective != yml:
@@ -275,9 +384,78 @@ def run_decode(runlist, *, dry_run=False, local=False):
                     and hashlib.sha256(effective.read_bytes()).hexdigest() != before.get(str(yml))):
                 runner.fail("runlist changed while preparing the decode attempt; stop before launching")
             runner.info(f"isolated decode attempt: {effective}")
+        calib_recovery.assert_current()
+        stdout_path = attempt_dir / "myrun.stdout.log"
+        stderr_path = attempt_dir / "myrun.stderr.log"
+        stdout_path.touch()
+        stderr_path.touch()
+        launched_cmd = decode_cmd(effective, local=local)
+        redirected_cmd = (
+            f"{launched_cmd} > {shlex.quote(str(stdout_path))} "
+            f"2> {shlex.quote(str(stderr_path))}"
+        )
+        launch_env = local_key_preflight.noninteractive_myrun_env(check) if local else None
         t0 = time.time()
-        rc, _ = runner.sh(decode_cmd(effective, local=local), ok=(runner.EXIT_OK, runner.EXIT_FAIL))
-        verify_decode(effective, t0, myrun_rc=rc)
+        try:
+            rc, _ = runner.sh(
+                redirected_cmd,
+                check=False,
+                env=launch_env,
+                stdin=subprocess.DEVNULL if local else None,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            calib_recovery.assert_current()
+            stderr_path.write_text(
+                f"myrun launcher exception: {type(error).__name__}: {error}\n",
+                encoding="utf-8",
+            )
+            _save_decode_failure(
+                attempt_dir, run, active_lane, "decode_failed_after_start",
+                f"myrun launcher exception; child execution state is unknown: {type(error).__name__}: {error}",
+                check, stdout_path, stderr_path, None, effective, segments_started=None,
+            )
+            raise SystemExit(runner.EXIT_FAIL)
+        runner.info(f"myrun logs: stdout={stdout_path}; stderr={stderr_path}")
+        stat, progress_count = _attempt_stat_summary(effective)
+        detail = stderr_path.read_text(errors="replace").strip()
+        if len(detail) > 1200:
+            detail = detail[-1200:]
+        if rc != runner.EXIT_OK:
+            calib_recovery.assert_current()
+            confirmed_prestart = local and _confirmed_local_prestart_exception(detail)
+            if confirmed_prestart and progress_count == 0:
+                kind = "local_dispatch_unstarted"
+                reason = detail or f"myrun failed before local task dispatch (rc={rc})"
+                failure = _save_decode_failure(
+                    attempt_dir, run, active_lane, kind, reason,
+                    check, stdout_path, stderr_path, rc, effective, segments_started=0,
+                    prestart_confirmed=True,
+                )
+                if run is not None:
+                    calib_recovery.assert_current()
+                    from . import calib_anomaly
+                    calib_anomaly.remember_check_reason(
+                        run, f"{kind}: {reason}; failure={failure['failure_path']}"
+                    )
+                raise SystemExit(runner.EXIT_CHECK)
+            calib_recovery.assert_current()
+            _save_decode_failure(
+                attempt_dir, run, active_lane, "decode_failed_after_start",
+                detail or f"myrun exited {rc}; child execution state is not proven by STAGED/prog=0",
+                check, stdout_path, stderr_path, rc, effective,
+                segments_started=None,
+            )
+        try:
+            verify_decode(effective, t0, myrun_rc=rc)
+        except SystemExit:
+            if rc == runner.EXIT_OK:
+                _save_decode_failure(
+                    attempt_dir, run, active_lane, "decode_verification_failed",
+                    "myrun returned success but runmanager stat or fresh ROOT verification failed",
+                    check, stdout_path, stderr_path, rc, effective,
+                    segments_started=None,
+                )
+            raise
         after = calibration_inputs(yml)
         changed = sorted(path for path in before.keys() | after.keys()
                          if before.get(path) != after.get(path))

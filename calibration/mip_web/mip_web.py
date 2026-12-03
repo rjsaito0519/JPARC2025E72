@@ -23,7 +23,7 @@ import uproot
 
 PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT))
-from common.lib import calib_lanes, channel_flags, config, fit_overrides, hodo_group, hodo_selection, hodo_tuning  # noqa: E402
+from common.lib import calib_lanes, channel_flags, config, fit_overrides, hodo_group, hodo_selection, hodo_tuning, local_key_preflight  # noqa: E402
 from common.lib.calib_state_io import locked_path, write_json  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -128,6 +128,7 @@ class App:
         current = self.fingerprint()
         doc = read_json(self.staging_path, {"fingerprint": current, "staged": {}, "receipts": {}, "revision": 0})
         job = doc.get("job") or {}
+        state = {}
         if job.get("status") == "running":
             try:
                 state = read_json(Path(job["state_path"]))
@@ -216,6 +217,29 @@ class App:
                 doc["revision"] = doc.get("revision", 0) + 1
                 self.cache.clear()
                 write_json(self.staging_path, doc)
+        if job.get("status") == "failed" and not state and job.get("state_path"):
+            try:
+                candidate_state = read_json(Path(job["state_path"]))
+                if isinstance(candidate_state, dict):
+                    state = candidate_state
+            except (OSError, ValueError, TypeError):
+                state = {}
+        previous_failure = job.get("execution_failure")
+        previous_message = job.get("message")
+        if job.get("status") == "failed" and state:
+            failure = local_key_preflight.failure_for_state(
+                self.run, state, "hodo", since_epoch=job.get("started_at")
+            )
+            if failure:
+                job["execution_failure"] = failure
+                job["message"] = local_key_preflight.web_failure_message(failure)
+            else:
+                job.pop("execution_failure", None)
+        elif job.get("status") != "failed":
+            job.pop("execution_failure", None)
+        if (job.get("execution_failure") != previous_failure
+                or job.get("message") != previous_message):
+            write_json(self.staging_path, doc)
         terminal_phase = {"done": "completed", "failed": "failed"}.get(job.get("status"))
         if terminal_phase and job.get("phase") != terminal_phase:
             job["phase"] = terminal_phase

@@ -25,6 +25,9 @@ class DecodeInputChangesTests(unittest.TestCase):
         stat_patch = patch.object(decode_run, 'STAT_DIR', stat_dir)
         stat_patch.start()
         self.addCleanup(stat_patch.stop)
+        output_patch = patch.object(decode_run.config, 'OUTPUT_DIR', self.directory/'output')
+        output_patch.start()
+        self.addCleanup(output_patch.stop)
         (stat_dir/'hodo.json').write_text(json.dumps({'run00012':{'stat':'DONE'}}))
         self.calls = 0
 

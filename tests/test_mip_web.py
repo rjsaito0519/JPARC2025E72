@@ -252,6 +252,74 @@ class MipWebTests(unittest.TestCase):
         staged = self.app.stage({**self.request, "receipt": fitted["receipt"]})
         self.assertIn(self.request["key"], staged["staged"])
 
+
+    def test_failed_job_shows_current_attempt_failure_and_keeps_saved_settings(self):
+        self.staged()
+        state_path, _ = self.install_gate()
+        owner = {"host": "cw06", "pid": 123, "start_ticks": "456",
+                 "heartbeat": str(Path(self.directory.name)/"heartbeat.json")}
+        state = {"status": "held", "worker_execution": {
+            "run": 12, "lane": "hodo", "execution_id": "exec-current"},
+            "worker": owner, "hold": {"id": "hold-2", "step": "hodo_hdprm", "rc": 3}}
+        web.write_json(state_path, state)
+        started_at = 200.0
+        doc = self.app.document()
+        doc["job"] = {"status": "running", "phase": "running", "state_path": str(state_path),
+                       "hold_id": "hold-1", "worker": owner, "started_at": started_at,
+                       "execution_id": "exec-current"}
+        web.write_json(self.app.staging_path, doc)
+        saved = {"fit": {"BH2": {"hdprm": {"bh2-3-u": {"mip_fit": {"K": self.settings}}}}}}
+        web.fit_overrides.save(12, saved)
+        saved_bytes = web.fit_overrides.overrides_path(12).read_bytes()
+        failure = {"kind": "local_key_missing", "host": "cw06", "prestart_confirmed": True,
+                   "reason": "persistent agent has no key", "retry": "unlock the key",
+                   "recorded_at_epoch": 201.0, "execution_id": "exec-current"}
+        with patch.object(web.calib_lanes, "process_status", return_value="alive"), \
+             patch.object(web.calib_lanes, "heartbeat_status", return_value="active"), \
+             patch.object(web.local_key_preflight, "failure_for_state", return_value=failure) as find:
+            result = self.app.state()
+        find.assert_called_once_with(12, state, "hodo", since_epoch=started_at)
+        self.assertEqual("failed", result["job"]["status"])
+        self.assertIn("cw06", result["job"]["message"])
+        self.assertIn("unlock the key", result["job"]["message"])
+        self.assertEqual(saved_bytes, web.fit_overrides.overrides_path(12).read_bytes())
+        persisted = web.read_json(self.app.staging_path, {})
+        self.assertIn("cw06", persisted["job"]["message"])
+
+    def test_old_failure_does_not_replace_successful_retry_message(self):
+        state_path, _ = self.install_gate()
+        owner = {"host": "cw06", "pid": 123, "start_ticks": "456", "heartbeat": str(Path(self.directory.name)/"heartbeat.json")}
+        web.write_json(state_path, {"status": "awaiting_final_approval", "step": "hodo_hdprm", "index": 0,
+                                    "last_rc": 0, "worker_execution": {"run": 12, "lane": "hodo", "execution_id": "exec-1"},
+                                    "worker": owner, "hold": {"id": "new-hold"}})
+        doc = self.app.document()
+        doc["job"] = {"status": "running", "phase": "running", "hold_id": "old-hold",
+                       "state_path": str(state_path), "worker": owner, "started_at": 300.0}
+        web.write_json(self.app.staging_path, doc)
+        with patch.object(web.calib_lanes, "process_status", return_value="alive"), \
+             patch.object(web.calib_lanes, "heartbeat_status", return_value="active"), \
+             patch.object(web.local_key_preflight, "failure_for_state") as find:
+            result = self.app.state()["job"]
+        self.assertEqual("done", result["status"])
+        self.assertNotIn("execution_failure", result)
+        find.assert_not_called()
+
+
+    def test_failed_job_ignores_failure_from_before_retry_started(self):
+        state_path, _ = self.install_gate()
+        state = {"status": "failed", "worker_execution": {
+            "run": 12, "lane": "hodo", "execution_id": "exec-1"}}
+        web.write_json(state_path, state)
+        doc = self.app.document()
+        doc["job"] = {"status": "failed", "phase": "failed", "state_path": str(state_path),
+                       "started_at": 500.0, "message": "今回の実行に失敗しました"}
+        web.write_json(self.app.staging_path, doc)
+        with patch.object(web.local_key_preflight, "failure_for_state", return_value=None) as find:
+            result = self.app.state()["job"]
+        find.assert_called_once_with(12, state, "hodo", since_epoch=500.0)
+        self.assertEqual("今回の実行に失敗しました", result["message"])
+        self.assertNotIn("execution_failure", result)
+
     def test_invalid_values_never_reach_root(self):
         for changes in ({"parameters": [1., 2., float("nan"), 0.]}, {"range": [300., 100.]},
                         {"function": "shell"}, {"parameters": [1., 2., 0., 0.]}):
