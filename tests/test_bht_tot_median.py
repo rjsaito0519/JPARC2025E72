@@ -81,6 +81,13 @@ class BHTTotMedianTests(unittest.TestCase):
         self.assertEqual(saved, loaded)
         self.assertEqual("running", restored.state()["job"]["status"])
 
+    def test_write_confirmation_uses_browser_side_tot_unit(self):
+        html = (REPO / "calibration/mip_web/mip_web.html").read_text(encoding="utf-8")
+        review = html.split("async function showReview()", 1)[1].split("function waiting(", 1)[0]
+        self.assertNotIn("hodo_tuning", review)
+        self.assertIn("axisUnit()", review)
+        self.assertIn("採用する中央値", review)
+
     def test_empty_range_cannot_be_staged_or_written(self):
         self.result.update(success=False, statistics={"valid": False})
         fitted = self.app.fit(self.request(settings=self.settings))
