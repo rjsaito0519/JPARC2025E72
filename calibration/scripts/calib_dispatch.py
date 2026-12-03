@@ -30,6 +30,7 @@ Final exit code is runner.worst of executed step codes (so a skip is not erased 
 Config: unknown top-level / step keys rejected; kaon/force/step flags are YAML bool only.
   Session YAML from calib_session.py is accepted (calib_particle, momentum_*, …).
 """
+import fcntl
 import json
 import os
 import secrets
@@ -1946,6 +1947,116 @@ def _do_revoke_locked(cfg, reason, expected_subject_sha=None):
 
 
 #_____________________________________________________________________________
+def _hodo_rewind_can_coexist_with_d5(run, target_state, parent_state, target_step, target_index):
+    """Allow only a fenced, disjoint Hodo rewind beside a verified D5 worker."""
+    if (not isinstance(parent_state, dict)
+            or parent_state.get("mode") != "lane_coordinator"
+            or parent_state.get("status") != "running"
+            or parent_state.get("stop_requested")
+            or parent_state.get("gate_waiter")):
+        return False, "parent coordinator is not an idle lane coordinator", None
+    if target_step != "hodo_hdprm" or target_index != 0:
+        return False, "only the Hodo HDPRM start step may rewind beside D5", None
+    if (target_state.get("status") != "stopped"
+            or target_state.get("stop_requested")
+            or target_state.get("hold_requested")
+            or target_state.get("gate_waiter")):
+        return False, "target Hodo lane is not fully stopped", None
+
+    states = {path.parent.name: read_state_file(path) or {}
+              for path in iter_lane_state_paths(run)}
+    active = {name: state for name, state in states.items()
+              if state.get("status") in ("running", "held")}
+    if set(active) != {calib_lanes.LANE_D5} or active[calib_lanes.LANE_D5].get("status") != "running":
+        return False, f"active sibling lanes are {sorted(active)}", None
+    if (parent_state.get("lanes") or {}).get("hodo") != "stopped" or (parent_state.get("lanes") or {}).get("d5") != "running":
+        return False, "parent lane map does not match Hodo-stopped/D5-running", None
+
+    from common.lib import calib_recovery
+    hodo_execution = target_state.get("worker_execution") or {}
+    hodo_authority = calib_recovery.authority(run, calib_lanes.LANE_HODO)
+    hodo_owner = hodo_authority.get("owner") or {}
+    if (not hodo_execution
+            or hodo_authority.get("phase") != "stopped"
+            or hodo_authority.get("execution_id") != hodo_execution.get("execution_id")
+            or hodo_authority.get("generation") != hodo_execution.get("generation")):
+        return False, "Hodo execution authority is not stopped at the saved owner", None
+    if (calib_lanes.process_status(hodo_owner) != "dead"
+            or calib_lanes.heartbeat_status(hodo_owner) != "stopped"):
+        return False, "Hodo worker/heartbeat has not both reached stopped", None
+    waiter = target_state.get("gate_waiter_owner")
+    if target_state.get("gate_waiter") or (waiter and calib_lanes.process_status(waiter) != "dead"):
+        return False, "Hodo gate waiter may still be alive", None
+    lease_path = calib_recovery.folder(run, calib_lanes.LANE_HODO) / f"execution_{hodo_execution['generation']}.lock"
+    if not lease_path.is_file():
+        return False, "Hodo execution lock is missing; release cannot be verified", None
+
+    d5_state = active[calib_lanes.LANE_D5]
+    d5_execution = d5_state.get("worker_execution") or {}
+    d5_info = calib_recovery.inspect_worker(run, calib_lanes.LANE_D5)
+    d5_owner = d5_info.get("owner") or {}
+    if (d5_state.get("status") != "running"
+            or d5_info.get("authority_phase") != "active"
+            or d5_info.get("generation") != d5_execution.get("generation")
+            or (calib_recovery.authority(run, calib_lanes.LANE_D5).get("execution_id")
+                != d5_execution.get("execution_id"))
+            or calib_lanes.process_status(d5_owner) != "alive"
+            or calib_lanes.heartbeat_status(d5_owner) != "active"):
+        return False, "D5 is not a verified active worker", None
+
+    hodo_parameters = set(calib_recovery._parameter_paths(run, calib_lanes.LANE_HODO))
+    d5_parameters = set(calib_recovery._parameter_paths(run, calib_lanes.LANE_D5))
+    if hodo_parameters.intersection(d5_parameters):
+        return False, "Hodo and D5 parameter paths overlap", None
+
+    # Group setup creates only missing UserParams; never allow that beside D5.
+    from common.lib import hodo_group
+    group_configs = set()
+    for raw in (target_state.get("plan") or {}).get("steps") or []:
+        opts = raw.get("opts") if isinstance(raw, dict) else {}
+        group_config = (opts or {}).get("group_config")
+        if group_config:
+            group_configs.add(str(group_config))
+    if len(group_configs) != 1:
+        return False, "Hodo group configuration is missing or ambiguous", None
+    try:
+        group = hodo_group.load_group(next(iter(group_configs)))
+    except (OSError, TypeError, ValueError) as error:
+        return False, f"Hodo group configuration cannot be verified: {error}", None
+    if group is None:
+        return False, "Hodo group configuration is invalid", None
+    user_dir = Path(config.PARAM_DIR) / "USER" / config.SUB_DIR
+    missing_user_params = [
+        int(member) for member in group["runs"]
+        if not (user_dir / f"UserParam_run{int(member):05d}").is_file()
+    ]
+    if missing_user_params:
+        return False, f"group UserParam files are missing for {missing_user_params}", None
+
+    # Keep the normal execution lease held through the state archive/write below.
+    try:
+        lease = lease_path.open("r+")
+        fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        try:
+            lease.close()
+        except (UnboundLocalError, OSError):
+            pass
+        return False, "Hodo execution lock is still held or unreadable", None
+    latest_state = read_state(run, lane=calib_lanes.LANE_HODO) or {}
+    latest_authority = calib_recovery.authority(run, calib_lanes.LANE_HODO)
+    if (latest_state.get("status") != "stopped"
+            or latest_state.get("worker_execution") != hodo_execution
+            or latest_authority.get("phase") != "stopped"
+            or latest_authority.get("execution_id") != hodo_execution.get("execution_id")
+            or latest_authority.get("generation") != hodo_execution.get("generation")):
+        fcntl.flock(lease.fileno(), fcntl.LOCK_UN)
+        lease.close()
+        return False, "Hodo state/owner changed while acquiring its execution lock", None
+    return True, "verified Hodo owner stopped; D5 active owner and parameter scopes are disjoint", lease
+
+
+#_____________________________________________________________________________
 def do_rewind(
     cfg, lane, target_step, *, target_index=None, confirmed_dead_pid=None,
     reopen_completed=False, expected_subject_sha=None, qa_only=False,
@@ -2032,10 +2143,19 @@ def do_rewind(
             f"{current_index}; rewind cannot advance a lane"
         )
 
-    # Rewinding one lane while another lane is active can race shared parameters.
+    if qa_only and (lane not in ("bcin", "bcout") or target_step != "dc_reso"
+                    or target_index != len(plan_steps) - 1):
+        runner.fail("QA-only rewind requires the final dc_reso step of BcIn/BcOut")
+
+    # Rewinding normally requires every lane to be idle. A stopped grouped
+    # Hodo lane may be rewound beside D5 only after both execution locks and
+    # the independent parameter scopes are verified.
     top_state = read_state(run, lane="")
-    if top_state and top_state.get("status") in ("running", "held"):
-        runner.fail(f"run{run:05d}: coordinator is still active")
+    coordinator_active = bool(top_state and top_state.get("status") in ("running", "held"))
+    allow_disjoint_hodo_d5 = False
+    rewind_execution_lease = None
+    if coordinator_active and lane != calib_lanes.LANE_HODO:
+        runner.fail(f"run{run:05d}: coordinator is still active (target is not Hodo)")
     if dead_pid is None:
         for other_path in iter_lane_state_paths(run):
             other_lane = other_path.parent.name
@@ -2043,115 +2163,131 @@ def do_rewind(
                 continue
             other_state = read_state_file(other_path) or {}
             if other_state.get("status") in ("running", "held"):
+                # Defer the narrowly eligible D5 case to the full owner/lease
+                # validation below; this branch grants no rewind permission.
+                if (coordinator_active and lane == calib_lanes.LANE_HODO
+                        and other_lane == calib_lanes.LANE_D5
+                        and other_state.get("status") == "running"):
+                    continue
                 runner.fail(
                     f"run{run:05d}: lane [{other_lane}] is "
                     f"{other_state.get('status') or 'active'}; stop/resolve it first"
                 )
-
-    if qa_only and (lane not in ("bcin", "bcout") or target_step != "dc_reso"
-                    or target_index != len(plan_steps) - 1):
-        runner.fail("QA-only rewind requires the final dc_reso step of BcIn/BcOut")
+    if coordinator_active:
+        (allow_disjoint_hodo_d5, reason,
+         rewind_execution_lease) = _hodo_rewind_can_coexist_with_d5(
+            run, state, top_state, target_step, target_index,
+        )
+        if not allow_disjoint_hodo_d5:
+            runner.fail(f"run{run:05d}: coordinator is still active ({reason})")
 
     path = state_path(run, lane=lane)
-    with locked_path(path):
-        # Re-read under the state lock so a concurrent resume cannot be overwritten.
-        state = read_state(run, lane=lane)
-        state_stopped = bool(state and state.get("status") == "stopped")
-        state_dead_worker = bool(
-            state and state.get("status") == "running"
-            and state.get("stop_requested") is True
-            and dead_pid is not None
-        )
-        state_reopening = reopening and completed_reopen_matches(state)
-        if not state_stopped and not state_dead_worker and not state_reopening:
-            runner.fail(f"run{run:05d}: lane [{lane}] changed while preparing rewind")
-        if state_dead_worker:
-            try:
-                os.kill(dead_pid, 0)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                runner.fail(f"cannot re-verify worker PID {dead_pid}: permission denied")
-            else:
-                runner.fail(f"worker PID {dead_pid} became active while preparing rewind")
-        session_path = None
-        original_session = None
-        updated_session = None
-        if qa_only:
-            import copy
-            require_resume_plan(cfg_for_lane_resume(cfg, lane), state)
-            session_path = lane_session_path(run, lane)
-            if not session_path.is_file():
-                runner.fail("QA refresh requires the saved lane session")
-            original_session = calib_yaml_io.read_yaml_retry(session_path, require_mapping=True)
-            updated_session = copy.deepcopy(original_session)
-            name, saved_opts = normalize_step(updated_session["steps"][target_index], target_index)
-            if name != "dc_reso":
-                runner.fail("saved lane session has a different final step")
-            updated_session["steps"][target_index] = {
-                "dc_reso": {**saved_opts, "qa_only": True},
-            }
-
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        archive = path.parent / "rewind_history" / f"{stamp}_{secrets.token_hex(4)}.json"
-        write_json(archive, state)
-        if qa_only:
-            shutil.copy2(session_path, archive.with_suffix(".session.yml"))
-
-        approval = state.get("approval")
-        approval_sha = (approval.get("subject_sha")
-                        if isinstance(approval, dict) else None)
-        previous_step = state.get("step")
-        previous_index = current_index
-        state["status"] = "stopped"
-        state["finished"] = False
-        state["step"] = target_step
-        state["index"] = target_index
-        state["opts"] = dict((plan_steps[target_index] or {}).get("opts") or {})
-        state["rc"] = runner.EXIT_FAIL
-        state["steps"] = [
-            row for row in (state.get("steps") or [])
-            if isinstance(row, dict) and isinstance(row.get("index"), int)
-            and row["index"] < target_index
-        ]
-        state["unverified"] = [
-            index for index in (state.get("unverified") or [])
-            if isinstance(index, int) and index < target_index
-        ]
-        for key in (
-            "hold", "hold_reason", "hold_requested", "stop_requested",
-            "gate_waiter", "waiter_pid", "approval", "approval_post",
-        ):
-            state.pop(key, None)
-        state["updated_at"] = utc_now()
-        state["last_rewind"] = {
-            "from_step": previous_step, "from_index": previous_index,
-            "to_step": target_step, "to_index": target_index,
-            "archive": str(archive), "at": state["updated_at"],
-        }
-        if state_reopening:
-            state["last_rewind"].update(
-                reopened_completed=True, previous_subject_sha=str(expected_subject_sha),
+    try:
+        with locked_path(path):
+            # Re-read under the state lock so a concurrent resume cannot be overwritten.
+            state = read_state(run, lane=lane)
+            state_stopped = bool(state and state.get("status") == "stopped")
+            state_dead_worker = bool(
+                state and state.get("status") == "running"
+                and state.get("stop_requested") is True
+                and dead_pid is not None
             )
-        if qa_only:
-            state["opts"]["qa_only"] = True
-            state["last_rewind"]["qa_only"] = True
-            state["plan"] = dict(state["plan"], steps=[
-                dict(row, opts=dict(row.get("opts") or {}, qa_only=True))
-                if index == target_index else row
-                for index, row in enumerate(state["plan"]["steps"])
-            ])
-            try:
-                calib_yaml_io.write_yaml_atomic(session_path, updated_session)
-                _, check_cfg = load_config(session_path)
-                require_resume_plan(check_cfg, state)
+            state_reopening = reopening and completed_reopen_matches(state)
+            if not state_stopped and not state_dead_worker and not state_reopening:
+                runner.fail(f"run{run:05d}: lane [{lane}] changed while preparing rewind")
+            if state_dead_worker:
+                try:
+                    os.kill(dead_pid, 0)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    runner.fail(f"cannot re-verify worker PID {dead_pid}: permission denied")
+                else:
+                    runner.fail(f"worker PID {dead_pid} became active while preparing rewind")
+            session_path = None
+            original_session = None
+            updated_session = None
+            if qa_only:
+                import copy
+                require_resume_plan(cfg_for_lane_resume(cfg, lane), state)
+                session_path = lane_session_path(run, lane)
+                if not session_path.is_file():
+                    runner.fail("QA refresh requires the saved lane session")
+                original_session = calib_yaml_io.read_yaml_retry(session_path, require_mapping=True)
+                updated_session = copy.deepcopy(original_session)
+                name, saved_opts = normalize_step(updated_session["steps"][target_index], target_index)
+                if name != "dc_reso":
+                    runner.fail("saved lane session has a different final step")
+                updated_session["steps"][target_index] = {
+                    "dc_reso": {**saved_opts, "qa_only": True},
+                }
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            archive = path.parent / "rewind_history" / f"{stamp}_{secrets.token_hex(4)}.json"
+            write_json(archive, state)
+            if qa_only:
+                shutil.copy2(session_path, archive.with_suffix(".session.yml"))
+
+            approval = state.get("approval")
+            approval_sha = (approval.get("subject_sha")
+                            if isinstance(approval, dict) else None)
+            previous_step = state.get("step")
+            previous_index = current_index
+            state["status"] = "stopped"
+            state["finished"] = False
+            state["step"] = target_step
+            state["index"] = target_index
+            state["opts"] = dict((plan_steps[target_index] or {}).get("opts") or {})
+            state["rc"] = runner.EXIT_FAIL
+            state["steps"] = [
+                row for row in (state.get("steps") or [])
+                if isinstance(row, dict) and isinstance(row.get("index"), int)
+                and row["index"] < target_index
+            ]
+            state["unverified"] = [
+                index for index in (state.get("unverified") or [])
+                if isinstance(index, int) and index < target_index
+            ]
+            for key in (
+                "hold", "hold_reason", "hold_requested", "stop_requested",
+                "gate_waiter", "waiter_pid", "approval", "approval_post",
+            ):
+                state.pop(key, None)
+            state["updated_at"] = utc_now()
+            state["last_rewind"] = {
+                "from_step": previous_step, "from_index": previous_index,
+                "to_step": target_step, "to_index": target_index,
+                "archive": str(archive), "at": state["updated_at"],
+            }
+            if state_reopening:
+                state["last_rewind"].update(
+                    reopened_completed=True, previous_subject_sha=str(expected_subject_sha),
+                )
+            if qa_only:
+                state["opts"]["qa_only"] = True
+                state["last_rewind"]["qa_only"] = True
+                state["plan"] = dict(state["plan"], steps=[
+                    dict(row, opts=dict(row.get("opts") or {}, qa_only=True))
+                    if index == target_index else row
+                    for index, row in enumerate(state["plan"]["steps"])
+                ])
+                try:
+                    calib_yaml_io.write_yaml_atomic(session_path, updated_session)
+                    _, check_cfg = load_config(session_path)
+                    require_resume_plan(check_cfg, state)
+                    write_state(run, state, lane=lane)
+                except BaseException:
+                    calib_yaml_io.write_yaml_atomic(session_path, original_session)
+                    write_state(run, read_state_file(archive), lane=lane)
+                    raise
+            else:
                 write_state(run, state, lane=lane)
-            except BaseException:
-                calib_yaml_io.write_yaml_atomic(session_path, original_session)
-                write_state(run, read_state_file(archive), lane=lane)
-                raise
-        else:
-            write_state(run, state, lane=lane)
+    finally:
+        if rewind_execution_lease is not None:
+            fcntl = __import__("fcntl")
+            fcntl.flock(rewind_execution_lease.fileno(), fcntl.LOCK_UN)
+            rewind_execution_lease.close()
+
 
     if approval_sha:
         calib_approval.append_approval_journal(run, {

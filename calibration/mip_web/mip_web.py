@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -124,9 +125,97 @@ class App:
             raise ValueError("BH2 channel is invalid")
         return int(match[1]), match[2].upper()
 
+    def supersede_replaced_failure(self, doc):
+        job = doc.get("job") or {}
+        if job.get("status") != "failed" or not job.get("state_path"):
+            return False
+        expected_path = self.base / "lanes" / "hodo" / "calib_dispatch_state.json"
+        try:
+            if Path(job["state_path"]).resolve() != expected_path.resolve():
+                return False
+            state = read_json(expected_path)
+        except (OSError, ValueError, TypeError):
+            return False
+        execution = state.get("worker_execution") if isinstance(state, dict) else None
+        if (not isinstance(execution, dict) or execution.get("lane") != "hodo"
+                or execution.get("run") != self.run or not execution.get("execution_id")):
+            return False
+        try:
+            started_at = float(job["started_at"])
+            state_updated_at = datetime.fromisoformat(
+                str(state.get("updated_at", "")).replace("Z", "+00:00")
+            ).timestamp()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if state_updated_at <= started_at:
+            return False
+
+        old_worker = job.get("worker") or {}
+        heartbeat = str(old_worker.get("heartbeat") or "")
+        match = re.search(r"/executions/([^/]+)/worker_heartbeat\.json$", heartbeat)
+        old_execution_id = match.group(1) if match else None
+        new_execution_id = str(execution["execution_id"])
+        worker_fields = ("host", "pid", "start_ticks", "boot_id")
+        new_worker = state.get("worker") or {}
+        identity_changes = [
+            key for key in worker_fields
+            if old_worker.get(key) is not None and new_worker.get(key) is not None
+            and old_worker.get(key) != new_worker.get(key)
+        ]
+        replaced = (old_execution_id is not None and old_execution_id != new_execution_id)
+        if old_execution_id is None and len(identity_changes) >= 2:
+            replaced = True
+        if not replaced:
+            return False
+
+        state_status = state.get("status")
+        if state_status == "running":
+            process = calib_lanes.process_status(new_worker)
+            heartbeat_status = calib_lanes.heartbeat_status(new_worker)
+            if process != "alive" and heartbeat_status != "active":
+                return False
+            replacement_status = "superseded"
+            message = "旧workerの失敗表示は現在稼働中のHodo実行に置き換わりました。保存済みの手直し設定は維持しています。"
+            notice = "新しいHodo実行が進行中です。旧実行の失敗表示は履歴へ移しました。"
+        elif state_status == "held":
+            hold = state.get("hold") or {}
+            if (not isinstance(hold, dict) or not hold.get("id")
+                    or hold.get("step") != self.expected_step or hold.get("rc") != 0):
+                return False
+            replacement_status = "superseded"
+            message = "旧workerの失敗表示は、新しいQAの確認待ちに置き換わりました。保存済みの手直し設定は維持しています。"
+            notice = "新しいQAが確認待ちです。旧実行の失敗表示は履歴へ移しました。"
+        elif state_status in ("failed", "stopped"):
+            replacement_status = "failed"
+            current_step = state.get("step") or "不明な段階"
+            current_rc = state.get("rc", state.get("last_rc", "不明"))
+            status_label = "失敗" if state_status == "failed" else "停止"
+            message = (f"新しいHodo実行も{status_label}しました（{current_step}, rc={current_rc}）。"
+                       "現在のログを確認してください。旧Web実行は履歴に保存しました。")
+            notice = f"新しいHodo実行は{status_label}状態です。"
+        else:
+            return False
+
+        archived_at = time.time()
+        history = doc.setdefault("job_history", [])
+        history.append({**job, "archived_at": archived_at,
+                        "replaced_by_execution_id": new_execution_id})
+        doc["job"] = {**job, "status": replacement_status,
+                      "phase": "superseded" if replacement_status == "superseded" else "failed",
+                      "superseded_at": archived_at,
+                      "superseded_by_execution_id": new_execution_id,
+                      "message": message}
+        if replacement_status == "failed":
+            doc["job"].update(worker=new_worker, worker_execution=execution,
+                              execution_id=new_execution_id, started_at=state_updated_at)
+        doc["notice"] = notice
+        write_json(self.staging_path, doc)
+        return True
+
     def document(self):
         current = self.fingerprint()
         doc = read_json(self.staging_path, {"fingerprint": current, "staged": {}, "receipts": {}, "revision": 0})
+        self.supersede_replaced_failure(doc)
         job = doc.get("job") or {}
         state = {}
         if job.get("status") == "running":

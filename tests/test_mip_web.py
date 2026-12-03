@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,6 +118,121 @@ class MipWebTests(unittest.TestCase):
         web.write_json(state_path, state)
         self.app.gate = lambda: (state_path, state, hold)
         return state_path, hold
+
+    def test_replaced_old_failure_is_archived_without_losing_manual_settings(self):
+        state_path, _ = self.install_gate()
+        now = datetime.now(timezone.utc)
+        current_owner = {"host": "cw04", "pid": 222, "start_ticks": "2000",
+                         "boot_id": "new-boot", "heartbeat": str(Path(self.directory.name) /
+                         "executions/new-exec/worker_heartbeat.json")}
+        state = {"run": 12, "status": "running", "step": "hodo_hdprm", "index": 0,
+                 "updated_at": now.isoformat(),
+                 "worker_execution": {"run": 12, "lane": "hodo", "execution_id": "new-exec"},
+                 "worker": current_owner, "hold": None}
+        web.write_json(state_path, state)
+        old_owner = {"host": "cw06", "pid": 111, "start_ticks": "1000",
+                     "boot_id": "old-boot", "heartbeat": str(Path(self.directory.name) /
+                     "executions/old-exec/worker_heartbeat.json")}
+        doc = web.read_json(self.app.staging_path, {"fingerprint": self.source, "staged": {},
+                                                    "receipts": {}, "revision": 0})
+        doc.update(fingerprint=self.source, staged={"bh2-3-u": {"settings": self.settings}},
+                   receipts={"bh2-3-u": "kept-receipt"}, revision=4,
+                   job={"status": "failed", "phase": "failed", "state_path": str(state_path),
+                        "worker": old_owner, "started_at": now.timestamp() - 60,
+                        "message": "古い実行の失敗"})
+        web.write_json(self.app.staging_path, doc)
+        saved = {"fit": {"BH2": {"hdprm": {"bh2-3-u": {"mip_fit": {"K": self.settings}}}}}}
+        web.fit_overrides.save(12, saved)
+        saved_bytes = web.fit_overrides.overrides_path(12).read_bytes()
+
+        with patch.object(web.calib_lanes, "process_status", return_value="alive"), \
+             patch.object(web.calib_lanes, "heartbeat_status", return_value="active"):
+            result = self.app.state()
+
+        self.assertEqual("superseded", result["job"]["status"])
+        self.assertIn("新しいHodo実行", result["notice"])
+        self.assertEqual("new-exec", result["job"]["superseded_by_execution_id"])
+        persisted = web.read_json(self.app.staging_path, {})
+        self.assertEqual("failed", persisted["job_history"][0]["status"])
+        self.assertIn("executions/old-exec/", persisted["job_history"][0]["worker"]["heartbeat"])
+        self.assertEqual({"bh2-3-u": {"settings": self.settings}}, result["staged"])
+        self.assertEqual({"bh2-3-u": "kept-receipt"}, persisted["receipts"])
+        self.assertEqual(saved_bytes, web.fit_overrides.overrides_path(12).read_bytes())
+
+    def test_new_failed_execution_remains_visible_instead_of_being_superseded(self):
+        state_path, _ = self.install_gate()
+        now = datetime.now(timezone.utc)
+        new_owner = {"host": "cw04", "pid": 222, "start_ticks": "2000", "boot_id": "new-boot",
+                     "heartbeat": str(Path(self.directory.name) / "executions/new-failed/worker_heartbeat.json")}
+        state = {"run": 12, "status": "failed", "step": "hodo_hdprm", "index": 0, "rc": 1,
+                 "updated_at": now.isoformat(),
+                 "worker_execution": {"run": 12, "lane": "hodo", "execution_id": "new-failed"},
+                 "worker": new_owner, "hold": None}
+        web.write_json(state_path, state)
+        old_owner = {"host": "cw06", "pid": 111, "start_ticks": "1000", "boot_id": "old-boot",
+                     "heartbeat": str(Path(self.directory.name) / "executions/old-failed/worker_heartbeat.json")}
+        doc = web.read_json(self.app.staging_path, {"fingerprint": self.source, "staged": {},
+                                                    "receipts": {}, "revision": 0})
+        doc.update(fingerprint=self.source,
+                   job={"status": "failed", "phase": "failed", "state_path": str(state_path),
+                        "worker": old_owner, "started_at": now.timestamp() - 60,
+                        "message": "古い実行の失敗"})
+        web.write_json(self.app.staging_path, doc)
+        with patch.object(web.local_key_preflight, "failure_for_state", return_value=None):
+            result = self.app.state()
+        self.assertEqual("failed", result["job"]["status"])
+        self.assertIn("新しいHodo実行も失敗", result["job"]["message"])
+        self.assertIn("hodo_hdprm, rc=1", result["job"]["message"])
+        persisted = web.read_json(self.app.staging_path, {})
+        self.assertEqual("new-failed", persisted["job"]["execution_id"])
+        self.assertEqual("古い実行の失敗", persisted["job_history"][0]["message"])
+
+    def test_new_successful_hold_can_supersede_old_failure(self):
+        state_path, _ = self.install_gate()
+        now = datetime.now(timezone.utc)
+        new_owner = {"host": "cw04", "pid": 222, "start_ticks": "2000", "boot_id": "new-boot",
+                     "heartbeat": str(Path(self.directory.name) / "executions/new-hold/worker_heartbeat.json")}
+        state = {"run": 12, "status": "held", "step": "hodo_hdprm", "index": 0, "rc": 0,
+                 "updated_at": now.isoformat(),
+                 "worker_execution": {"run": 12, "lane": "hodo", "execution_id": "new-hold"},
+                 "worker": new_owner,
+                 "hold": {"id": "new-qa-hold", "step": "hodo_hdprm", "rc": 0}}
+        web.write_json(state_path, state)
+        old_owner = {"host": "cw06", "pid": 111, "start_ticks": "1000", "boot_id": "old-boot",
+                     "heartbeat": str(Path(self.directory.name) / "executions/old-hold/worker_heartbeat.json")}
+        doc = web.read_json(self.app.staging_path, {"fingerprint": self.source, "staged": {},
+                                                    "receipts": {}, "revision": 0})
+        doc.update(fingerprint=self.source,
+                   job={"status": "failed", "phase": "failed", "state_path": str(state_path),
+                        "worker": old_owner, "started_at": now.timestamp() - 60,
+                        "message": "古い実行の失敗"})
+        web.write_json(self.app.staging_path, doc)
+        result = self.app.state()
+        self.assertEqual("superseded", result["job"]["status"])
+        self.assertIn("新しいQAの確認待ち", result["job"]["message"])
+        self.assertIn("新しいQAが確認待ち", result["notice"])
+
+    def test_failed_job_for_same_execution_is_not_superseded(self):
+        state_path, _ = self.install_gate()
+        now = datetime.now(timezone.utc)
+        owner = {"host": "cw04", "pid": 222, "start_ticks": "2000", "boot_id": "same-boot",
+                 "heartbeat": str(Path(self.directory.name) / "executions/same-exec/worker_heartbeat.json")}
+        state = {"run": 12, "status": "failed", "updated_at": now.isoformat(),
+                 "worker_execution": {"run": 12, "lane": "hodo", "execution_id": "same-exec"},
+                 "worker": owner}
+        web.write_json(state_path, state)
+        doc = web.read_json(self.app.staging_path, {"fingerprint": self.source, "staged": {},
+                                                    "receipts": {}, "revision": 0})
+        doc.update(fingerprint=self.source,
+                   job={"status": "failed", "phase": "failed", "state_path": str(state_path),
+                        "worker": owner, "started_at": now.timestamp() - 60,
+                        "message": "今回の失敗"})
+        web.write_json(self.app.staging_path, doc)
+        with patch.object(web.local_key_preflight, "failure_for_state", return_value=None):
+            result = self.app.state()
+        self.assertEqual("failed", result["job"]["status"])
+        self.assertEqual("今回の失敗", result["job"]["message"])
+        self.assertFalse(web.read_json(self.app.staging_path, {}).get("job_history"))
 
     def test_write_changes_only_staged_channel_and_particle(self):
         self.staged()
