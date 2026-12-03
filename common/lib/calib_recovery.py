@@ -220,6 +220,63 @@ def phc_checkpoint(run, lane, state, group=None):
             "target": str(target), "sha256": sha}
 
 
+def _parameter_paths(run, lane):
+    kinds = ("HDPRM", "HDPHC", "USER") if lane == "hodo" else ("DCGEO", "DCTDC", "DCDRFT", "TM")
+    return sorted({
+        path
+        for kind in kinds
+        for path in (Path(config.PARAM_DIR)/kind/config.SUB_DIR).glob(f"*run{run:05d}*")
+        if path.is_file() and not path.name.endswith(".lock")
+    })
+
+
+def _is_undecided_step_gate_waiter(run, lane, state, from_host):
+    hold = state.get("hold")
+    if (lane != "hodo" or state.get("status") != "held"
+            or not isinstance(hold, dict)
+            or hold.get("source") != "step_gate"
+            or hold.get("decision") is not None
+            or hold.get("rc") != 0
+            or hold.get("lane") != lane
+            or hold.get("step") != state.get("step")
+            or hold.get("index") != state.get("index")
+            or not state.get("gate_waiter")
+            or state.get("stop_requested")
+            or state.get("hold_requested")):
+        return False
+
+    waiter_owner = state.get("gate_waiter_owner")
+    record = authority(run, lane)
+    owner = record.get("owner") or {}
+    heartbeat_path = owner.get("heartbeat")
+    if (record.get("phase") != "active" or not waiter_owner or waiter_owner != owner
+            or str(owner.get("host") or "").split(".")[0] != str(from_host).split(".")[0]
+            or not heartbeat_path):
+        return False
+    try:
+        heartbeat = load(heartbeat_path)
+    except (OSError, ValueError):
+        return False
+    if heartbeat.get("status") != "active" or heartbeat.get("owner") != owner:
+        return False
+
+    hold_id = str(hold.get("id") or "")
+    if not hold_id:
+        return False
+    from calibration.scripts import calib_dispatch as cd
+    journal = cd.hold_journal_path(run)
+    if not journal.is_file():
+        return False
+    try:
+        events = [json.loads(line) for line in journal.read_text().splitlines() if line.strip()]
+    except (OSError, json.JSONDecodeError):
+        return False
+    if any(not isinstance(event, dict) for event in events):
+        return False
+    related = [event for event in events if str(event.get("hold_id") or "") == hold_id]
+    return bool(related and related[-1].get("event") == "hold" and not related[-1].get("action"))
+
+
 def recover_lane(cfg, lane, *, from_host, assume_host_down, expected_owner_sha, reason,
                  job_dirs=(), min_stale_seconds=120.0, dry_run=False):
     """Record an operator assumption, not a fabricated process-death check."""
@@ -236,7 +293,22 @@ def recover_lane(cfg, lane, *, from_host, assume_host_down, expected_owner_sha, 
     base = folder(run, lane)
     state_path = cd.state_path(run, lane=lane)
     record_path = base/"worker_authority.json"
-    with locked_path(state_path), locked_path(record_path):
+    parent_state_path = cd.state_path(run, lane="")
+    other_state_paths = [
+        cd.state_path(run, lane=other)
+        for other in LANES if other != lane and cd.state_path(run, lane=other).is_file()
+    ]
+    coexisting_gate_waiters = []
+    with ExitStack() as state_locks:
+        state_locks.enter_context(locked_path(state_path))
+        state_locks.enter_context(locked_path(record_path))
+        if parent_state_path.is_file():
+            state_locks.enter_context(locked_path(parent_state_path))
+        for other_path in sorted(other_state_paths, key=str):
+            state_locks.enter_context(locked_path(other_path))
+        parent_state = cd.read_state(run, lane="")
+        if (parent_state and parent_state.get("status") not in ("stopped", "done")):
+            raise ValueError("Parent coordinator is active or unresolved")
         state = cd.read_state(run, lane=lane)
         hb_path = calib_lanes.worker_heartbeat_path(run) if calib_lanes.active_lane() == lane else base/"worker_heartbeat.json"
         previous_authority = load(record_path)
@@ -251,10 +323,30 @@ def recover_lane(cfg, lane, *, from_host, assume_host_down, expected_owner_sha, 
             raise ValueError("Request a normal lane stop first; recovery requires running+stop_requested")
         if heartbeat.get("status") != "active" or time.time()-float(heartbeat.get("epoch", 0)) < min_stale_seconds:
             raise ValueError("Worker heartbeat is not stale; takeover refused")
+        target_params = {path.resolve() for path in _parameter_paths(run, lane)}
         for other in LANES:
+            if other == lane:
+                continue
             other_state = cd.read_state(run, lane=other)
-            if other != lane and other_state and other_state.get("status") in ("running", "held"):
+            if not other_state or other_state.get("status") not in ("running", "held"):
+                continue
+            # Only a confirmed, undecided Hodo gate waiter may coexist with a
+            # DC takeover; it is not running a step and its state stays locked.
+            if not _is_undecided_step_gate_waiter(run, other, other_state, from_host):
                 raise ValueError(f"Another lane {other} is active")
+            overlap = target_params.intersection(
+                path.resolve() for path in _parameter_paths(run, other)
+            )
+            if overlap:
+                raise ValueError(
+                    f"Held {other} step gate shares parameters with {lane}: "
+                    + ", ".join(sorted(path.name for path in overlap))
+                )
+            hold = other_state["hold"]
+            coexisting_gate_waiters.append({
+                "lane": other, "hold_id": hold.get("id"), "step": hold.get("step"),
+                "index": hold.get("index"), "owner": other_state.get("gate_waiter_owner"),
+            })
         cd.require_resume_plan(cd.cfg_for_lane_resume(cfg, lane), state)
         if not previous_authority and not job_dirs:
             raise ValueError("A legacy worker requires explicit obsolete --retire-job-dir paths")
@@ -277,8 +369,7 @@ def recover_lane(cfg, lane, *, from_host, assume_host_down, expected_owner_sha, 
         write_json(archive/"heartbeat.json", heartbeat)
         write_json(archive/"authority.json", previous_authority)
         suffix = "K" if cfg.get("kaon") else "Pi"
-        kinds = ("HDPRM", "HDPHC", "USER") if lane == "hodo" else ("DCGEO", "DCTDC", "DCDRFT", "TM")
-        params = sorted({p for kind in kinds for p in (Path(config.PARAM_DIR)/kind/config.SUB_DIR).glob(f"*run{run:05d}*") if p.is_file() and not p.name.endswith(".lock")})
+        params = _parameter_paths(run, lane)
         with ExitStack() as locks:
             for p in params:
                 locks.enter_context(exclusive_param_lock(p, timeout_s=2))
@@ -288,7 +379,9 @@ def recover_lane(cfg, lane, *, from_host, assume_host_down, expected_owner_sha, 
             recovery = {"assumption": "operator_assumed_host_down", "verified_dead": False,
                         "from_host": from_host, "old_owner": owner, "reason": reason,
                         "at_epoch": time.time(), "archive": str(archive),
-                        "local_nodes": os.environ.get("E72_LOCAL_NODES", "")}
+                        "local_nodes": os.environ.get("E72_LOCAL_NODES", ""),
+                        "parent_status": (parent_state or {}).get("status"),
+                        "preserved_gate_waiters": coexisting_gate_waiters}
             generation = secrets.token_hex(12)
             write_json(record_path, {"schema": 1, "generation": generation, "phase": "pending",
                                     "allowed_host": socket.gethostname().split(".")[0],
