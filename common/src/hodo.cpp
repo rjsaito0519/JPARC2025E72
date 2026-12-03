@@ -1694,6 +1694,57 @@ namespace ana_helper {
 
         c->cd(n_c);
         // gPad->SetLogy(1);
+        if (settings && settings->function == "median") {
+            MipFitState state;
+            state.parameters = settings->parameters;
+            state.lower = settings->lower;
+            state.upper = settings->upper;
+            state.function = "median";
+            state.status = -1;
+            state.covariance = -1;
+            state.ndf = 0;
+            state.statistics = summarize_mip_statistics(h, settings->lower, settings->upper);
+            state.success = state.statistics.valid;
+            if (!state.success) state.rejection_reason = "empty_statistics_range";
+            else {
+                state.parameters[0] = state.statistics.entries;
+                state.parameters[1] = state.statistics.median;
+                const double spread = state.statistics.error*std::sqrt(state.statistics.selected_entries);
+                state.parameters[2] = std::max(h->GetBinWidth(1), spread);
+                state.parameters[3] = 0.;
+            }
+            FitResult result;
+            result.par = {state.statistics.entries, state.statistics.median,
+                          state.parameters[2], 0.};
+            result.err = {0., 0., 0., 0.};
+            result.migrad_stats = -1;
+            result.covariance_status = -1;
+            result.fit_valid = state.success;
+            result.fit_method = state.success ? "median" : "invalid";
+            h->GetXaxis()->SetRangeUser(settings->lower, settings->upper);
+            h->Draw();
+            if (state.success) {
+                for (const auto position : {settings->lower, settings->upper,
+                                            state.statistics.mean, state.statistics.median}) {
+                    auto* line = new TLine(position, 0., position, h->GetMaximum());
+                    line->SetLineColor(position == state.statistics.median ? kRed+1 : kGray+2);
+                    line->SetLineStyle(position == state.statistics.median ? 1 : 2);
+                    line->SetLineWidth(position == state.statistics.median ? 3 : 1);
+                    line->Draw("same");
+                }
+                TLatex note;
+                note.SetNDC();
+                note.SetTextSize(.035);
+                note.DrawLatex(.45, .85, Form("ToT median %.2f; range [%.2f, %.2f]",
+                    state.statistics.median, settings->lower, settings->upper));
+                note.DrawLatex(.45, .79, Form("Selected %.0f entries", state.statistics.selected_entries));
+            } else {
+                draw_manual_rejection(state);
+            }
+            if (fit_state) *fit_state = state;
+            c->Update();
+            return result;
+        }
         if (settings) {
             MipFitState state;
             TF1* fitted = fit_manual_mip(h, *settings, state);

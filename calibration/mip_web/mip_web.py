@@ -640,6 +640,7 @@ class HodoApp(App):
         self.override_key = quantity+"_fit"
         self.allowed_functions = (["gaussian"] if quantity == "tdc" else
                                   ["gaussian", "landau", "mean", "median"] if self.generic_channel and quantity == "mip" else
+                                  ["gaussian", "landau", "median"] if self.generic_channel and quantity == "tot" else
                                   ["gaussian", "landau"] if self.generic_channel else
                                   ["mean", "median", "auto", "gaussian", "landau"])
         self.binary = PROJECT/"bin"/hodo_tuning.BINARY_NAME if self.generic_channel else BINARY

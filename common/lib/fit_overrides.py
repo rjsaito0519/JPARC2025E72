@@ -295,8 +295,16 @@ def validate_hdprm_fit(settings, quantity):
     validated = validate_t0_fit(settings) if quantity == "tdc" else validate_mip_fit(settings)
     if quantity != "tdc" and validated["function"] == "auto":
         raise ValueError("手直しする関数を選んでください")
-    if quantity != "mip" and validated["function"] in ("mean", "median"):
-        raise ValueError("統計値による較正はADC MIPのみ対応しています")
+    if validated["function"] == "mean" and quantity != "mip":
+        raise ValueError("平均値による較正はADC MIPのみ対応しています")
+    if validated["function"] == "median":
+        if quantity == "mip":
+            pass
+        elif quantity == "tot":
+            if validated["range_mode"] != "fixed":
+                raise ValueError("BHT ToT中央値は指定範囲を使うため、範囲モードは固定にしてください")
+        else:
+            raise ValueError("中央値による較正はADC MIPまたはBHT ToTのみ対応しています")
     return validated
 
 

@@ -90,9 +90,14 @@ read_hdprm_fit_settings(
         if (parsed.function != "gaussian" && parsed.function != "landau"
             && parsed.function != "mean" && parsed.function != "median")
             throw std::runtime_error("MIP override requires gaussian, landau, mean, or median: " + key);
-    } else if (quantity == "pedestal" || quantity == "tot") {
+    } else if (quantity == "pedestal") {
         if (parsed.function != "gaussian" && parsed.function != "landau")
-            throw std::runtime_error("pedestal/TOT override requires gaussian or landau: " + key);
+            throw std::runtime_error("pedestal override requires gaussian or landau: " + key);
+    } else if (quantity == "tot") {
+        const bool bht_tot_median = detector == "bht" && parsed.function == "median"
+            && parsed.range_mode == "fixed";
+        if (parsed.function != "gaussian" && parsed.function != "landau" && !bht_tot_median)
+            throw std::runtime_error("TOT override requires gaussian/landau, or fixed-range BHT median: " + key);
     } else {
         throw std::runtime_error("unsupported HDPRM quantity: " + quantity);
     }

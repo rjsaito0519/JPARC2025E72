@@ -80,7 +80,7 @@ def parameter_count(quantity):
 
 
 def units(quantity):
-    return "TDC channel" if quantity == "tdc" else "ToT" if quantity == "tot" else "ADC channel"
+    return "TDC channel" if quantity == "tdc" else "ToT channel" if quantity == "tot" else "ADC channel"
 
 
 def review_flag_key(row):
