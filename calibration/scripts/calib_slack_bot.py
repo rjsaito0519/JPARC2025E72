@@ -33,6 +33,7 @@ the background when no in-process waiter is present.
 """
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -434,6 +435,11 @@ def main():
         )
 
     app = build_app(bot_cfg)
+    owner_token = os.environ.get("E72_SLACK_BOT_OWNER_TOKEN")
+    acquired, lock_message = slack_bot_ensure.acquire_instance_lock(owner_token)
+    if not acquired:
+        runner.fail(f"Slack bot startup refused: {lock_message}")
+    runner.info(lock_message)
     slack_bot_ensure.start_heartbeat_loop()
     from common.lib import calib_slack_status
     calib_slack_status.start_status_loop(config_path=a.config)

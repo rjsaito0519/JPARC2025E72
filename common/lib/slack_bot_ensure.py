@@ -1,7 +1,7 @@
-"""Cluster-wide single Socket Mode calib Slack bot (shared heartbeat + lock).
+"""Cluster-wide single Socket Mode bot, protected by a shared lifetime lock.
 
-cw01–08 share OUTPUT_DIR. Only one bot process may run; ensure_slack_bot
-starts it on the calling host via tmux when the heartbeat is missing/stale.
+cw01–08 share OUTPUT_DIR. Only one fenced bot may publish the heartbeat or
+connect to Slack. Legacy heartbeats require an operator-coordinated restart.
 """
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -28,6 +30,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BOT_SCRIPT = PROJECT_ROOT / "calibration" / "scripts" / "calib_slack_bot.py"
 
 _heartbeat_stop: Optional[threading.Event] = None
+_INSTANCE_LOCK_FD: Optional[int] = None
+_INSTANCE_OWNER_TOKEN: Optional[str] = None
+_INSTANCE_HEARTBEAT_PUBLISHED = False
+_INSTANCE_LOCK_GUARD = threading.RLock()
 
 
 #_____________________________________________________________________________
@@ -43,6 +49,11 @@ def heartbeat_path() -> Path:
 #_____________________________________________________________________________
 def ensure_lock_path() -> Path:
     return slack_bot_dir() / "ensure.lock"
+
+
+#_____________________________________________________________________________
+def instance_lock_path() -> Path:
+    return slack_bot_dir() / "instance.lock"
 
 
 #_____________________________________________________________________________
@@ -95,28 +106,67 @@ def write_heartbeat(
     pid: Optional[int] = None,
     tmux_session: str = TMUX_SESSION,
     started_at: Optional[str] = None,
+    owner_token: Optional[str] = None,
 ) -> dict[str, Any]:
+    global _INSTANCE_HEARTBEAT_PUBLISHED
+    if _INSTANCE_LOCK_FD is None or not _INSTANCE_OWNER_TOKEN:
+        raise RuntimeError("Slack bot heartbeat requires the instance lock")
     slack_bot_dir().mkdir(parents=True, exist_ok=True)
-    prev = read_heartbeat() or {}
     now = _utc_now()
-    payload = {
-        "host": host or _hostname(),
-        "pid": int(pid if pid is not None else os.getpid()),
-        "tmux_session": str(tmux_session or TMUX_SESSION),
-        "started_at": started_at or prev.get("started_at") or now,
-        "updated_at": now,
-    }
-    path = heartbeat_path()
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    return payload
+    with _INSTANCE_LOCK_GUARD:
+        active_token = owner_token or _INSTANCE_OWNER_TOKEN
+        if _INSTANCE_OWNER_TOKEN and active_token != _INSTANCE_OWNER_TOKEN:
+            raise RuntimeError("Slack bot instance ownership was superseded")
+        if active_token and _INSTANCE_OWNER_TOKEN != active_token:
+            raise RuntimeError("Slack bot heartbeat requires the instance lock")
+        prev = read_heartbeat() or {}
+        if _INSTANCE_OWNER_TOKEN and _INSTANCE_HEARTBEAT_PUBLISHED:
+            if prev.get("owner_token") != _INSTANCE_OWNER_TOKEN:
+                raise RuntimeError("Slack bot instance ownership was superseded")
+        continuing_owner = bool(
+            _INSTANCE_OWNER_TOKEN
+            and prev.get("owner_token") == _INSTANCE_OWNER_TOKEN
+        )
+        payload = {
+            "host": host or _hostname(),
+            "pid": int(pid if pid is not None else os.getpid()),
+            "tmux_session": str(tmux_session or TMUX_SESSION),
+            "started_at": (
+                started_at
+                or (prev.get("started_at") if continuing_owner else None)
+                or now
+            ),
+            "updated_at": now,
+        }
+        if active_token:
+            payload["owner_token"] = active_token
+        path = heartbeat_path()
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.{os.getpid()}.",
+            suffix=f".{uuid.uuid4().hex}.tmp",
+            dir=path.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        if _INSTANCE_OWNER_TOKEN:
+            _INSTANCE_HEARTBEAT_PUBLISHED = True
+        return payload
 
 
 #_____________________________________________________________________________
-def clear_heartbeat_if_owner() -> None:
+def clear_heartbeat_if_owner(*, owner_token: Optional[str] = None) -> None:
     data = read_heartbeat()
     if not data:
+        return
+    expected_token = owner_token or _INSTANCE_OWNER_TOKEN
+    if expected_token and data.get("owner_token") != expected_token:
         return
     if str(data.get("host") or "") != _hostname():
         return
@@ -130,6 +180,86 @@ def clear_heartbeat_if_owner() -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+#_____________________________________________________________________________
+def acquire_instance_lock(
+    owner_token: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Claim the cluster-wide bot lease before publishing a heartbeat or connecting."""
+    global _INSTANCE_LOCK_FD, _INSTANCE_OWNER_TOKEN
+    global _INSTANCE_HEARTBEAT_PUBLISHED
+    with _INSTANCE_LOCK_GUARD:
+        if _INSTANCE_LOCK_FD is not None:
+            if owner_token and owner_token != _INSTANCE_OWNER_TOKEN:
+                return False, "this process already owns a different Slack bot lease"
+            return True, f"instance lock held; owner={_INSTANCE_OWNER_TOKEN}"
+        path = instance_lock_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            return False, f"cannot open Slack bot instance lock: {type(exc).__name__}"
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            return False, "another Slack bot instance holds the cluster lock"
+        except OSError as exc:
+            os.close(lock_fd)
+            return False, f"cannot acquire Slack bot instance lock: {type(exc).__name__}"
+        token = owner_token or uuid.uuid4().hex
+        if not token or len(token) > 128:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+            return False, "invalid Slack bot owner token"
+        _INSTANCE_LOCK_FD = lock_fd
+        _INSTANCE_OWNER_TOKEN = token
+        _INSTANCE_HEARTBEAT_PUBLISHED = False
+        atexit.register(release_instance_lock)
+        return True, f"Slack bot instance lock acquired; owner={token}"
+
+
+#_____________________________________________________________________________
+def _instance_lock_available() -> tuple[bool, str]:
+    """Probe the persistent lock inode without deleting or replacing it."""
+    path = instance_lock_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        return False, f"cannot inspect Slack bot instance lock: {type(exc).__name__}"
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, "another Slack bot instance holds the cluster lock"
+        except OSError as exc:
+            return False, f"cannot inspect Slack bot instance lock: {type(exc).__name__}"
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        return True, "instance lock is free"
+    finally:
+        os.close(lock_fd)
+
+
+#_____________________________________________________________________________
+def release_instance_lock() -> None:
+    """Remove only this owner's heartbeat, then release the persistent lock."""
+    global _INSTANCE_LOCK_FD, _INSTANCE_OWNER_TOKEN
+    global _INSTANCE_HEARTBEAT_PUBLISHED
+    with _INSTANCE_LOCK_GUARD:
+        lock_fd = _INSTANCE_LOCK_FD
+        owner_token = _INSTANCE_OWNER_TOKEN
+        if lock_fd is None:
+            return
+        clear_heartbeat_if_owner(owner_token=owner_token)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+            _INSTANCE_LOCK_FD = None
+            _INSTANCE_OWNER_TOKEN = None
+            _INSTANCE_HEARTBEAT_PUBLISHED = False
 
 
 #_____________________________________________________________________________
@@ -178,20 +308,6 @@ def _tmux_has_session(session: str = TMUX_SESSION) -> bool:
 
 
 #_____________________________________________________________________________
-def _tmux_kill_session(session: str = TMUX_SESSION) -> None:
-    try:
-        subprocess.run(
-            ["tmux", "kill-session", "-t", session],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-
-
-#_____________________________________________________________________________
 def heartbeat_is_fresh(
     data: Optional[dict[str, Any]],
     *,
@@ -233,16 +349,20 @@ def _with_ensure_lock(fn):
 
 
 #_____________________________________________________________________________
-def _spawn_bot_tmux() -> tuple[bool, str]:
+def _spawn_bot_tmux(owner_token: str) -> tuple[bool, str]:
     log_path = bot_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if _tmux_has_session(TMUX_SESSION):
-        _tmux_kill_session(TMUX_SESSION)
-    # Login-less pane: cd repo and run bot; append to shared log.
+        return False, (
+            f"tmux session {TMUX_SESSION} already exists; "
+            "refusing to replace an unverified bot process"
+        )
+    # Login-less pane: pass the fencing token to the process that claims the lock.
     inner = (
         f"cd {PROJECT_ROOT} && "
-        f"env -u E72_CALIB_EXECUTION -u E72_CALIB_LANE {sys.executable} {BOT_SCRIPT} "
-        f">> {log_path} 2>&1"
+        f"env -u E72_CALIB_EXECUTION -u E72_CALIB_LANE "
+        f"E72_SLACK_BOT_OWNER_TOKEN={owner_token} "
+        f"{sys.executable} {BOT_SCRIPT} >> {log_path} 2>&1"
     )
     try:
         result = subprocess.run(
@@ -261,7 +381,7 @@ def _spawn_bot_tmux() -> tuple[bool, str]:
 
 
 #_____________________________________________________________________________
-def _spawn_bot_popen() -> tuple[bool, str]:
+def _spawn_bot_popen(owner_token: str) -> tuple[bool, str]:
     log_path = bot_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -274,8 +394,11 @@ def _spawn_bot_popen() -> tuple[bool, str]:
         try:
             proc = subprocess.Popen(
                 [sys.executable, str(BOT_SCRIPT)],
-                env={key: value for key, value in os.environ.items()
-                     if key not in ("E72_CALIB_EXECUTION", "E72_CALIB_LANE")},
+                env={
+                    **{key: value for key, value in os.environ.items()
+                       if key not in ("E72_CALIB_EXECUTION", "E72_CALIB_LANE")},
+                    "E72_SLACK_BOT_OWNER_TOKEN": owner_token,
+                },
                 cwd=str(PROJECT_ROOT),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
@@ -289,12 +412,18 @@ def _spawn_bot_popen() -> tuple[bool, str]:
 
 
 #_____________________________________________________________________________
-def _wait_for_local_heartbeat(*, timeout_s: float = ENSURE_WAIT_S) -> bool:
+def _wait_for_local_heartbeat(
+    *, owner_token: str, timeout_s: float = ENSURE_WAIT_S,
+) -> bool:
     deadline = time.time() + float(timeout_s)
     host = _hostname()
     while time.time() < deadline:
         data = read_heartbeat()
-        if heartbeat_is_fresh(data) and str((data or {}).get("host") or "") == host:
+        if (
+            heartbeat_is_fresh(data)
+            and str((data or {}).get("host") or "") == host
+            and str((data or {}).get("owner_token") or "") == owner_token
+        ):
             return True
         time.sleep(0.4)
     return False
@@ -340,6 +469,29 @@ def bot_config_gap_message(status: str) -> str:
 
 
 #_____________________________________________________________________________
+def _existing_bot_status(
+    data: Optional[dict[str, Any]],
+) -> Optional[tuple[bool, str]]:
+    """Return the safe result for an existing heartbeat, if one is present."""
+    path = heartbeat_path()
+    if data is None:
+        if path.exists():
+            return False, "Slack bot heartbeat exists but is unreadable; refusing a duplicate start"
+        return None
+    if not data.get("owner_token"):
+        return False, (
+            "legacy Slack bot heartbeat has no instance token; "
+            "stop the legacy bot before starting the fenced version"
+        )
+    if heartbeat_is_fresh(data):
+        return True, (
+            f"slack bot already running on {data.get('host')} "
+            f"pid={data.get('pid')}"
+        )
+    return None
+
+
+#_____________________________________________________________________________
 def ensure_slack_bot(*, required: bool = False) -> tuple[bool, str]:
     """Ensure exactly one cluster Slack bot; start on this host if needed.
 
@@ -356,29 +508,36 @@ def ensure_slack_bot(*, required: bool = False) -> tuple[bool, str]:
     if not BOT_SCRIPT.is_file():
         return False, f"missing bot script: {BOT_SCRIPT}"
 
-    data = read_heartbeat()
-    if heartbeat_is_fresh(data):
-        return True, (
-            f"slack bot already running on {data.get('host')} "
-            f"pid={data.get('pid')}"
-        )
+    existing = _existing_bot_status(read_heartbeat())
+    if existing is not None:
+        return existing
 
     def _locked() -> tuple[bool, str]:
-        data2 = read_heartbeat()
-        if heartbeat_is_fresh(data2):
-            return True, (
-                f"slack bot already running on {data2.get('host')} "
-                f"pid={data2.get('pid')}"
+        existing = _existing_bot_status(read_heartbeat())
+        if existing is not None:
+            return existing
+        lock_free, lock_message = _instance_lock_available()
+        if not lock_free:
+            return False, (
+                "Slack bot heartbeat is stale but an instance lock is held; "
+                f"refusing a duplicate start ({lock_message})"
             )
+        owner_token = uuid.uuid4().hex
         if _tmux_available():
-            ok_spawn, msg_spawn = _spawn_bot_tmux()
+            ok_spawn, msg_spawn = _spawn_bot_tmux(owner_token)
         else:
-            ok_spawn, msg_spawn = _spawn_bot_popen()
+            ok_spawn, msg_spawn = _spawn_bot_popen(owner_token)
         if not ok_spawn:
             return False, msg_spawn
-        if not _wait_for_local_heartbeat():
+        if not _wait_for_local_heartbeat(owner_token=owner_token):
+            current = read_heartbeat() or {}
+            if heartbeat_is_fresh(current):
+                return False, (
+                    "bot start did not publish its fencing token; "
+                    f"current owner={current.get('host')}:{current.get('pid')}"
+                )
             return False, (
-                f"bot spawn reported ok but heartbeat not fresh: {msg_spawn}"
+                f"bot spawn reported ok but owned heartbeat not fresh: {msg_spawn}"
             )
         data3 = read_heartbeat() or {}
         return True, (
@@ -397,8 +556,9 @@ def start_heartbeat_loop(
 ) -> None:
     """Write heartbeat now and keep refreshing until process exit."""
     global _heartbeat_stop
+    if _INSTANCE_LOCK_FD is None or not _INSTANCE_OWNER_TOKEN:
+        raise RuntimeError("Slack bot must acquire the instance lock before heartbeat")
     write_heartbeat(tmux_session=tmux_session)
-    atexit.register(clear_heartbeat_if_owner)
     if _heartbeat_stop is not None:
         return
     stop = threading.Event()

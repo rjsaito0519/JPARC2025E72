@@ -49,7 +49,7 @@ class SlackBotEnsureTests(unittest.TestCase):
         return payload
 
     def test_fresh_remote_heartbeat_skips_spawn(self):
-        self._write_hb(host="cw01", pid=99999)
+        self._write_hb(host="cw01", pid=99999, owner_token="active-instance")
         with mock.patch.object(
             self.sbe.local_notify_config,
             "load_slack_bot_config",
@@ -65,11 +65,29 @@ class SlackBotEnsureTests(unittest.TestCase):
         spawn_tmux.assert_not_called()
         spawn_popen.assert_not_called()
 
+    def test_fresh_legacy_heartbeat_requires_coordinated_restart(self):
+        self._write_hb(host="cw08", pid=1159057)
+        with mock.patch.object(
+            self.sbe.local_notify_config,
+            "load_slack_bot_config",
+            return_value=({"token": "x"}, "ok"),
+        ), mock.patch.object(
+            self.sbe, "_spawn_bot_tmux",
+        ) as spawn_tmux, mock.patch.object(
+            self.sbe, "_spawn_bot_popen",
+        ) as spawn_popen:
+            ok, message = self.sbe.ensure_slack_bot(required=True)
+
+        self.assertFalse(ok)
+        self.assertIn("has no instance token", message)
+        spawn_tmux.assert_not_called()
+        spawn_popen.assert_not_called()
+
     def test_stale_heartbeat_spawns_once(self):
         old = (
             datetime.now(timezone.utc) - timedelta(seconds=300)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self._write_hb(host="cw01", pid=1, updated_at=old)
+        self._write_hb(host="cw01", pid=1, updated_at=old, owner_token="retired-instance")
         fake_hb = {
             "host": self.sbe._hostname(),
             "pid": 4242,
@@ -78,7 +96,8 @@ class SlackBotEnsureTests(unittest.TestCase):
             "updated_at": self.sbe._utc_now(),
         }
 
-        def fake_wait():
+        def fake_wait(*, owner_token):
+            fake_hb["owner_token"] = owner_token
             self.sbe.heartbeat_path().write_text(
                 json.dumps(fake_hb) + "\n", encoding="utf-8",
             )
