@@ -26,6 +26,11 @@ class FakeApp:
         self.actions = {}
         self.commands = {}
         self.views = {}
+        self.middlewares = []
+
+    def use(self, fn):
+        self.middlewares.append(fn)
+        return fn
 
     def action(self, action_id):
         def decorator(fn):

@@ -34,6 +34,38 @@ _INSTANCE_LOCK_FD: Optional[int] = None
 _INSTANCE_OWNER_TOKEN: Optional[str] = None
 _INSTANCE_HEARTBEAT_PUBLISHED = False
 _INSTANCE_LOCK_GUARD = threading.RLock()
+_ownership_lost = threading.Event()
+
+
+class OwnershipLostError(RuntimeError):
+    """Raised when this process no longer owns the cluster bot lease."""
+
+
+def ownership_lost_event() -> threading.Event:
+    return _ownership_lost
+
+
+def _mark_ownership_lost(reason: str) -> OwnershipLostError:
+    _ownership_lost.set()
+    if _heartbeat_stop is not None:
+        _heartbeat_stop.set()
+    return OwnershipLostError(
+        f"Slack bot ownership was superseded or lost: {reason}"
+    )
+
+
+def assert_instance_owner() -> None:
+    """Fail closed before bot work when the shared heartbeat no longer matches."""
+    with _INSTANCE_LOCK_GUARD:
+        if _INSTANCE_LOCK_FD is None and not _INSTANCE_OWNER_TOKEN:
+            return
+        if _ownership_lost.is_set():
+            raise OwnershipLostError("Slack bot ownership was already fenced")
+        if _INSTANCE_LOCK_FD is None or not _INSTANCE_OWNER_TOKEN:
+            raise _mark_ownership_lost("instance lock is unavailable")
+        current = read_heartbeat()
+        if not current or current.get("owner_token") != _INSTANCE_OWNER_TOKEN:
+            raise _mark_ownership_lost("shared heartbeat token does not match")
 
 
 #_____________________________________________________________________________
@@ -116,13 +148,13 @@ def write_heartbeat(
     with _INSTANCE_LOCK_GUARD:
         active_token = owner_token or _INSTANCE_OWNER_TOKEN
         if _INSTANCE_OWNER_TOKEN and active_token != _INSTANCE_OWNER_TOKEN:
-            raise RuntimeError("Slack bot instance ownership was superseded")
+            raise _mark_ownership_lost("heartbeat token argument does not match")
         if active_token and _INSTANCE_OWNER_TOKEN != active_token:
-            raise RuntimeError("Slack bot heartbeat requires the instance lock")
+            raise _mark_ownership_lost("instance lock token does not match")
         prev = read_heartbeat() or {}
         if _INSTANCE_OWNER_TOKEN and _INSTANCE_HEARTBEAT_PUBLISHED:
             if prev.get("owner_token") != _INSTANCE_OWNER_TOKEN:
-                raise RuntimeError("Slack bot instance ownership was superseded")
+                raise _mark_ownership_lost("shared heartbeat token does not match")
         continuing_owner = bool(
             _INSTANCE_OWNER_TOKEN
             and prev.get("owner_token") == _INSTANCE_OWNER_TOKEN
@@ -188,7 +220,7 @@ def acquire_instance_lock(
 ) -> tuple[bool, str]:
     """Claim the cluster-wide bot lease before publishing a heartbeat or connecting."""
     global _INSTANCE_LOCK_FD, _INSTANCE_OWNER_TOKEN
-    global _INSTANCE_HEARTBEAT_PUBLISHED
+    global _INSTANCE_HEARTBEAT_PUBLISHED, _ownership_lost
     with _INSTANCE_LOCK_GUARD:
         if _INSTANCE_LOCK_FD is not None:
             if owner_token and owner_token != _INSTANCE_OWNER_TOKEN:
@@ -216,6 +248,7 @@ def acquire_instance_lock(
         _INSTANCE_LOCK_FD = lock_fd
         _INSTANCE_OWNER_TOKEN = token
         _INSTANCE_HEARTBEAT_PUBLISHED = False
+        _ownership_lost = threading.Event()
         atexit.register(release_instance_lock)
         return True, f"Slack bot instance lock acquired; owner={token}"
 
@@ -568,6 +601,10 @@ def start_heartbeat_loop(
         while not stop.wait(float(interval_s)):
             try:
                 write_heartbeat(tmux_session=tmux_session)
+            except OwnershipLostError as exc:
+                print(f"[Error] {exc}; stopping Slack bot", flush=True)
+                _mark_ownership_lost(str(exc))
+                return
             except OSError:
                 pass
 
@@ -575,3 +612,10 @@ def start_heartbeat_loop(
         target=_loop, name="calib-slack-bot-heartbeat", daemon=True,
     )
     thread.start()
+
+
+#_____________________________________________________________________________
+def stop_heartbeat_loop() -> None:
+    stop = _heartbeat_stop
+    if stop is not None:
+        stop.set()

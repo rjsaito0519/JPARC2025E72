@@ -271,7 +271,7 @@ def parent_layout(run, text):
 
 
 #_____________________________________________________________________________
-def refresh_review_colors(run):
+def refresh_review_colors(run, *, owner_check=None):
     """Restyle only still-active holds, including gates from older workers."""
     directory = Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}"
     for path in [directory / "calib_dispatch_state.json", *sorted(directory.glob("lanes/*/calib_dispatch_state.json"))]:
@@ -305,13 +305,15 @@ def refresh_review_colors(run):
                         run, hold["step"], hold["index"], str(hold_id),
                         lane=str(hold.get("lane") or ""), reason=str(hold.get("reason") or ""),
                     )
+                if owner_check is not None:
+                    owner_check()
                 ok, message = slack_notify.update_failure_message(run, key, note["text"], blocks=blocks)
                 if not ok:
                     print(f"[Warning] Slack review color run{run:05d}: {message}", flush=True)
 
 
 #_____________________________________________________________________________
-def refresh_parent(run, *, config_path=None):
+def refresh_parent(run, *, config_path=None, owner_check=None):
     """Update only the existing parent. Never create a thread or change calibration."""
     path = slack_notify.state_path(run)
     with locked_path(path.with_name("slack_parent_status.json")):
@@ -334,6 +336,8 @@ def refresh_parent(run, *, config_path=None):
                 return True, "unchanged"
         # Keep the per-run state lock free, but serialize every outbound API write.
         with slack_notify.outbound_transaction():
+            if owner_check is not None:
+                owner_check()
             ok, _, message = slack_notify._api("chat.update", cfg["token"], {
                 "channel": channel, "ts": ts, "text": text,
                 **layout,
@@ -352,7 +356,7 @@ def refresh_parent(run, *, config_path=None):
 
 
 #_____________________________________________________________________________
-def start_status_loop(*, config_path=None, interval_s=POLL_SECONDS):
+def start_status_loop(*, config_path=None, interval_s=POLL_SECONDS, owner_check=None):
     """One daemon in the cluster bot also observes already-running dispatchers."""
     global _stop
     if _stop is not None:
@@ -361,16 +365,39 @@ def start_status_loop(*, config_path=None, interval_s=POLL_SECONDS):
     _stop = stop
 
     def refresh():
+        def still_owner():
+            if owner_check is None:
+                return True
+            try:
+                owner_check()
+                return True
+            except Exception as exc:
+                print(f"[Error] Slack status loop fenced: {type(exc).__name__}", flush=True)
+                stop.set()
+                return False
+
         while not stop.is_set():
+            if not still_owner():
+                return
             base = Path(config.OUTPUT_DIR) / "calib"
             for path in sorted(base.glob("run*/slack_thread.json")):
-                if stop.is_set():
+                if stop.is_set() or not still_owner():
                     return
                 try:
                     run = int(path.parent.name.removeprefix("run"))
-                    ok, message = refresh_parent(run, config_path=config_path)
-                    refresh_review_colors(run)
-                    actions_ok, actions_message = refresh_stale_action_messages(run)
+                    if not still_owner():
+                        return
+                    ok, message = refresh_parent(
+                        run, config_path=config_path, owner_check=owner_check,
+                    )
+                    if not still_owner():
+                        return
+                    refresh_review_colors(run, owner_check=owner_check)
+                    if not still_owner():
+                        return
+                    actions_ok, actions_message = refresh_stale_action_messages(
+                        run, owner_check=owner_check,
+                    )
                     if not ok:
                         print(f"[Warning] Slack status run{run:05d}: {message}", flush=True)
                     if not actions_ok:
@@ -379,11 +406,18 @@ def start_status_loop(*, config_path=None, interval_s=POLL_SECONDS):
                         stop.wait(1.3)
                 except Exception as exc:
                     print(f"[Warning] Slack status: {type(exc).__name__}", flush=True)
+                    if not still_owner():
+                        return
             stop.wait(interval_s)
 
     threading.Thread(target=refresh, name="calib-slack-status", daemon=True).start()
     atexit.register(stop.set)
     return stop
+
+
+def stop_status_loop() -> None:
+    if _stop is not None:
+        _stop.set()
 
 
 def _dispatch_states(run):
@@ -511,7 +545,7 @@ def _archived_action_status(run, key):
 
 
 #_____________________________________________________________________________
-def _refresh_current_approval_posts(run, parent, states, failures):
+def _refresh_current_approval_posts(run, parent, states, failures, *, owner_check=None):
     """Replace stale approval subjects with a fresh, still-pending review post."""
     lane_rows = [(lane, state) for lane, state in states if lane]
     candidates = lane_rows or ([('', parent)] if parent else [])
@@ -537,6 +571,8 @@ def _refresh_current_approval_posts(run, parent, states, failures):
             "【中止】", "【置き換え済み", "【承認済み", "【停止・再開",
         )):
             continue
+        if owner_check is not None:
+            owner_check()
         ok, message = calib_approval.notify_awaiting_slack(
             int(run), subject_sha, state,
         )
@@ -555,7 +591,7 @@ def _refresh_current_approval_posts(run, parent, states, failures):
 
 
 #_____________________________________________________________________________
-def refresh_stale_action_messages(run):
+def refresh_stale_action_messages(run, *, owner_check=None):
     """Remove buttons from confirmations whose dispatch state is no longer active."""
     state = slack_notify.load_state(int(run))
     if not state:
@@ -576,11 +612,13 @@ def refresh_stale_action_messages(run):
         if terminal is None:
             continue
         text = f"*run{int(run):05d}* 【{terminal}】\nこの確認は現在の較正状態と一致しないため、操作ボタンを削除しました。最新のレーン状態を確認してください。"
+        if owner_check is not None:
+            owner_check()
         ok, message = slack_notify.try_update_failure_message(int(run), key, text)
         (updated if ok else errors).append(message)
 
     refreshed, refresh_errors = _refresh_current_approval_posts(
-        int(run), parent, dispatch_states, active_failures,
+        int(run), parent, dispatch_states, active_failures, owner_check=owner_check,
     )
     updated.extend(refreshed)
     errors.extend(refresh_errors)
@@ -598,6 +636,8 @@ def refresh_stale_action_messages(run):
                 continue
             terminal = _archived_action_status(run, key)
             text = f"*run{int(run):05d}* 【{terminal}】\nこの旧スレッドの操作ボタンを削除しました。最新の較正スレッドを参照してください。"
+            if owner_check is not None:
+                owner_check()
             ok, message = slack_notify.try_update_archived_failure_message(
                 int(run), history_index, key, text,
             )

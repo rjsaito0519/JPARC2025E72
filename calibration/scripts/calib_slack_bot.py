@@ -56,6 +56,10 @@ def handle_calib_request(bot_cfg, user_id, channel_id, text):
     Returns (ok, reply_text, ephemeral).
     ephemeral True → tell only the invoking user.
     """
+    try:
+        slack_bot_ensure.assert_instance_owner()
+    except slack_bot_ensure.OwnershipLostError as exc:
+        return False, str(exc), True
     if not calib_ops.user_channel_allowed(bot_cfg, user_id, channel_id):
         return False, "not allowed for this user/channel", True
 
@@ -77,6 +81,10 @@ def handle_calib_request(bot_cfg, user_id, channel_id, text):
         if dup:
             return True, dup_msg, True
 
+        try:
+            slack_bot_ensure.assert_instance_owner()
+        except slack_bot_ensure.OwnershipLostError as exc:
+            return False, str(exc), True
         ok, message = calib_ops.run_dispatch(
             op,
             run,
@@ -102,6 +110,10 @@ def handle_qa_resend(bot_cfg, user_id, channel_id, value):
     """Resend one held stage's sealed PDF; post choices only after delivery succeeds."""
     from common.lib import calib_approval, qa_delivery, slack_notify
 
+    try:
+        slack_bot_ensure.assert_instance_owner()
+    except slack_bot_ensure.OwnershipLostError as exc:
+        return False, str(exc)
     if not calib_ops.user_channel_allowed(bot_cfg, user_id, channel_id):
         return False, "not allowed for this user/channel"
     parts = str(value or "").split(":", 2)
@@ -116,10 +128,18 @@ def handle_qa_resend(bot_cfg, user_id, channel_id, value):
     if not valid or state is None or bundle is None:
         return False, message
     manifest, paths = bundle
+    try:
+        slack_bot_ensure.assert_instance_owner()
+    except slack_bot_ensure.OwnershipLostError as exc:
+        return False, str(exc)
     with slack_notify.outbound_transaction():
         posted, post_message = qa_delivery.post_sealed_qa(run, manifest, paths)
         if not posted:
             return False, f"QA PDF再送失敗: {post_message}。次へ進む操作は出していません。"
+        try:
+            slack_bot_ensure.assert_instance_owner()
+        except slack_bot_ensure.OwnershipLostError as exc:
+            return False, str(exc)
 
         hold = state.get("hold") or {}
         step = str(hold.get("step") or "?")
@@ -176,6 +196,16 @@ def build_app(bot_cfg):
         )
 
     app = App(token=bot_cfg["token"])
+
+    def ownership_fence(*, req, resp, next):
+        try:
+            slack_bot_ensure.assert_instance_owner()
+        except slack_bot_ensure.OwnershipLostError as exc:
+            runner.warn(f"Slack request ignored after ownership loss: {exc}")
+            return resp
+        return next()
+
+    app.use(ownership_fence)
 
     @app.command("/calib")
     def calib_command(ack, body, respond):
@@ -389,6 +419,11 @@ def build_app(bot_cfg):
         ack()
         user = body.get("user") or {}
         user_id = str(user.get("id") or "") if isinstance(user, dict) else ""
+        try:
+            slack_bot_ensure.assert_instance_owner()
+        except slack_bot_ensure.OwnershipLostError as exc:
+            runner.warn(f"PHC modal ignored after Slack bot ownership loss: {exc}")
+            return
         ok, message = calib_ops.run_dispatch(
             "phc-range",
             run,
@@ -409,6 +444,29 @@ def build_app(bot_cfg):
             runner.warn(text)
 
     return app
+
+
+#_____________________________________________________________________________
+def serve_owned_socket_mode(handler, status_stop, *, poll_s=0.25):
+    """Serve only while this process still owns the shared bot lease."""
+    ownership_lost = slack_bot_ensure.ownership_lost_event()
+    try:
+        slack_bot_ensure.assert_instance_owner()
+        handler.connect()
+        while not ownership_lost.wait(float(poll_s)):
+            try:
+                slack_bot_ensure.assert_instance_owner()
+            except slack_bot_ensure.OwnershipLostError:
+                break
+    finally:
+        if status_stop is not None:
+            status_stop.set()
+        slack_bot_ensure.stop_heartbeat_loop()
+        try:
+            handler.close()
+        finally:
+            slack_bot_ensure.release_instance_lock()
+    return ownership_lost.is_set()
 
 
 #_____________________________________________________________________________
@@ -434,22 +492,37 @@ def main():
             f"(pip install slack-bolt): {exc}"
         )
 
-    app = build_app(bot_cfg)
     owner_token = os.environ.get("E72_SLACK_BOT_OWNER_TOKEN")
     acquired, lock_message = slack_bot_ensure.acquire_instance_lock(owner_token)
     if not acquired:
         runner.fail(f"Slack bot startup refused: {lock_message}")
     runner.info(lock_message)
-    slack_bot_ensure.start_heartbeat_loop()
-    from common.lib import calib_slack_status
-    calib_slack_status.start_status_loop(config_path=a.config)
-    runner.info(
-        "calib_slack_bot listening (Socket Mode); "
-        f"users={len(bot_cfg['allowed_user_ids'])} "
-        f"channels={len(bot_cfg['allowed_channel_ids'])}; "
-        f"heartbeat={slack_bot_ensure.heartbeat_path()}"
-    )
-    SocketModeHandler(app, bot_cfg["app_token"]).start()
+    handler = None
+    status_stop = None
+    ownership_lost = slack_bot_ensure.ownership_lost_event()
+    try:
+        app = build_app(bot_cfg)
+        slack_bot_ensure.start_heartbeat_loop()
+        from common.lib import calib_slack_status
+        status_stop = calib_slack_status.start_status_loop(
+            config_path=a.config, owner_check=slack_bot_ensure.assert_instance_owner,
+        )
+        handler = SocketModeHandler(app, bot_cfg["app_token"])
+        runner.info(
+            "calib_slack_bot starting (Socket Mode); "
+            f"users={len(bot_cfg['allowed_user_ids'])} "
+            f"channels={len(bot_cfg['allowed_channel_ids'])}; "
+            f"heartbeat={slack_bot_ensure.heartbeat_path()}"
+        )
+        ownership_lost = serve_owned_socket_mode(handler, status_stop)
+    finally:
+        if handler is None:
+            if status_stop is not None:
+                status_stop.set()
+            slack_bot_ensure.stop_heartbeat_loop()
+            slack_bot_ensure.release_instance_lock()
+    if ownership_lost:
+        runner.fail("Slack bot stopped after losing its shared ownership token")
 
 
 if __name__ == "__main__":
