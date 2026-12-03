@@ -51,7 +51,7 @@ class App:
         self.quantity = "t0" if mode == "t0" else "mip"
         self.parameter_count = 3 if mode == "t0" else 4
         self.unit = "ns" if mode == "t0" else "ADC channel"
-        self.allowed_functions = ["gaussian"] if mode == "t0" else ["mean", "auto", "gaussian", "landau"]
+        self.allowed_functions = ["gaussian"] if mode == "t0" else ["mean", "median", "auto", "gaussian", "landau"]
         self.expected_step = "hodo_t0" if mode == "t0" else "hodo_hdprm"
         self.stage_label = "T0 offset" if mode == "t0" else "HDPRM"
         self.binary = T0_BINARY if mode == "t0" else BINARY
@@ -303,7 +303,7 @@ class App:
         if settings is not None:
             settings_path.write_text((fit_overrides.t0_fit_line if self.mode == "t0" else fit_overrides.mip_fit_line)(key, self.particle, settings) + "\n")
             # The preview uses the same particle-qualified key as the production reader.
-            if curve_only and settings["function"] != "mean":
+            if curve_only and settings["function"] not in ("mean", "median"):
                 command = [str(self.binary), "--curve", str(settings_path), f"{key}:{self.particle}", str(output)]
             else:
                 command += [str(settings_path)]
@@ -389,7 +389,7 @@ class App:
             if np.isfinite(value) and (index not in (0, 2) or value > 0.) and (index != 3 or value >= 0.):
                 seeds[index] = float(value)
         seeds[1] = min(selected[1], max(selected[0], seeds[1]))
-        return {"parameters": seeds, "range": selected, "function": function if function in ("gaussian", "landau", "mean") else "gaussian",
+        return {"parameters": seeds, "range": selected, "function": function if function in ("gaussian", "landau", "mean", "median") else "gaussian",
                 "status": -2, "covariance": -1, "ndf": 0, "success": False, "curve": [], "unusable": True,
                 "origin": "前回Fitの保存値が不正です。曲線は表示せず、調整用の初期値だけを用意しました。Fitまたは集計を実行してください"}
 
@@ -413,18 +413,18 @@ class App:
                                 usable = (len(parameters) == (3 if self.mode == "t0" else 4)
                                           and np.all(np.isfinite(parameters+bounds)) and bounds[0] < bounds[1]
                                           and parameters[0] > 0 and parameters[2] > 0
-                                          and function in ("gaussian", "landau", "mean")
+                                          and function in ("gaussian", "landau", "mean", "median")
                                           and (len(parameters) == 3 or parameters[3] >= 0.))
                                 if usable:
                                     snapshot = {"parameters": parameters, "range": bounds, "function": function,
                                                 "success": bool(columns["success"][index]), "status": int(columns["status"][index]),
                                                 "covariance": int(columns["covariance"][index]), "ndf": int(columns["ndf"][index]),
-                                                "origin": "前回実行の統計値（平均）" if function == "mean" else "前回実行のFit結果"}
+                                                "origin": f"前回実行の統計値（{'平均' if function == 'mean' else '中央値'}）" if function in ("mean", "median") else "前回実行のFit結果"}
                                     if "statistics" in columns and bool(columns["statistics_valid"][index]):
                                         values = columns["statistics"][index].tolist()
                                         snapshot["statistics"] = {"valid": True, "window": values[:2], "range": values[2:4],
                                             **dict(zip(("mean", "median", "window_median", "entries", "selected_entries", "error"), values[4:]))}
-                                        if function == "mean":
+                                        if function in ("mean", "median"):
                                             snapshot["range"] = snapshot["statistics"]["range"]
                                     elif snapshot["status"] < 0:
                                         snapshot["origin"] = ("Fit未実施（低統計）。初期値を調整してFitしてください" if self.mode == "t0"
@@ -434,7 +434,7 @@ class App:
                                     curve_settings = {"parameters": parameters, "range": bounds,
                                                       "function": function, "range_mode": "fixed"}
                                     snapshot["curve"] = (self.execute_preview(key, curve_settings, curve_only=True)["curve"]
-                                                         if snapshot["success"] and snapshot["status"] >= 0 and function != "mean" else [])
+                                                         if snapshot["success"] and snapshot["status"] >= 0 and function not in ("mean", "median") else [])
                                 else:
                                     snapshot = self.invalid_snapshot(key, parameters, bounds, function)
                                 break
@@ -462,7 +462,7 @@ class App:
 
     def initial_settings(self, result):
         return {"parameters": result["parameters"], "range": result["range"],
-                "function": "gaussian" if self.mode == "t0" else "mean" if result["function"] == "mean" else "auto", "range_mode": "auto"}
+                "function": "gaussian" if self.mode == "t0" else result["function"] if result["function"] in ("mean", "median") else "auto", "range_mode": "auto"}
 
     def fit(self, request, curve_only=False):
         with self.lock, locked_path(self.staging_path):
@@ -483,7 +483,7 @@ class App:
                 self.require_current(request, self.document())
                 return result
             result = target.execute_preview(key, settings)
-            if settings["function"] == "mean" and not (result.get("statistics") or {}).get("valid"):
+            if settings["function"] in ("mean", "median") and not (result.get("statistics") or {}).get("valid"):
                 result["success"] = False
             self.require_current(request, self.document())
             if result["success"]:
@@ -540,7 +540,8 @@ class App:
                         else:
                             changes.append([field, before[field], after[field]])
                 rows.append({"key": key, "label": target.channel_label(key), "detector": target.detector,
-                             "quantity": target.quantity, "changes": changes, "statistics": row["result"].get("statistics")})
+                             "quantity": target.quantity, "changes": changes, "statistics": row["result"].get("statistics"),
+                             "function": row["settings"].get("function")})
             return {**self.public(doc), "rows": rows, "write_blockers": self.write_blockers(doc)}
 
     def reopen_final_review(self, path, state, context):
@@ -638,9 +639,9 @@ class HodoApp(App):
         self.stage_label = detector+" "+hodo_tuning.QUANTITY_LABELS[quantity]
         self.override_key = quantity+"_fit"
         self.allowed_functions = (["gaussian"] if quantity == "tdc" else
-                                  ["gaussian", "landau", "mean"] if self.generic_channel and quantity == "mip" else
+                                  ["gaussian", "landau", "mean", "median"] if self.generic_channel and quantity == "mip" else
                                   ["gaussian", "landau"] if self.generic_channel else
-                                  ["mean", "auto", "gaussian", "landau"])
+                                  ["mean", "median", "auto", "gaussian", "landau"])
         self.binary = PROJECT/"bin"/hodo_tuning.BINARY_NAME if self.generic_channel else BINARY
         self.validate_settings = (lambda settings: fit_overrides.validate_hdprm_fit(settings, quantity)) if self.generic_channel else fit_overrides.validate_mip_fit
         self.work = self.work/detector/quantity
@@ -762,7 +763,7 @@ class HodoApp(App):
                    str(segment), side, self.quantity, str(output)]
         if settings is not None:
             settings_path.write_text(fit_overrides.hdprm_fit_line(key, self.particle, settings)+"\n")
-            if curve_only and settings["function"] != "mean":
+            if curve_only and settings["function"] not in ("mean", "median"):
                 command = [str(self.binary), "--curve", str(settings_path), key+":"+self.particle,
                            str(output), self.quantity]
             else:

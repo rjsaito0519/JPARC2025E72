@@ -445,17 +445,19 @@ namespace ana_helper {
             : conf.hdprm_typical_value.par[4]-conf.hdprm_typical_value.par[1];
         const double statistics_right = conf.hdprm_typical_value.par.empty() ? h->GetXaxis()->GetXmax()
             : result.par[1]+ped_to_mip+10.*conf.hdprm_typical_value.par[5];
-        if (settings && settings->function == "mean") {
+        if (settings && (settings->function == "mean" || settings->function == "median")) {
             const bool automatic_range = settings->range_mode == "auto";
+            const bool use_median = settings->function == "median";
             const auto summary = summarize_mip_statistics(h,
                 automatic_range ? mip_range_left : settings->lower,
                 automatic_range ? statistics_right : settings->upper,
                 automatic_range ? adc_mip_qlo : 0., automatic_range ? adc_mip_qhi : 1.);
             if (!summary.valid && !state_output)
                 throw std::runtime_error("MIP statistics range is empty; calibration constants were not updated");
+            const double adopted_value = use_median ? summary.median : summary.mean;
             result.par.push_back(summary.selected_entries);
             result.err.push_back(0.);
-            result.par.push_back(summary.mean);
+            result.par.push_back(adopted_value);
             result.err.push_back(summary.error);
             result.par.push_back(std::max(1., summary.error*std::sqrt(summary.selected_entries)));
             result.err.push_back(0.);
@@ -463,14 +465,14 @@ namespace ana_helper {
                 state_output->parameters = settings->parameters;
                 state_output->lower = summary.lower;
                 state_output->upper = summary.upper;
-                state_output->function = "mean";
+                state_output->function = settings->function;
                 state_output->statistics = summary;
                 state_output->success = summary.valid;
                 state_output->status = -1;
                 state_output->covariance = -1;
             }
             result.migrad_stats = -1;
-            result.fit_method = "quantile_mean";
+            result.fit_method = use_median ? "quantile_median" : "quantile_mean";
             result.fit_valid = summary.valid;
             h->GetXaxis()->SetRangeUser(mip_range_left, statistics_right);
             h->Draw();
@@ -481,11 +483,16 @@ namespace ana_helper {
                     line->SetLineStyle(position == summary.mean ? 1 : 2);
                     line->Draw("same");
                 }
+                auto* adopted = new TLine(adopted_value, 0., adopted_value, h->GetMaximum());
+                adopted->SetLineColor(kRed+1);
+                adopted->SetLineWidth(3);
+                adopted->Draw("same");
                 auto* note = new TLatex();
                 note->SetNDC();
                 note->SetTextSize(.035);
                 note->DrawLatex(.45, .85, Form("Mean %.2f, median %.2f", summary.mean, summary.median));
-                note->DrawLatex(.45, .79, Form("ADC range [%.2f, %.2f]", summary.lower, summary.upper));
+                note->DrawLatex(.45, .79, Form("Adopted %s %.2f; ADC range [%.2f, %.2f]",
+                    use_median ? "median" : "mean", adopted_value, summary.lower, summary.upper));
             } else if (state_output) {
                 draw_manual_rejection(*state_output);
             }

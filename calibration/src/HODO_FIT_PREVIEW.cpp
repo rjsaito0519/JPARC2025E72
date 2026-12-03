@@ -417,7 +417,7 @@ void write_json(const std::string& path, const Preview& preview, int parameter_c
     const double lower = success ? state.lower : preview.fallback_lower;
     const double upper = success ? state.upper : preview.fallback_upper;
     const std::string function = (state.function == "gaussian" || state.function == "landau"
-        || state.function == "mean" || state.function == "mode" || state.function == "moments"
+        || state.function == "mean" || state.function == "median" || state.function == "mode" || state.function == "moments"
         || state.function == "seed_fallback") ? state.function : "gaussian";
     const bool fit_performed = !preview.curve_only && (function == "gaussian" || function == "landau");
     const bool low_statistics = function == "moments" || function == "seed_fallback";
@@ -438,7 +438,7 @@ void write_json(const std::string& path, const Preview& preview, int parameter_c
         << "  \"rejection_reason\":\"" << state.rejection_reason << "\",\n"
         << "  \"success\":" << (success ? "true" : "false") << ",\n"
         << "  \"curve\":";
-    if (!success || function == "mean" || function == "mode" || function == "moments" || function == "seed_fallback") {
+    if (!success || function == "mean" || function == "median" || function == "mode" || function == "moments" || function == "seed_fallback") {
         out << "[]";
     } else {
         ana_helper::MipFitState curve_state = state;

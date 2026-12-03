@@ -184,7 +184,7 @@ def validate_mip_fit(settings):
         raise ValueError("MIP normalization/width must be positive; background must be nonnegative")
     if fit_range[0] >= fit_range[1]:
         raise ValueError("fit lower bound must be below upper bound")
-    if settings.get("function") not in ("auto", "gaussian", "landau", "mean"):
+    if settings.get("function") not in ("auto", "gaussian", "landau", "mean", "median"):
         raise ValueError("unknown MIP function")
     if settings.get("range_mode") not in ("auto", "fixed"):
         raise ValueError("unknown MIP range mode")
@@ -295,8 +295,8 @@ def validate_hdprm_fit(settings, quantity):
     validated = validate_t0_fit(settings) if quantity == "tdc" else validate_mip_fit(settings)
     if quantity != "tdc" and validated["function"] == "auto":
         raise ValueError("手直しする関数を選んでください")
-    if quantity != "mip" and validated["function"] == "mean":
-        raise ValueError("平均による較正はADC MIPのみ対応しています")
+    if quantity != "mip" and validated["function"] in ("mean", "median"):
+        raise ValueError("統計値による較正はADC MIPのみ対応しています")
     return validated
 
 

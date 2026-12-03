@@ -339,11 +339,53 @@ class MipWebTests(unittest.TestCase):
         line = web.fit_overrides.flat_mip_fit_path(12).read_text()
         self.assertIn("bh2-3-u:Pi mean fixed", line)
 
+    def test_median_selection_persists_range_and_reloads_through_write(self):
+        selected = {**self.settings, "function": "median", "range_mode": "fixed",
+                    "range": [210., 310.]}
+        self.request["settings"] = selected
+        self.result.update(function="median", range=[210., 310.], covariance=-1, ndf=0,
+                           statistics={"valid": True, "window": [0., 4096.],
+                                       "range": [210., 310.], "mean": 258.25,
+                                       "median": 253.5, "window_median": 250.,
+                                       "entries": 120., "selected_entries": 42.,
+                                       "error": 2.1})
+        staged = self.staged()
+        saved = staged["staged"]["bh2-3-u"]
+        self.assertEqual("median", saved["settings"]["function"])
+        self.assertEqual("fixed", saved["settings"]["range_mode"])
+        self.assertEqual([210., 310.], saved["settings"]["range"])
+        self.assertEqual(253.5, saved["result"]["statistics"]["median"])
+
+        self.install_gate()
+        with patch("common.lib.calib_ops.run_dispatch", return_value=(True, "accepted")):
+            self.app.write({**self.request, "revision": staged["revision"], "hold_id": "hold-1"})
+        persisted = web.fit_overrides.load(12)["fit"]["BH2"]["hdprm"]["bh2-3-u"]["mip_fit"]["Pi"]
+        self.assertEqual("median", persisted["function"])
+        self.assertEqual("fixed", persisted["range_mode"])
+        self.assertEqual([210., 310.], persisted["range"])
+        line = web.fit_overrides.flat_mip_fit_path(12).read_text()
+        self.assertIn("bh2-3-u:Pi median fixed 210 310", line)
+
+        restored = web.App(12)
+        restored.fingerprint = lambda: self.source
+        restored.automatic = lambda *args: {**copy.deepcopy(self.result), **copy.deepcopy(self.settings),
+                                            "function": "gaussian", "origin": "auto"}
+        saved_doc = restored.document()
+        saved_doc["job"] = {"status": "done"}
+        web.write_json(restored.staging_path, saved_doc)
+        reloaded = restored.edit({"fingerprint": self.source, "key": "bh2-3-u"})
+        self.assertEqual("median", reloaded["initial"]["function"])
+        self.assertEqual("fixed", reloaded["initial"]["range_mode"])
+        self.assertEqual([210., 310.], reloaded["initial"]["range"])
+
     def test_empty_statistics_cannot_be_staged(self):
-        self.result.update(function="mean", statistics={"valid": False})
-        response = self.app.fit({**self.request, "settings": {**self.settings, "function": "mean"}})
-        self.assertFalse(response["success"])
-        self.assertNotIn("receipt", response)
+        for method in ("mean", "median"):
+            with self.subTest(method=method):
+                self.result.update(function=method, statistics={"valid": False})
+                response = self.app.fit({**self.request,
+                                         "settings": {**self.settings, "function": method}})
+                self.assertFalse(response["success"])
+                self.assertNotIn("receipt", response)
 
     def test_mean_initial_method_is_preserved(self):
         result = {**self.result, "function": "mean"}

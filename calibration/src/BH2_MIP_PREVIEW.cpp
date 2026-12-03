@@ -64,7 +64,8 @@ main(
             throw std::runtime_error("missing preview settings");
         ana_helper::MipFitState state;
         TCanvas canvas("mip_canvas", "", 800, 600);
-        if (argc == 6 || (settings.function == "mean" && settings.range_mode == "auto")) {
+        if (argc == 6 || ((settings.function == "mean" || settings.function == "median")
+            && settings.range_mode == "auto")) {
             const std::string typical_name = "BH2_ADC_seg6U" + input_suffix;
             auto* typical_source = dynamic_cast<TH1D*>(input.Get(typical_name.c_str()));
             if (!typical_source) throw std::runtime_error("missing typical BH2 histogram");
@@ -91,7 +92,7 @@ main(
         output << "],\"range\":[" << state.lower << ',' << state.upper << "],\"curve\":[";
         TF1 curve("preview_curve", state.function == "landau" ? "landaun(0)+pol0(3)" : "gausn(0)+pol0(3)", state.lower, state.upper);
         curve.SetParameters(state.parameters.data());
-        for (int i = 0; state.success && state.function != "mean" && i <= 300; ++i) {
+        for (int i = 0; state.success && state.function != "mean" && state.function != "median" && i <= 300; ++i) {
             const double x = state.lower + (state.upper-state.lower)*i/300.;
             const double y = curve.Eval(x);
             if (i) output << ',';

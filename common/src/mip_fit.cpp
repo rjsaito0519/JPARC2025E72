@@ -32,7 +32,7 @@ read_mip_settings(
         if (!row || settings.lower >= settings.upper || settings.parameters[0] <= 0.
             || settings.parameters[2] <= 0. || settings.parameters[3] < 0.
             || (settings.function != "auto" && settings.function != "gaussian" && settings.function != "landau"
-                && settings.function != "mean")
+                && settings.function != "mean" && settings.function != "median")
             || (settings.range_mode != "auto" && settings.range_mode != "fixed"))
             throw std::runtime_error("invalid MIP fit override: " + key);
         for (auto parameter : settings.parameters)
@@ -87,8 +87,9 @@ read_hdprm_fit_settings(
         if (parsed.function != "gaussian" || parsed.parameters[3] != 0.)
             throw std::runtime_error("TDC override requires a three-parameter Gaussian: " + key);
     } else if (quantity == "mip") {
-        if (parsed.function != "gaussian" && parsed.function != "landau" && parsed.function != "mean")
-            throw std::runtime_error("MIP override requires gaussian, landau, or mean: " + key);
+        if (parsed.function != "gaussian" && parsed.function != "landau"
+            && parsed.function != "mean" && parsed.function != "median")
+            throw std::runtime_error("MIP override requires gaussian, landau, mean, or median: " + key);
     } else if (quantity == "pedestal" || quantity == "tot") {
         if (parsed.function != "gaussian" && parsed.function != "landau")
             throw std::runtime_error("pedestal/TOT override requires gaussian or landau: " + key);
