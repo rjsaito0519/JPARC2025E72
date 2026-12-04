@@ -197,7 +197,7 @@ def build_app(bot_cfg):
 
     app = App(token=bot_cfg["token"])
 
-    def ownership_fence(*, req, resp, next):
+    def ownership_fence(req, resp, next):
         try:
             slack_bot_ensure.assert_instance_owner()
         except slack_bot_ensure.OwnershipLostError as exc:
