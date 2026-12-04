@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -125,11 +126,12 @@ class SlackNotifyUnitTests(unittest.TestCase):
 
     def test_thread_state_reuse(self):
         calls = []
+        thread_ts = f"{int(time.time())}.222"
 
         def fake_api(method, token, payload, as_json=True):
             calls.append(method)
             if method == "chat.postMessage":
-                return True, {"ok": True, "ts": "111.222"}, "ok"
+                return True, {"ok": True, "ts": thread_ts}, "ok"
             if method == "files.getUploadURLExternal":
                 return True, {
                     "ok": True,
@@ -158,7 +160,7 @@ class SlackNotifyUnitTests(unittest.TestCase):
         self.assertTrue(ok2, msg2)
         self.assertEqual(calls.count("chat.postMessage"), 1)
         state = json.loads(self.sn.state_path(1).read_text())
-        self.assertEqual(state["thread_ts"], "111.222")
+        self.assertEqual(state["thread_ts"], thread_ts)
         self.assertIn("hdprm|Pi|run00001_hodo_hdprm_Pi.pdf", state["posts"])
 
     def test_group_hodo_caption_identifies_merged_input_and_parameter_run(self):

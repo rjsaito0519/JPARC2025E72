@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -22,6 +23,7 @@ from .local_notify_config import load_slack_config
 
 API_BASE = "https://slack.com/api"
 STATE_NAME = "slack_thread.json"
+THREAD_ROTATE_AFTER_S = 24 * 60 * 60
 
 # Transport / I/O failures that must not escape into calibration callers.
 # HTTPError is a URLError (and OSError); keep HTTPError first for status detail.
@@ -153,7 +155,288 @@ def _utc_now() -> str:
 
 
 #_____________________________________________________________________________
-def _archive_active_thread(state: dict[str, Any]) -> None:
+def _read_lane_state(run: int, lane: str) -> tuple[dict[str, Any], bool]:
+    path = (state_path(run).parent / "calib_dispatch_state.json" if not lane else
+            state_path(run).parent / "lanes" / lane / "calib_dispatch_state.json")
+    if not path.exists():
+        return {}, False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, True
+    return (data, True) if isinstance(data, dict) else ({}, True)
+
+
+#_____________________________________________________________________________
+def _has_unresolved_run_action(run: int) -> bool:
+    found_lane_state = False
+    for lane in ("hodo", "bcin", "bcout", "d5"):
+        state, exists = _read_lane_state(run, lane)
+        if not exists:
+            continue
+        found_lane_state = True
+        if not state:
+            return True
+        status = str(state.get("status") or "")
+        hold = state.get("hold") if isinstance(state.get("hold"), dict) else {}
+        if status == "awaiting_final_approval":
+            return True
+        if status == "held" and hold.get("decision") not in ("continue", "refit", "stop"):
+            return True
+    if found_lane_state:
+        return False
+    state, exists = _read_lane_state(run, "")
+    if not exists:
+        return False
+    if not state:
+        return True
+    status = str(state.get("status") or "")
+    hold = state.get("hold") if isinstance(state.get("hold"), dict) else {}
+    return status == "awaiting_final_approval" or (
+        status == "held" and hold.get("decision") not in ("continue", "refit", "stop")
+    )
+
+
+#_____________________________________________________________________________
+def _qa_lanes(meta: dict[str, Any]) -> list[str]:
+    family = str(meta.get("family") or "")
+    if family == "hodo":
+        return ["hodo"]
+    if family == "d5":
+        return ["d5"]
+    if family == "dc":
+        if meta.get("all"):
+            return ["bcin", "bcout"]
+        return ["bcin" if meta.get("bcin") else "bcout"]
+    return []
+
+
+#_____________________________________________________________________________
+def _lane_snapshot(run: int, lane: str) -> dict[str, Any] | None:
+    state, exists = _read_lane_state(run, lane)
+    if not exists or not state:
+        return None
+    return {
+        key: state.get(key)
+        for key in ("status", "step", "index", "opts", "updated_at")
+    }
+
+
+#_____________________________________________________________________________
+def _review_barriers_pending(run: int, state: dict[str, Any]) -> tuple[bool, bool]:
+    barriers = state.get("qa_review_pending")
+    if not isinstance(barriers, list) or not barriers:
+        return False, False
+    unresolved = []
+    changed = False
+    for barrier in barriers:
+        snapshots = barrier.get("lanes") if isinstance(barrier, dict) else None
+        if not isinstance(snapshots, dict) or not snapshots:
+            unresolved.append(barrier)
+            continue
+        still_pending = False
+        for lane, snapshot in snapshots.items():
+            current, exists = _read_lane_state(run, str(lane))
+            if not exists or not current or not isinstance(snapshot, dict):
+                still_pending = True
+                break
+            status = str(current.get("status") or "")
+            hold = current.get("hold") if isinstance(current.get("hold"), dict) else {}
+            if status == "awaiting_final_approval":
+                still_pending = True
+                break
+            if status == "held" and hold.get("decision") not in ("continue", "refit", "stop"):
+                still_pending = True
+                break
+            same_stage = all(current.get(key) == snapshot.get(key)
+                             for key in ("step", "index", "opts", "updated_at"))
+            if status == "running" and same_stage:
+                still_pending = True
+                break
+        if still_pending:
+            unresolved.append(barrier)
+        else:
+            changed = True
+    if changed:
+        state["qa_review_pending"] = unresolved
+    return bool(unresolved), changed
+
+
+#_____________________________________________________________________________
+def _rotation_requested(state: dict[str, Any], thread_ts: str) -> tuple[bool, str]:
+    pending = state.get("thread_rotation_pending")
+    if isinstance(pending, dict):
+        if str(pending.get("old_thread_ts") or "") == str(thread_ts):
+            return True, str(pending.get("reason") or "requested")
+    try:
+        age = time.time() - float(thread_ts)
+    except (TypeError, ValueError):
+        return False, ""
+    return age >= THREAD_ROTATE_AFTER_S, "age_24h"
+
+
+#_____________________________________________________________________________
+def _rotation_client_msg_id(run: int, thread_ts: str, requested_at: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"e72-thread:{run}:{thread_ts}:{requested_at}"))
+
+
+#_____________________________________________________________________________
+def _prepare_rotation_intent(run: int, state: dict[str, Any], reason: str) -> dict[str, Any]:
+    existing = state.get("thread_rotation_pending")
+    if isinstance(existing, dict) and str(existing.get("old_thread_ts") or "") == str(state.get("thread_ts") or ""):
+        return existing
+    requested_at = _utc_now()
+    intent = {
+        "reason": reason,
+        "requested_at": requested_at,
+        "old_thread_ts": state.get("thread_ts"),
+        "old_channel_id": state.get("channel_id"),
+        "client_msg_id": _rotation_client_msg_id(run, str(state.get("thread_ts") or ""), requested_at),
+    }
+    state["thread_rotation_pending"] = intent
+    return intent
+
+
+#_____________________________________________________________________________
+def _pending_qa_batches(state: dict[str, Any]) -> bool:
+    batches = state.get("qa_batches")
+    return isinstance(batches, dict) and any(
+        isinstance(batch, dict) and batch.get("expected") and
+        not set(batch.get("expected", [])).issubset(set(batch.get("posted", [])))
+        for batch in batches.values()
+    )
+
+
+#_____________________________________________________________________________
+def _qa_batch_info(manifest: dict[str, Any] | None, pdf_path: Path) -> tuple[str | None, list[str]]:
+    if not isinstance(manifest, dict) or not manifest.get("exec_id"):
+        return None, []
+    outputs = manifest.get("outputs")
+    expected = [str(row.get("name")) for row in outputs
+                if isinstance(row, dict) and row.get("name")] if isinstance(outputs, list) else []
+    if not expected:
+        expected = [pdf_path.name]
+    return str(manifest["exec_id"]), sorted(set(expected))
+
+
+#_____________________________________________________________________________
+def _record_qa_post(
+    run: int, state: dict[str, Any], manifest: dict[str, Any] | None,
+    pdf_path: Path, meta: dict[str, Any] | None,
+) -> None:
+    exec_id, expected = _qa_batch_info(manifest, pdf_path)
+    if exec_id is None:
+        return
+    batches = state.setdefault("qa_batches", {})
+    if not isinstance(batches, dict):
+        batches = state["qa_batches"] = {}
+    batch = batches.setdefault(exec_id, {
+        "expected": expected,
+        "posted": [],
+        "thread_ts": state.get("thread_ts"),
+        "channel_id": state.get("channel_id"),
+    })
+    if not isinstance(batch, dict):
+        batch = batches[exec_id] = {"expected": expected, "posted": []}
+    batch["posted"] = sorted(set(batch.get("posted", [])) | {pdf_path.name})
+    batch["expected"] = expected
+    if not set(expected).issubset(set(batch["posted"])):
+        return
+    batches.pop(exec_id, None)
+    lanes = {lane: snapshot for lane in _qa_lanes(meta or {})
+             if (snapshot := _lane_snapshot(run, lane)) is not None}
+    if lanes:
+        pending = state.setdefault("qa_review_pending", [])
+        if not isinstance(pending, list):
+            pending = state["qa_review_pending"] = []
+        pending.append({"exec_id": exec_id, "lanes": lanes, "created_at": _utc_now()})
+
+
+#_____________________________________________________________________________
+def _redirect_old_parent(run: int, state: dict[str, Any], cfg: dict[str, Any]) -> tuple[bool, str]:
+    rotation = state.get("thread_rotation")
+    if not isinstance(rotation, dict) or not rotation.get("redirect_pending"):
+        return True, "ok"
+    old_channel = str(rotation.get("old_channel_id") or "")
+    old_ts = str(rotation.get("old_thread_ts") or "")
+    new_channel = str(rotation.get("new_channel_id") or "")
+    new_ts = str(rotation.get("new_thread_ts") or "")
+    if not (old_channel and old_ts and new_channel and new_ts):
+        return False, "thread redirect metadata incomplete"
+    if new_channel != old_channel:
+        return False, "Slack channel changed; cannot safely link the old thread"
+    ok, permalink_body, message = _api(
+        "chat.getPermalink", cfg["token"],
+        {"channel": new_channel, "message_ts": new_ts}, as_json=False,
+    )
+    permalink = permalink_body.get("permalink") if ok else None
+    if not isinstance(permalink, str) or not permalink:
+        return False, message if not ok else "chat.getPermalink: no permalink"
+    history = state.get("history") if isinstance(state.get("history"), list) else []
+    old_entry = next((item for item in reversed(history)
+                      if isinstance(item, dict) and str(item.get("thread_ts") or "") == old_ts
+                      and str(item.get("channel_id") or "") == old_channel), None)
+    link_line = f"↪ 続き: <{permalink}|新しい較正スレッド>"
+    heading = f"run{run:05d} · 旧スレッド"
+    notice = "このスレッドは更新先が変わりました。最新の較正状態は新しいスレッドに表示されます。"
+    blocks = [
+        {"type": "header", "text": {"type": "plain_text", "text": heading}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": notice}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": link_line}},
+    ]
+    payload = {
+        "channel": old_channel, "ts": old_ts,
+        "text": f"{heading} — {notice} {link_line}",
+        "blocks": blocks, "attachments": [],
+    }
+    ok, _body, message = _api("chat.update", cfg["token"], payload)
+    if not ok:
+        return False, message
+    if isinstance(old_entry, dict):
+        old_entry["redirected_to"] = {"channel_id": new_channel, "thread_ts": new_ts}
+        old_entry["redirected_at"] = _utc_now()
+    rotation["redirect_pending"] = False
+    rotation["redirected_at"] = _utc_now()
+    if not save_state(run, state):
+        return False, "thread redirect state save failed"
+    return True, "old thread linked"
+
+
+#_____________________________________________________________________________
+@serialized_outbound
+def refresh_previous_thread_notice(
+    run: int, *, config_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Refresh only the archived parent notice for an already rotated run."""
+    path = state_path(run)
+    try:
+        with locked_path(path):
+            cfg, status = load_slack_config(config_path)
+            if status != "ok" or cfg is None:
+                return False, f"slack config: {status}"
+            state = load_state(run)
+            rotation = state.get("thread_rotation")
+            if not isinstance(rotation, dict) or not rotation.get("old_thread_ts"):
+                return False, "no previous thread to refresh"
+            if rotation.get("new_thread_ts") != state.get("thread_ts"):
+                return False, "active thread changed since previous-thread record"
+            old_entry = next((item for item in reversed(state.get("history") or [])
+                              if isinstance(item, dict)
+                              and item.get("thread_ts") == rotation.get("old_thread_ts")
+                              and item.get("channel_id") == rotation.get("old_channel_id")), None)
+            if old_entry is None:
+                return False, "previous thread history entry missing"
+            rotation["redirect_pending"] = True
+            if not save_state(run, state):
+                return False, "previous-thread refresh intent save failed"
+            ok, message = _redirect_old_parent(run, state, cfg)
+            return ok, message
+    except _NOTIFY_TRANSPORT_ERRORS as exc:
+        return False, _exc_message("refresh_previous_thread_notice", exc)
+
+
+#_____________________________________________________________________________
+def _archive_active_thread(state: dict[str, Any]) -> dict[str, Any] | None:
     """Move the active channel thread into history; clear posts/failures."""
     old_ts = state.get("thread_ts")
     old_channel = state.get("channel_id")
@@ -162,14 +445,14 @@ def _archive_active_thread(state: dict[str, Any]) -> None:
         state["failures"] = {}
         state.pop("thread_ts", None)
         state.pop("channel_id", None)
-        return
+        return None
     entry = {
         "channel_id": old_channel,
         "thread_ts": old_ts if isinstance(old_ts, str) else None,
         "posts": state.get("posts") if isinstance(state.get("posts"), dict) else {},
-        "failures": (
-            state.get("failures") if isinstance(state.get("failures"), dict) else {}
-        ),
+        "failures": (state.get("failures") if isinstance(state.get("failures"), dict) else {}),
+        "header_status": state.get("header_status") if isinstance(state.get("header_status"), dict) else {},
+        "qa_review_pending": state.get("qa_review_pending") if isinstance(state.get("qa_review_pending"), list) else [],
         "closed_at": _utc_now(),
     }
     history = state.get("history")
@@ -179,34 +462,47 @@ def _archive_active_thread(state: dict[str, Any]) -> None:
     state["history"] = history
     state["posts"] = {}
     state["failures"] = {}
+    state.pop("header_status", None)
+    state.pop("qa_review_pending", None)
     state.pop("thread_ts", None)
     state.pop("channel_id", None)
+    return entry
 
 
 #_____________________________________________________________________________
-def begin_run_attempt(run: int) -> tuple[bool, str]:
-    """Archive the previous Slack thread before a fresh calibration attempt."""
+@serialized_outbound
+def _schedule_thread_attempt(run: int, reason: str, *, lane: str | None = None) -> tuple[bool, str]:
+    """Persist a thread boundary request without moving existing posts or actions."""
     path = state_path(run)
     try:
         with locked_path(path):
             if not path.is_file():
                 return True, "no previous Slack thread"
             state = load_state(run)
-            has_active_state = any((
-                state.get("thread_ts"),
-                state.get("channel_id"),
-                state.get("posts"),
-                state.get("failures"),
-            ))
-            if not has_active_state:
-                return True, "no previous Slack thread"
-            _archive_active_thread(state)
-            state.pop("header_status", None)
+            if not state.get("thread_ts"):
+                return True, "no active Slack thread"
+            intent = _prepare_rotation_intent(run, state, reason)
+            if lane:
+                intent["lane"] = lane
             if not save_state(run, state):
-                return False, "Slack thread state save failed"
-            return True, "previous Slack thread archived"
+                return False, "Slack thread rotation request save failed"
+            return True, "new Slack thread scheduled for the next QA; current thread preserved"
     except _NOTIFY_TRANSPORT_ERRORS as exc:
-        return False, _exc_message("begin_run_attempt", exc)
+        return False, _exc_message("schedule_thread_attempt", exc)
+
+
+#_____________________________________________________________________________
+def begin_run_attempt(run: int) -> tuple[bool, str]:
+    """Schedule a fresh run's thread at its next QA boundary."""
+    return _schedule_thread_attempt(run, "new_attempt")
+
+
+#_____________________________________________________________________________
+def begin_lane_attempt(run: int, lane: str) -> tuple[bool, str]:
+    """Schedule a new thread only for an explicit lane rewind to its first step."""
+    if lane not in ("hodo", "bcin", "bcout", "d5"):
+        return False, f"unknown calibration lane {lane!r}"
+    return _schedule_thread_attempt(run, "lane_start_rewind", lane=lane)
 
 
 #_____________________________________________________________________________
@@ -217,6 +513,10 @@ def ensure_run_thread(
     *,
     config_path: Path | None = None,
     dry_run: bool = False,
+    qa_boundary: bool = False,
+    qa_manifest: dict[str, Any] | None = None,
+    qa_meta: dict[str, Any] | None = None,
+    qa_pdf_path: Path | None = None,
 ) -> tuple[bool, str, Optional[str]]:
     """Ensure a parent message for the run; return (ok, message, thread_ts)."""
     if dry_run:
@@ -230,12 +530,74 @@ def ensure_run_thread(
             channel_id = cfg["channel_id"]
             state = load_state(run)
             existing = state.get("thread_ts")
-            if (
-                isinstance(existing, str)
-                and existing
-                and state.get("channel_id") == channel_id
-            ):
-                return True, f"reuse thread_ts={existing}", existing
+            same_channel = isinstance(existing, str) and bool(existing) and state.get("channel_id") == channel_id
+            if qa_boundary and same_channel:
+                barriers_pending, barriers_changed = _review_barriers_pending(run, state)
+                if barriers_changed and not save_state(run, state):
+                    return False, "QA review barrier state save failed", None
+                if isinstance(state.get("thread_rotation"), dict) and state["thread_rotation"].get("redirect_pending"):
+                    ok, message = _redirect_old_parent(run, state, cfg)
+                    if not ok:
+                        return False, f"old thread redirect pending: {message}", None
+                requested, reason = _rotation_requested(state, str(existing))
+                if requested and not barriers_pending and not _has_unresolved_run_action(run) and not _pending_qa_batches(state):
+                    intent = _prepare_rotation_intent(run, state, reason)
+                    if not intent.get("first_attempt_at"):
+                        intent["first_attempt_at"] = _utc_now()
+                    intent["last_attempt_at"] = _utc_now()
+                    intent["attempt_count"] = int(intent.get("attempt_count") or 0) + 1
+                    if not save_state(run, state):
+                        return False, "thread rotation intent save failed", None
+                    old_ts = str(existing)
+                    old_channel = str(state.get("channel_id") or "")
+                    ok, body, msg = _api("chat.postMessage", cfg["token"], {
+                        "channel": channel_id,
+                        "text": f"calib QA run{run:05d} — 続き",
+                        "client_msg_id": intent["client_msg_id"],
+                    })
+                    if not ok:
+                        return False, msg, None
+                    ts = body.get("ts")
+                    if not isinstance(ts, str) or not ts:
+                        return False, "chat.postMessage: no ts", None
+                    old_entry = _archive_active_thread(state)
+                    state["thread_ts"] = ts
+                    state["channel_id"] = channel_id
+                    state["posts"] = {}
+                    state["failures"] = {}
+                    state.setdefault("posts", {})
+                    state.setdefault("failures", {})
+                    state.pop("thread_rotation_pending", None)
+                    state["thread_rotation"] = {
+                        "reason": reason,
+                        "old_thread_ts": old_ts,
+                        "old_channel_id": old_channel,
+                        "new_thread_ts": ts,
+                        "new_channel_id": channel_id,
+                        "redirect_pending": True,
+                        "created_at": _utc_now(),
+                        "client_msg_id": intent["client_msg_id"],
+                    }
+                    if old_entry is not None:
+                        state["thread_rotation"]["old_history_index"] = len(state.get("history", [])) - 1
+                    if not save_state(run, state):
+                        return False, "new thread created but state save failed; retry will use the same client_msg_id", None
+                    ok, message = _redirect_old_parent(run, state, cfg)
+                    if not ok:
+                        return False, f"old thread redirect pending: {message}", None
+                    existing = ts
+                    same_channel = True
+                elif requested:
+                    if not isinstance(state.get("thread_rotation_pending"), dict):
+                        _prepare_rotation_intent(run, state, reason)
+                    if not save_state(run, state):
+                        return False, "deferred thread rotation state save failed", None
+            if same_channel:
+                if qa_boundary and isinstance(state.get("thread_rotation"), dict) and state["thread_rotation"].get("redirect_pending"):
+                    ok, message = _redirect_old_parent(run, state, cfg)
+                    if not ok:
+                        return False, f"old thread redirect pending: {message}", None
+                return True, f"reuse thread_ts={existing}", str(existing)
 
             if isinstance(existing, str) and existing:
                 _archive_active_thread(state)
@@ -355,8 +717,11 @@ def post_pdf(
             if status != "ok" or cfg is None:
                 return False, f"slack config: {status}"
 
+            qa_meta = (manifest.get("meta") or {}) if isinstance(manifest, dict) else {}
             ok, msg, thread_ts = ensure_run_thread(
                 run, parent_text, config_path=config_path, dry_run=False,
+                qa_boundary=True, qa_manifest=manifest, qa_meta=qa_meta,
+                qa_pdf_path=pdf_path,
             )
             if not ok or not thread_ts:
                 return False, msg
@@ -386,6 +751,7 @@ def post_pdf(
             posts[key] = entry
             state["thread_ts"] = thread_ts
             state["channel_id"] = cfg["channel_id"]
+            _record_qa_post(run, state, manifest, pdf_path, qa_meta)
             if not save_state(run, state):
                 return False, "state save failed"
             return True, msg

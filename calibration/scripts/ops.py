@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import calib_dispatch as cd  # noqa: E402
 import calib_session as cs  # noqa: E402
-from common.lib import runner  # noqa: E402
+from common.lib import runner, slack_notify  # noqa: E402
 
 
 #_____________________________________________________________________________
@@ -142,13 +142,26 @@ def main():
         if not a.lane or not a.step:
             runner.fail("rewind requires --lane and --step")
         _, cfg = resolve_cfg(a.run)
-        cd.do_rewind(
-            cfg, a.lane, a.step, target_index=a.index,
-            confirmed_dead_pid=a.dead_pid,
-            reopen_completed=a.reopen_completed,
-            expected_subject_sha=a.subject_sha,
-            qa_only=a.qa_only,
-        )
+        try:
+            cd.do_rewind(
+                cfg, a.lane, a.step, target_index=a.index,
+                confirmed_dead_pid=a.dead_pid,
+                reopen_completed=a.reopen_completed,
+                expected_subject_sha=a.subject_sha,
+                qa_only=a.qa_only,
+            )
+        except SystemExit as error:
+            if error.code != runner.EXIT_OK:
+                raise
+        rewound = cd.read_state(a.run, lane=a.lane) or {}
+        if (not a.qa_only and rewound.get("index") == 0
+                and rewound.get("step") == a.step):
+            thread_ok, thread_message = slack_notify.begin_lane_attempt(a.run, a.lane)
+            if not thread_ok:
+                runner.warn(f"run{a.run:05d}: Slack thread boundary not saved: {thread_message}")
+            else:
+                runner.info(f"run{a.run:05d}: Slack thread boundary: {thread_message}")
+        sys.exit(runner.EXIT_OK)
 
     if a.command == "refresh-qa":
         if a.lane not in ("bcin", "bcout"):
