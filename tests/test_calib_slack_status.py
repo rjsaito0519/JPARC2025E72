@@ -87,6 +87,18 @@ class ParentStatusTests(unittest.TestCase):
         self.assertIn("承認無効", label)
         self.assertNotIn("承認済み", label)
 
+    def test_stale_done_coordinator_does_not_hide_running_hodo(self):
+        write_json(self.directory / 'calib_dispatch_state.json', {
+            'status': 'done', 'finished': True, 'mode': 'lane_coordinator',
+            'lanes': {'hodo': 'approved', 'bcin': 'approved', 'bcout': 'approved', 'd5': 'approved'},
+        })
+        self.lane('hodo', status='running', step='hodo_hdphc', opts={'hdphc_round': 3},
+                  stop_requested=False)
+        text = status.summary_text(2977)
+        self.assertIn('— ▶ 実行中', text.splitlines()[0])
+        self.assertIn('*Hodo*：▶ 実行中｜Hodo PHC 第3ラウンド', text)
+        self.assertNotIn('✅ 較正完了', text.splitlines()[0])
+
     def test_completed_coordinator_is_shown_as_calibration_complete(self):
         write_json(self.directory / 'calib_dispatch_state.json', {
             'status': 'done', 'finished': True, 'mode': 'lane_coordinator',

@@ -184,11 +184,13 @@ def summary_text(run):
         lines.append(line)
         if state.get("updated_at"):
             stamps.append(str(state["updated_at"]))
-    overall = (
-        "✅ 較正完了"
-        if parent.get("mode") == "lane_coordinator" and parent.get("status") == "done"
-        else overall_phase(phases)
+    coordinator_done = (
+        parent.get("mode") == "lane_coordinator"
+        and parent.get("status") == "done"
+        and bool(phases)
+        and all(phase in ("complete", "approved") for phase in phases)
     )
+    overall = "✅ 較正完了" if coordinator_done else overall_phase(phases)
     heading = f"*E72 Calibration · run{run:05d}* — {overall}"
     lines.insert(0, heading)
     if any(p in ("waiting", "check", "awaiting") for p in phases):
