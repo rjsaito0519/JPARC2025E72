@@ -1,7 +1,8 @@
 # Physics runs, Kaon beam at 0.735 GeV/c; Hodo parameters are shared within this group.
+# Excluded from this calibration target: 2285-2287 have empty raw files and failed Hodo_0 decode.
 # BcIn/BcOut/D5 use per-run calibration except short-physics reference plans.
 HODO_GROUP:
-  runs: [2283, 2284, 2285, 2286, 2287]
+  runs: [2283, 2284]
   representative_run: 2283
   calib_particle: kaon
   hdphc_iter: 10
@@ -25,15 +26,3 @@ DEFAULT:
 RUN:
   2283: {}
   2284: {}
-  2285:
-    bcin: false
-    bcout: false
-    d5: false
-  2286:
-    bcin: false
-    bcout: false
-    d5: false
-  2287:
-    bcin: false
-    bcout: false
-    d5: false
