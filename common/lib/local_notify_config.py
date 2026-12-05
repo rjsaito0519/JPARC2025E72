@@ -1,12 +1,14 @@
 """Load gitignored local YAML notify configs (Slack / Discord).
 
-No environment variables. Missing file, enabled:false, or missing keys → skip.
+Credentials stay in YAML; E72_CALIB_NOTIFY=0 disables Slack for this process.
+Missing file, enabled:false, or missing keys → skip.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Optional
 
+import os
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +67,8 @@ def load_yaml_config(path: Path) -> tuple[Optional[dict[str, Any]], str]:
 #_____________________________________________________________________________
 def load_slack_config(path: Path | None = None) -> tuple[Optional[dict[str, str]], str]:
     """Return ({token, channel_id}, status). Requires enabled:true and non-empty keys."""
+    if os.environ.get("E72_CALIB_NOTIFY") == "0":
+        return None, "disabled"
     data, status = load_yaml_config(path or SLACK_LOCAL)
     if status != "ok" or data is None:
         return None, status
