@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Manually sync source run summaries and read-only calibration status to a private sheet."""
 import argparse
+import atexit
 import hashlib
 import json
+import os
 import random
 import sys
 import time
@@ -20,6 +22,38 @@ from common.lib.google_sheets_ledger import SheetsClient, plan_updates, read_tab
 SYNC_DEBOUNCE_SECONDS = 1.5
 SYNC_COOLDOWN_SECONDS = 2.0
 SYNC_RETRY_WAIT_LIMIT_SECONDS = 8.0
+_SAFE_OUTPUT_STREAMS = []
+
+
+def _close_safe_output_streams():
+    for stream in _SAFE_OUTPUT_STREAMS:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    _SAFE_OUTPUT_STREAMS.clear()
+
+
+atexit.register(_close_safe_output_streams)
+
+
+#_____________________________________________________________________________
+def _safe_print(*args, **kwargs):
+    """Console output must never turn a verified Sheets write into a failed sync."""
+    stream = kwargs.get('file') or sys.stdout
+    try:
+        print(*args, **kwargs)
+    except BrokenPipeError:
+        # Redirect the broken stream so interpreter shutdown cannot re-raise on flush.
+        try:
+            replacement = open(os.devnull, 'w', encoding='utf-8')
+            _SAFE_OUTPUT_STREAMS.append(replacement)
+            if stream is sys.stderr:
+                sys.stderr = replacement
+            else:
+                sys.stdout = replacement
+        except OSError:
+            pass
 
 
 #_____________________________________________________________________________
@@ -207,7 +241,7 @@ def main(argv=None, *, _skip_queue=False):
             request_generation=request_generation,
         )
         if not sent:
-            print(f'Sheets sync request for {", ".join(map(str, runs))} was coalesced by another writer')
+            _safe_print(f'Sheets sync request for {", ".join(map(str, runs))} was coalesced by another writer')
         return 0
     # Every config for this user/destination serializes through the same shared-home lock.
     lock_key = hashlib.sha256(destination_id.encode()).hexdigest()[:24]
@@ -227,7 +261,7 @@ def main(argv=None, *, _skip_queue=False):
             layout = ', '.join(f"{move['name']} after {move['after']}"
                                for move in plan.get('column_moves', []))
             removals = ', '.join(plan.get('delete_columns', [])) or 'none'
-            print(f"{'WRITE' if args.write else 'DRY RUN'} tab={title}: row updates=0; remove columns: {removals}; layout move: {layout or 'none'}")
+            _safe_print(f"{'WRITE' if args.write else 'DRY RUN'} tab={title}: row updates=0; remove columns: {removals}; layout move: {layout or 'none'}")
             if not args.write:
                 return 0
             properties = tabs[0]
@@ -239,7 +273,7 @@ def main(argv=None, *, _skip_queue=False):
             receipt.update(ok=True, at=run_ledger.utc_now(), tab=title, layout_only=True)
             write_json(cache/'last_publish.json', receipt)
             write_json(cache/'last_publish_success.json', receipt)
-            print(f"Verified layout for {title}; row updates=0; API calls: {client.requests}")
+            _safe_print(f"Verified layout for {title}; row updates=0; API calls: {client.requests}")
             return 0
         old_path = cache/'ledger.json'
         previous = json.loads(old_path.read_text()) if old_path.exists() else None
@@ -250,11 +284,11 @@ def main(argv=None, *, _skip_queue=False):
         records = [run_ledger.sheet_row(row) for number, row in sorted(ledger['runs'].items(), key=lambda item: int(item[0]))
                    if runs is None or int(number) in runs]
         write_json(cache/'export.json', {'rows': records, 'source_errors': ledger['source_errors'], 'generated_at': ledger['updated_at']})
-        print(f"Sources: {len(refreshed)-len(ledger['source_errors'])}/{len(refreshed)} successful; runs: {len(records)}")
+        _safe_print(f"Sources: {len(refreshed)-len(ledger['source_errors'])}/{len(refreshed)} successful; runs: {len(records)}")
         for result in refreshed:
-            print(f"  {result['source']['name']}: {'OK' if result['ok'] else result['error']}; last success {result['last_success'] or '?'}")
+            _safe_print(f"  {result['source']['name']}: {'OK' if result['ok'] else result['error']}; last success {result['last_success'] or '?'}")
         if args.local_only:
-            print(f'Local export: {cache/"export.json"}')
+            _safe_print(f'Local export: {cache/"export.json"}')
             return 2 if ledger['source_errors'] else 0
         try:
             credential_file = Path(settings['credential_file']).expanduser()
@@ -277,7 +311,7 @@ def main(argv=None, *, _skip_queue=False):
             removals = ', '.join(plan.get('delete_columns', []))
             layout_note = (f'; remove columns: {removals}' if removals else '')
             layout_note += f'; layout move: {layout}' if layout else ''
-            print(f"{'WRITE' if args.write else 'DRY RUN'} tab={title}: new {plan['inserted']}, changed {plan['changed']}; human columns preserved{layout_note}")
+            _safe_print(f"{'WRITE' if args.write else 'DRY RUN'} tab={title}: new {plan['inserted']}, changed {plan['changed']}; human columns preserved{layout_note}")
             if not args.write:
                 return 2 if ledger['source_errors'] else 0
             properties = tabs[0] if tabs else client.ensure_tab(title)
@@ -289,7 +323,7 @@ def main(argv=None, *, _skip_queue=False):
             receipt.update(ok=True, at=run_ledger.utc_now(), tab=title)
             write_json(cache/'last_publish.json', receipt)
             write_json(cache/'last_publish_success.json', receipt)
-            print(f"Verified {len(records)} runs by key; API calls: {client.requests}")
+            _safe_print(f"Verified {len(records)} runs by key; API calls: {client.requests}")
             return 2 if ledger['source_errors'] else 0
         except Exception as error:
             if args.write:
@@ -302,5 +336,5 @@ if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except (OSError, ValueError, RuntimeError, KeyError) as error:
-        print(f'[Error] {error}', file=sys.stderr)
+        _safe_print(f'[Error] {error}', file=sys.stderr)
         raise SystemExit(1)
