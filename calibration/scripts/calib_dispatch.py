@@ -2327,8 +2327,42 @@ def do_rewind(
 
 
 #_____________________________________________________________________________
-def resume_start_index(st):
-    """Index to run next after a stopped state."""
+def _stopped_step_needs_manual_gate(st, cfg, index):
+    """Use the normal post-step gate rule before skipping a successful stop."""
+    plan = st.get("plan") if isinstance(st.get("plan"), dict) else {}
+    planned_steps = plan.get("steps") if isinstance(plan.get("steps"), list) else []
+    raw_steps = (cfg or {}).get("steps") or planned_steps
+    if not planned_steps:
+        planned_steps = raw_steps
+    if index >= len(planned_steps):
+        return False
+    name, opts = _planned_step(planned_steps[index], index)
+    run = int(st.get("run") or (cfg or {}).get("run") or 0)
+    if run < 1:
+        return False
+    if cfg is None:
+        automatic = st.get("approval_mode") == "auto"
+    else:
+        automatic = bool(cfg.get("auto"))
+    hodo_progress = None
+    if name == "hodo_hdphc":
+        hodo_progress = hodo_phc_progress(run, opts, raw_steps)
+    force_hodo_review = (
+        name == "hodo_hdphc"
+        and st.get("phc_extra_review_round") is not None
+        and int(opts.get("hdphc_round", 0)) == int(st["phc_extra_review_round"])
+    )
+    return should_gate_after_step(
+        run, name, st.get("rc"), has_next=index + 1 < len(planned_steps),
+        automatic=automatic,
+        hodo_phc_finished=bool(hodo_progress and hodo_progress.get("finished")),
+        force_hodo_phc_review=force_hodo_review,
+    )
+
+
+#_____________________________________________________________________________
+def resume_start_index(st, cfg=None):
+    """Index to run next, preserving any uncontinued manual step gate."""
     index = st.get("index")
     if not isinstance(index, int) or index < 0:
         runner.fail(f"state index invalid for resume: {index!r}")
@@ -2340,15 +2374,32 @@ def resume_start_index(st):
     unverified = [
         int(i) for i in (st.get("unverified") or []) if isinstance(i, int)
     ]
-    if hold.get("decision") == "refit":
+    decision = hold.get("decision")
+    if (decision is not None
+            and (hold.get("step") != st.get("step")
+                 or hold.get("index") != index)):
+        # A decision from an earlier gate cannot authorize skipping this step.
+        decision = None
+    if (decision == "stop" and hold.get("source") == "step_gate"
+            and not ((cfg or {}).get("auto")
+                    or st.get("approval_mode") == "auto")):
+        # An explicit stop at this exact manual gate outranks later progress
+        # inference (notably an unfinished Hodo PHC round).
         return min([index] + unverified)
-    if hold.get("decision") == "continue" and not should_continue(rc, opts):
+    if decision == "refit":
+        return min([index] + unverified)
+    if decision == "continue" and not should_continue(rc, opts):
         nxt = index + 1
     elif should_continue(rc, opts):
+        if (decision != "continue"
+                and _stopped_step_needs_manual_gate(st, cfg, index)):
+            # A stopped rc=0 is not a human Continue. Re-run the step so its
+            # normal QA and approval gate are produced before later work starts.
+            return min([index] + unverified)
         nxt = index + 1
     else:
         nxt = index
-    if unverified and hold.get("decision") == "continue":
+    if unverified and decision == "continue":
         # Continue past the held step but re-run the earliest stale dependent.
         return min([nxt] + [u for u in unverified if u >= nxt] or [nxt])
     return nxt
@@ -3478,7 +3529,7 @@ def do_resume(cfg, dry_run, *, lane=None, preserve_held_hodo=False):
         require_resume_plan(lane_cfg, st)
         os.environ[calib_lanes.LANE_ENV] = lane
         try:
-            start_index = resume_start_index(st)
+            start_index = resume_start_index(st, lane_cfg)
             validate_residual_before_resume(
                 run, lane_cfg, start_index, lane=lane,
             )
@@ -3609,7 +3660,7 @@ def do_resume(cfg, dry_run, *, lane=None, preserve_held_hodo=False):
             if lane_status == "stopped":
                 lane_cfg = cfg_for_lane_resume(cfg, lane)
                 require_resume_plan(lane_cfg, lane_state)
-                start_index = resume_start_index(lane_state)
+                start_index = resume_start_index(lane_state, lane_cfg)
                 validate_residual_before_resume(
                     run, lane_cfg, start_index, lane=lane,
                 )
@@ -3632,7 +3683,7 @@ def do_resume(cfg, dry_run, *, lane=None, preserve_held_hodo=False):
         )
         return
     require_resume_plan(cfg, st)
-    start_index = resume_start_index(st)
+    start_index = resume_start_index(st, cfg)
     validate_residual_before_resume(
         run, cfg, start_index, lane=calib_lanes.active_lane(),
     )
