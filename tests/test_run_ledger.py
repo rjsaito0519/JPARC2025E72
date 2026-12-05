@@ -712,7 +712,8 @@ class UsageAndStyleTests(unittest.TestCase):
         status_rules = [rule for rule in rules
                         if rule['ranges'][0]['startColumnIndex'] == headers.index('較正状態')]
         key_rules = [rule for rule in rules if any(
-            region['startColumnIndex'] == headers.index('run_key') for region in rule['ranges'])]
+            region['startColumnIndex'] == headers.index('run_key') for region in rule['ranges'])
+            and any(region['startColumnIndex'] == headers.index('較正状態') for region in rule['ranges'])]
         self.assertEqual(status_rules, key_rules)
         for rule in key_rules:
             formula = rule['booleanRule']['condition']['values'][0]['userEnteredValue']
@@ -723,6 +724,26 @@ class UsageAndStyleTests(unittest.TestCase):
             self.assertEqual(run_rule['booleanRule'], title_rule['booleanRule'])
         self.assertEqual(4, len(usage_rules['タイトル']))
         self.assertFalse(run_ledger_style.owned({'booleanRule': {'condition': {'type': 'TEXT_EQ', 'values': [{'userEnteredValue': 'my rule'}]}}}))
+
+    def test_data_missing_tag_grays_only_identity_and_title_columns_first(self):
+        from common.lib import run_ledger_style
+        headers = list(reversed(HEADERS))
+        rules = run_ledger_style.rules_for(5, headers)
+        rule = rules[0]
+        expected = {headers.index(name) for name in ('run_key', 'run番号', 'タイトル')}
+        self.assertEqual(expected, {region['startColumnIndex'] for region in rule['ranges']})
+        self.assertTrue(all(region['endColumnIndex'] == region['startColumnIndex']+1
+                            for region in rule['ranges']))
+        formula = rule['booleanRule']['condition']['values'][0]['userEnteredValue']
+        tag_cell = '$'+run_ledger_style.column_name(headers.index('タグ'))+'2'
+        self.assertIn(f'TO_TEXT({tag_cell})', formula)
+        self.assertIn(r'(^|;\s*)データなし(\s*;|$)', formula)
+        self.assertIn('データなし', formula)
+        self.assertNotIn('2285', formula)
+        rgb = rule['booleanRule']['format']['backgroundColor']
+        expected_rgb = run_ledger_style.color('no_data')
+        self.assertEqual(expected_rgb, rgb)
+        self.assertGreater(run_ledger_style.PALETTE['gray'][0], run_ledger_style.PALETTE['no_data'][0])
 
     def test_style_signature_accepts_default_sheet_id_and_quantized_colors(self):
         from common.lib import run_ledger_style

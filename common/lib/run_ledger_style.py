@@ -7,6 +7,7 @@ GROUP_COLUMNS = ('Hodoグループ',)
 PALETTE = {
     'red': (252, 220, 220), 'blue': (219, 234, 254), 'yellow': (255, 239, 190),
     'green': (215, 239, 216), 'gray': (238, 238, 238),
+    'no_data': (217, 217, 217),
     'physics': (230, 221, 248), 'calibration': (206, 239, 236), 'white': (255, 255, 255),
 }
 
@@ -19,13 +20,17 @@ def color(name):
 #_____________________________________________________________________________
 def rules_for(sheet_id, headers, row_count=1000):
     rules = []
-    def add(column, predicate, shade, *, mirror=None):
-        columns = [column] if mirror is None else [column, mirror]
+    def add(column, predicate, shade, *, mirror=None, targets=None):
+        columns = list(targets) if targets is not None else ([column] if mirror is None else [column, mirror])
         rules.append({'ranges': [{'sheetId': sheet_id, 'startRowIndex': 1, 'endRowIndex': row_count,
                                  'startColumnIndex': target, 'endColumnIndex': target+1} for target in columns],
                       'booleanRule': {'condition': {'type': 'CUSTOM_FORMULA', 'values': [
                           {'userEnteredValue': f'=AND(N("{MARKER}")=0,{predicate})'}]},
                           'format': {'backgroundColor': color(shade)}}})
+    tag_cell = '$'+column_name(headers.index('タグ'))+'2'
+    no_data = f'REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)データなし(\\s*;|$)")'
+    add(headers.index('run_key'), no_data, 'no_data',
+        targets=[headers.index(header) for header in ('run_key', 'run番号', 'タイトル')])
     for header in STATUS_COLUMNS:
         column = headers.index(header)
         cell = ('$' if header == '較正状態' else '')+column_name(column)+'2'
