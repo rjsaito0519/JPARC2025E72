@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Manually sync source run summaries and read-only calibration status to a private sheet."""
 import argparse
-import atexit
 import hashlib
 import json
 import os
