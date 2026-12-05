@@ -3,7 +3,9 @@ from contextlib import nullcontext
 import importlib.util
 import io
 import json
+import subprocess
 import sys
+import time
 import tempfile
 import unittest
 import urllib.error
@@ -100,11 +102,13 @@ class SyncQueueTests(unittest.TestCase):
                                    request_generation=retry_generation))
         self.assertEqual([[2177, 2178]], batches)
 
-    def test_broken_pipe_after_verified_publish_keeps_success_receipt_and_drains_queue(self):
-        import builtins
+    def test_real_buffered_pipe_break_after_publish_exits_successfully_and_drains_queue(self):
         with tempfile.TemporaryDirectory() as directory:
-            config_path = Path(directory) / 'ledger.yml'
-            cache_path = Path(directory) / 'cache'
+            root = Path(directory)
+            config_path = root / 'ledger.yml'
+            cache_path = root / 'cache'
+            ready_path = root / 'publish-ready'
+            continue_path = root / 'continue'
             config_path.write_text(
                 f'cache_dir: {cache_path}\n'
                 'destination: fake-destination-id-1234567890\n'
@@ -116,46 +120,69 @@ class SyncQueueTests(unittest.TestCase):
                 '    gid: 0\n'
                 '    layout: 2025-11\n'
             )
-            fake_sheet = SimpleNamespace(
-                metadata=lambda: {'sheets': [{'properties': {'title': 'Test'}}]},
-                read=lambda _title: [], grow=lambda _properties, _plan: None,
-                publish=lambda _title, _plan: {'verified': True, 'requests': 1},
-                requests=1,
+            child = r'''import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+from calibration.scripts import sync_run_ledger
+
+config, cache, ready, proceed = map(Path, sys.argv[1:])
+# Recreate the buffered stdout that can fail only during interpreter shutdown.
+sys.stdout = __import__('io').TextIOWrapper(
+    __import__('io').BufferedWriter(__import__('io').FileIO(1, 'w', closefd=False)),
+    encoding='utf-8')
+class FakeSheet:
+    requests = 1
+    def metadata(self):
+        return {'sheets': [{'properties': {'title': 'Test'}}]}
+    def read(self, _title): return []
+    def grow(self, _properties, _plan): pass
+    def publish(self, _title, _plan):
+        ready.write_text('ready')
+        deadline = time.monotonic() + 10
+        while not proceed.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not proceed.exists():
+            raise RuntimeError('parent did not close pipe')
+        return {'verified': True, 'requests': 1}
+def build_ledger(_refreshed, _previous, *, runs, junk_runs):
+    return {'runs': {}, 'source_errors': [], 'updated_at': '2026-12-05T00:00:00Z'}
+with patch.object(sync_run_ledger.run_ledger, 'refresh_sources', return_value=[]), \
+     patch.object(sync_run_ledger.run_ledger, 'build_ledger', side_effect=build_ledger), \
+     patch.object(sync_run_ledger, 'SheetsClient', return_value=FakeSheet()), \
+     patch.object(sync_run_ledger, 'plan_updates', return_value={
+         'records': [], 'updates': [], 'inserted': 0, 'changed': 0,
+         'required_rows': 1, 'required_columns': 1}), \
+     patch('common.lib.run_ledger_style.apply_style', return_value=False), \
+     patch.object(sync_run_ledger, 'locked_path', side_effect=lambda _path: __import__('contextlib').nullcontext()), \
+     patch.object(sync_run_ledger, 'SYNC_DEBOUNCE_SECONDS', 0), \
+     patch.object(sync_run_ledger, 'SYNC_COOLDOWN_SECONDS', 0):
+    raise SystemExit(sync_run_ledger.main([
+        '--config', str(config), '--write', '--runs', '2208,2263']))
+'''
+            proc = subprocess.Popen(
+                [sys.executable, '-c', child, str(config_path), str(cache_path),
+                 str(ready_path), str(continue_path)],
+                cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-            def build_ledger(_refreshed, _previous, *, runs, junk_runs):
-                return {'runs': {}, 'source_errors': [], 'updated_at': '2026-12-05T00:00:00Z'}
-
-            original_stdout = sys.stdout
-            real_print = builtins.print
-            broken_once = {'value': False}
-            def break_final_status(*args, **kwargs):
-                if (args and str(args[0]).startswith('Verified ')
-                        and not broken_once['value']):
-                    broken_once['value'] = True
-                    raise BrokenPipeError('simulated closed tmux output')
-                return real_print(*args, **kwargs)
-
             try:
-                with patch.object(sync_run_ledger.run_ledger, 'refresh_sources', return_value=[]), \
-                     patch.object(sync_run_ledger.run_ledger, 'build_ledger', side_effect=build_ledger), \
-                     patch.object(sync_run_ledger, 'SheetsClient', return_value=fake_sheet), \
-                     patch.object(sync_run_ledger, 'plan_updates', return_value={
-                         'records': [], 'updates': [], 'inserted': 0, 'changed': 0,
-                         'required_rows': 1, 'required_columns': 1,
-                     }), \
-                     patch('common.lib.run_ledger_style.apply_style', return_value=False), \
-                     patch.object(sync_run_ledger, 'locked_path', side_effect=lambda _path: nullcontext()), \
-                     patch.object(sync_run_ledger, 'SYNC_DEBOUNCE_SECONDS', 0), \
-                     patch.object(sync_run_ledger, 'SYNC_COOLDOWN_SECONDS', 0), \
-                     patch('builtins.print', side_effect=break_final_status):
-                    result = sync_run_ledger.main([
-                        '--config', str(config_path), '--write', '--runs', '2208,2263',
-                    ])
+                deadline = time.monotonic() + 10
+                while not ready_path.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(ready_path.exists(), 'fake publish was not reached')
+                proc.stdout.close()
+                continue_path.write_text('continue')
+                returncode = proc.wait(timeout=10)
+                stderr = proc.stderr.read().decode('utf-8', errors='replace')
+                self.assertEqual(0, returncode, stderr)
             finally:
-                sys.stdout = original_stdout
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                proc.stderr.close()
 
-            self.assertTrue(broken_once['value'])
-            self.assertEqual(0, result)
             receipt = json.loads((cache_path / 'last_publish.json').read_text())
             success = json.loads((cache_path / 'last_publish_success.json').read_text())
             self.assertTrue(receipt['ok'])

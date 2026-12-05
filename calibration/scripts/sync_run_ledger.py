@@ -22,38 +22,44 @@ from common.lib.google_sheets_ledger import SheetsClient, plan_updates, read_tab
 SYNC_DEBOUNCE_SECONDS = 1.5
 SYNC_COOLDOWN_SECONDS = 2.0
 SYNC_RETRY_WAIT_LIMIT_SECONDS = 8.0
-_SAFE_OUTPUT_STREAMS = []
 
 
-def _close_safe_output_streams():
-    for stream in _SAFE_OUTPUT_STREAMS:
+def _silence_broken_stream(stream):
+    """Redirect a failed standard stream so shutdown flush cannot fail again."""
+    try:
+        fd = stream.fileno()
+        null_fd = os.open(os.devnull, os.O_WRONLY)
         try:
-            stream.close()
+            os.dup2(null_fd, fd)
+        finally:
+            if null_fd != fd:
+                os.close(null_fd)
+        try:
+            stream.flush()
         except OSError:
             pass
-    _SAFE_OUTPUT_STREAMS.clear()
-
-
-atexit.register(_close_safe_output_streams)
+        return
+    except (AttributeError, OSError, ValueError):
+        replacement = open(os.devnull, 'w', encoding='utf-8')
+        if stream is sys.stderr:
+            sys.stderr = replacement
+            if sys.__stderr__ is stream:
+                sys.__stderr__ = replacement
+        elif stream is sys.stdout:
+            sys.stdout = replacement
+            if sys.__stdout__ is stream:
+                sys.__stdout__ = replacement
 
 
 #_____________________________________________________________________________
 def _safe_print(*args, **kwargs):
     """Console output must never turn a verified Sheets write into a failed sync."""
     stream = kwargs.get('file') or sys.stdout
+    kwargs.setdefault('flush', True)
     try:
         print(*args, **kwargs)
     except BrokenPipeError:
-        # Redirect the broken stream so interpreter shutdown cannot re-raise on flush.
-        try:
-            replacement = open(os.devnull, 'w', encoding='utf-8')
-            _SAFE_OUTPUT_STREAMS.append(replacement)
-            if stream is sys.stderr:
-                sys.stderr = replacement
-            else:
-                sys.stdout = replacement
-        except OSError:
-            pass
+        _silence_broken_stream(stream)
 
 
 #_____________________________________________________________________________
