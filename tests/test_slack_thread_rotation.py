@@ -142,6 +142,24 @@ class SlackThreadRotationTests(unittest.TestCase):
         self.assertEqual(after["thread_rotation"]["old_thread_ts"], old_ts)
         self.assertFalse(after["thread_rotation"]["redirect_pending"])
 
+    def test_reference_attempt_posts_a_source_link_and_explicit_nonapproval_text(self):
+        old_ts = self.old_thread(111)
+        ok, message = slack_notify.begin_reference_attempt(
+            111, 2179, "https://workspace.slack.com/archives/C123/p2179qa",
+        )
+        self.assertTrue(ok, message)
+        intent = slack_notify.load_state(111)["thread_rotation_pending"]
+        self.assertEqual(intent["reason"], "reference_migration")
+        self.assertIn("Hodo", intent["parent_text"])
+        self.assertIn("独立fit・承認を示すものではありません", intent["parent_text"])
+        self.assertTrue(self.post(111, self.pdf("reference.pdf"))[0])
+        state = slack_notify.load_state(111)
+        self.assertNotEqual(state["thread_ts"], old_ts)
+        posted_parent = next(payload for method, payload, _ in self.calls
+                             if method == "chat.postMessage" and not payload.get("thread_ts"))
+        self.assertIn("run02179 の較正スレッド", posted_parent["text"])
+        self.assertIn("独立fit・承認を示すものではありません", posted_parent["text"])
+
     def test_recent_thread_is_reused_and_failure_notice_does_not_rotate(self):
         old_ts = self.old_thread(102, age_s=3600)
         ok, message, posted = slack_notify.notify_failure(

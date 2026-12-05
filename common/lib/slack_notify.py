@@ -471,7 +471,10 @@ def _archive_active_thread(state: dict[str, Any]) -> dict[str, Any] | None:
 
 #_____________________________________________________________________________
 @serialized_outbound
-def _schedule_thread_attempt(run: int, reason: str, *, lane: str | None = None) -> tuple[bool, str]:
+def _schedule_thread_attempt(
+    run: int, reason: str, *, lane: str | None = None,
+    parent_text: str | None = None,
+) -> tuple[bool, str]:
     """Persist a thread boundary request without moving existing posts or actions."""
     path = state_path(run)
     try:
@@ -484,6 +487,8 @@ def _schedule_thread_attempt(run: int, reason: str, *, lane: str | None = None) 
             intent = _prepare_rotation_intent(run, state, reason)
             if lane:
                 intent["lane"] = lane
+            if parent_text:
+                intent["parent_text"] = str(parent_text)
             if not save_state(run, state):
                 return False, "Slack thread rotation request save failed"
             return True, "new Slack thread scheduled for the next QA; current thread preserved"
@@ -495,6 +500,19 @@ def _schedule_thread_attempt(run: int, reason: str, *, lane: str | None = None) 
 def begin_run_attempt(run: int) -> tuple[bool, str]:
     """Schedule a fresh run's thread at its next QA boundary."""
     return _schedule_thread_attempt(run, "new_attempt")
+
+
+#_____________________________________________________________________________
+def begin_reference_attempt(run: int, source_run: int, source_permalink: str) -> tuple[bool, str]:
+    """Schedule a reference migration thread with the source QA location clearly labeled."""
+    if not isinstance(source_permalink, str) or not source_permalink.startswith("https://"):
+        return False, "a verified source QA permalink is required"
+    text = (
+        f"calib QA run{int(run):05d} — BcIn/BcOut/D5参照値（run{int(source_run):05d}）\n"
+        f"参照元のQA: <{source_permalink}|run{int(source_run):05d} の較正スレッド>\n"
+        "Hodoは既存の共有グループ設定を維持します。このrunの独立fit・承認を示すものではありません。"
+    )
+    return _schedule_thread_attempt(int(run), "reference_migration", parent_text=text)
 
 
 #_____________________________________________________________________________
@@ -517,6 +535,7 @@ def ensure_run_thread(
     qa_manifest: dict[str, Any] | None = None,
     qa_meta: dict[str, Any] | None = None,
     qa_pdf_path: Path | None = None,
+    rotation_text: str | None = None,
 ) -> tuple[bool, str, Optional[str]]:
     """Ensure a parent message for the run; return (ok, message, thread_ts)."""
     if dry_run:
@@ -552,7 +571,7 @@ def ensure_run_thread(
                     old_channel = str(state.get("channel_id") or "")
                     ok, body, msg = _api("chat.postMessage", cfg["token"], {
                         "channel": channel_id,
-                        "text": f"calib QA run{run:05d} — 続き",
+                        "text": rotation_text or intent.get("parent_text") or f"calib QA run{run:05d} — 続き",
                         "client_msg_id": intent["client_msg_id"],
                     })
                     if not ok:

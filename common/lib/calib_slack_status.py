@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import calib_approval, config, slack_notify
+from . import calib_approval, calib_reference, config, slack_notify
 from .calib_state_io import locked_path
 
 POLL_SECONDS = 30.0
@@ -113,6 +113,10 @@ def summary_text(run):
     parent = read_object(directory / "calib_dispatch_state.json")
     states = {lane: read_object(directory / "lanes" / lane / "calib_dispatch_state.json") for lane in LANES}
     states = {lane: state for lane, state in states.items() if state}
+    # A prepared reference is a borrowed value record, not a target calibration lane.
+    for lane, reference in calib_reference.snapshot_lanes(run, directory).items():
+        if lane not in states:
+            states[lane] = reference
     # Actual lane records take precedence over a coordinator's cached status map.
     for lane, status in (parent.get("lanes") or {}).items():
         if lane in LANES and lane not in states:
@@ -120,7 +124,9 @@ def summary_text(run):
     if not states and parent:
         states = {"calib": parent}
     global_approved = (parent.get("status") == "approved" and bool(states)
-                       and all(phase_of(state)[0] in ("awaiting", "approved") for state in states.values()))
+                       and all(state.get("raw_status") != "reference"
+                               and phase_of(state)[0] in ("awaiting", "approved")
+                               for state in states.values()))
     phases = []
     lines = []
     stamps = [str(parent["updated_at"])] if global_approved and parent.get("updated_at") else []
@@ -132,7 +138,12 @@ def summary_text(run):
         state = states.get(lane)
         if not state:
             continue
-        phase, label = phase_of(state)
+        if state.get("raw_status") == "reference":
+            phase = "reference"
+            source = int(state.get("reference_run") or 0)
+            label = (f"📎 参照値使用（run{source:05d}）" if source else "📎 参照値使用")
+        else:
+            phase, label = phase_of(state)
         if phase == "awaiting":
             try:
                 subject = calib_approval.build_subject(run, state)
@@ -148,7 +159,8 @@ def summary_text(run):
         if global_approved:
             phase, label = "approved", "✅ 承認済み"
         phases.append(phase)
-        title = calib_approval.stage_title(str(state.get("step") or ""), state.get("opts"))
+        title = ("対象run自身の独立fit・承認ではありません" if phase == "reference"
+                 else calib_approval.stage_title(str(state.get("step") or ""), state.get("opts")))
         if lane == "d5" and phase in ("awaiting", "approved", "stopped"):
             try:
                 marker = (directory / "d5_converged.txt").read_text().strip()
@@ -190,7 +202,17 @@ def summary_text(run):
         and bool(phases)
         and all(phase in ("complete", "approved") for phase in phases)
     )
-    overall = "✅ 較正完了" if coordinator_done else overall_phase(phases)
+    ordinary_phases = [phase for phase in phases if phase != "reference"]
+    if phases and not ordinary_phases:
+        overall = "📎 Bc/D5参照値使用（対象runの独立較正・承認ではありません）"
+    elif phases and "reference" in phases and all(
+        phase in ("complete", "approved") for phase in ordinary_phases
+    ):
+        overall = "📎 参照値使用（各レーンの状態を表示）"
+    else:
+        overall = "✅ 較正完了" if coordinator_done else overall_phase(ordinary_phases or phases)
+        if "reference" in phases and ordinary_phases:
+            overall += "・Bc/D5参照値使用"
     heading = f"*E72 Calibration · run{run:05d}* — {overall}"
     lines.insert(0, heading)
     if any(p in ("waiting", "check", "awaiting") for p in phases):

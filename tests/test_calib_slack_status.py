@@ -248,4 +248,31 @@ class ParentStatusTests(unittest.TestCase):
         self.assertEqual(errors, [])
         notify.assert_not_called()
 
+    def test_reference_lanes_are_not_shown_as_independently_approved(self):
+        references = {
+            lane: {"status": "approved", "raw_status": "reference",
+                   "reference_run": 2267, "label": "承認済み値を参照（run02267）"}
+            for lane in ("bcin", "bcout", "d5")
+        }
+        with mock.patch.object(status.calib_reference, "snapshot_lanes", return_value=references):
+            text = status.summary_text(2266)
+        self.assertIn("参照値使用", text)
+        self.assertIn("run02267", text)
+        self.assertIn("対象run自身の独立fit・承認ではありません", text)
+        self.assertNotIn("✅ 承認済み", text)
+        self.assertNotIn("✅ 較正完了", text)
+
+    def test_reference_lanes_do_not_hide_hodo_review_wait(self):
+        self.lane("hodo", status="awaiting_final_approval", step="hodo_hdphc", opts={})
+        references = {
+            lane: {"status": "approved", "raw_status": "reference",
+                   "reference_run": 2268, "label": "承認済み値を参照（run02268）"}
+            for lane in ("bcin", "bcout", "d5")
+        }
+        with mock.patch.object(status.calib_reference, "snapshot_lanes", return_value=references):
+            text = status.summary_text(2977)
+        self.assertIn("最終承認待ち", text.splitlines()[0])
+        self.assertIn("参照値使用", text)
+        self.assertNotIn("✅ 承認済み", text.splitlines()[0])
+
 if __name__ == '__main__': unittest.main()
