@@ -58,6 +58,24 @@ class SourceTests(unittest.TestCase):
             self.assertEqual('-735', rows[0]['fields']['momentum'])
             self.assertEqual('1916', rows[0]['raw_row'][1])
 
+    def test_current_acquisition_layout_preserves_pbar_and_unlabeled_momentum(self):
+        source = dict(self.sources[1], name='current', layout='2026-11')
+        header = ['0.3333333333', 'Run Number', 'Start Time', 'End Time', 'Duration',
+                  'Experiment', 'Title', 'TPC DAQ Alive', 'Trigger / PS', 'Particle',
+                  '', 'Vth', 'Vth', 'Vth', '', '', '', '', 'Particle intensity',
+                  'DAQ Efficiency', '# of particle beam', 'memo']
+        row = ['2026/12/5', '4674', '7:10:13', '7:11:56', '00:01:43', 'E104',
+               'Pbar -1.055 Phyiscs Run', 'O', 'KBeam', 'pbar', '-1055'] + ['']*11
+        stream = io.StringIO()
+        csv.writer(stream).writerows([header, row])
+        record = run_ledger.parse_source(stream.getvalue(), source)[0]
+        self.assertEqual('pbar', record['fields']['particle'])
+        self.assertEqual('Physics', run_ledger.classify_usage(4674, record['fields']['title'])[0])
+        self.assertEqual('-1055', record['fields']['momentum'])
+        self.assertEqual('2026/12/5', record['fields']['date'])
+        with self.assertRaises(ValueError):
+            run_ledger.parse_source(stream.getvalue().replace('PS,Particle,', 'PS,,Particle,'), source)
+
     def test_range_does_not_copy_aggregate_time_to_each_run(self):
         rows = run_ledger.parse_source(source_csv(run='2189 - 2201'), self.sources[0])
         self.assertEqual(13, len(rows))

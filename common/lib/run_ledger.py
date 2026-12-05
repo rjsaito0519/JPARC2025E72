@@ -31,6 +31,9 @@ LAYOUTS = {
                 'headers': {0: 'Date', 1: 'Run Number', 2: 'Start Time', 3: 'End Time', 5: 'Title', 9: 'Particle', 10: 'Momentum (MeV/c)', 19: 'memo'}},
     '2026-04': {'positions': dict(zip(FIELDS, [0, 2, 3, 4, 6, 10, 11, 21])),
                 'headers': {0: 'Date', 1: 'Run Number', 2: 'Start Time', 3: 'End Time', 4: 'Duration', 5: 'Experiment', 6: 'Title', 10: 'Particle', 12: 'Vth', 13: 'Vth', 14: 'Vth', 21: 'memo'}},
+    # Current acquisition omits the momentum label; validate its Particle/Vth neighbors.
+    '2026-11': {'positions': dict(zip(FIELDS, [0, 2, 3, 4, 6, 9, 10, 21])),
+                'headers': {1: 'Run Number', 2: 'Start Time', 3: 'End Time', 4: 'Duration', 5: 'Experiment', 6: 'Title', 9: 'Particle', 11: 'Vth', 12: 'Vth', 13: 'Vth', 21: 'memo'}},
 }
 
 
@@ -575,7 +578,7 @@ def sheet_row(record):
 
 #_____________________________________________________________________________
 def is_physics(title):
-    return bool(re.search(r'physics\s*run|e72\s*physics', title, re.I))
+    return bool(re.search(r'(?:physics|phyiscs)\s*run|e72\s*physics', title, re.I))
 
 
 #_____________________________________________________________________________
