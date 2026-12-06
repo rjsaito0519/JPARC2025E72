@@ -3,7 +3,7 @@
 # BcIn/BcOut/D5 use per-run calibration except short-physics reference plans.
 HODO_GROUP:
   runs: [2283, 2284]
-  representative_run: 2283
+  representative_run: 2284
   calib_particle: kaon
   hdphc_iter: 10
 
