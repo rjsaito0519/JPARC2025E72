@@ -33,7 +33,7 @@ LAYOUTS = {
                 'headers': {0: 'Date', 1: 'Run Number', 2: 'Start Time', 3: 'End Time', 4: 'Duration', 5: 'Experiment', 6: 'Title', 10: 'Particle', 12: 'Vth', 13: 'Vth', 14: 'Vth', 21: 'memo'}},
     # Current acquisition omits the momentum label; validate its Particle/Vth neighbors.
     '2026-11': {'positions': dict(zip(FIELDS, [0, 2, 3, 4, 6, 9, 10, 21])),
-                'headers': {1: 'Run Number', 2: 'Start Time', 3: 'End Time', 4: 'Duration', 5: 'Experiment', 6: 'Title', 9: 'Particle', 11: 'Vth', 12: 'Vth', 13: 'Vth', 21: 'memo'}},
+                'headers': {1: 'Run Number', 2: 'Start Time', 3: 'End Time', 4: 'Duration', 5: 'Experiment', 6: 'Title', 7: 'TPC DAQ Alive', 9: 'Particle', 11: 'Vth', 12: 'Vth', 13: 'Vth', 21: 'memo'}, 'blank_headers': (6,)},
 }
 
 
@@ -83,7 +83,8 @@ def parse_source(body, source):
         raise ValueError('Run header not found')
     header = rows[header_index]
     for index, expected in layout['headers'].items():
-        if index >= len(header) or header[index].strip().casefold() != expected.casefold():
+        actual = header[index].strip().casefold() if index < len(header) else None
+        if actual != expected.casefold() and not (actual == '' and index in layout.get('blank_headers', ())):
             raise ValueError(f"{source['name']}: header changed at column {index+1}")
     records = []
     for row_number, row in enumerate(rows[header_index+1:], header_index+2):

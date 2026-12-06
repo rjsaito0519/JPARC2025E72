@@ -76,6 +76,15 @@ class SourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_ledger.parse_source(stream.getvalue().replace('PS,Particle,', 'PS,,Particle,'), source)
 
+    def test_current_blank_title_header_requires_known_neighbor_columns(self):
+        source = dict(self.sources[1], layout='2026-11')
+        body = source_csv('2026-11').replace(b'Experiment,Title,TPC DAQ Alive', b'Experiment, ,TPC DAQ Alive')
+        self.assertEqual('beam', run_ledger.parse_source(body, source)[0]['fields']['title'])
+        for bad in (body.replace(b'TPC DAQ Alive', b'Moved TPC'),
+                    body.replace(b'Experiment, ,TPC', b'Experiment,Wrong,TPC')):
+            with self.assertRaises(ValueError):
+                run_ledger.parse_source(bad, source)
+
     def test_range_does_not_copy_aggregate_time_to_each_run(self):
         rows = run_ledger.parse_source(source_csv(run='2189 - 2201'), self.sources[0])
         self.assertEqual(13, len(rows))
