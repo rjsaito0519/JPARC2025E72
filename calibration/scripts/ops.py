@@ -18,8 +18,12 @@ Usage:
 Primary judgment path is Slack /calib …. stop/hold are cooperative
 (honored at the next step boundary, not an immediate kill).
 """
+import os
 import sys
 from pathlib import Path
+
+# Parallelize decode jobs, not idle vendor thread pools in every driver.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))

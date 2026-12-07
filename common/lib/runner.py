@@ -15,6 +15,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Parallelize decode jobs, not idle vendor thread pools in every driver.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 from termcolor import colored
 
 from . import config, input_check
