@@ -70,7 +70,7 @@ analyze(
     TTreeReader reader("hodo", f);
     TTreeReaderValue<unsigned int> run_number(reader, "run_number");
     reader.SetEntry(0);
-    Int_t run_num = *run_number;
+    Int_t run_num = hodo_input::output_run_number(*run_number);
     conf.run_num = run_num;
 
     // +--------------------------+

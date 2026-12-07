@@ -5,7 +5,7 @@ import os
 import yaml
 
 SELECTIONS = Path(__file__).resolve().parents[2] / "calibration/config/hodo_input_selection.yml"
-ENVIRONMENT_KEYS = ("E72_CALIB_HIST_SELECTION", "E72_CALIB_PHC_TIME_WINDOW", "E72_CALIB_T0_TIME_WINDOW")
+ENVIRONMENT_KEYS = ("E72_CALIB_HIST_SELECTION", "E72_CALIB_PHC_TIME_WINDOW", "E72_CALIB_T0_TIME_WINDOW", "E72_CALIB_OUTPUT_RUN")
 
 
 def selection(run, particle="Pi"):
@@ -61,6 +61,10 @@ def environment(run, particle="Pi", base=None, *, detector=None):
     result = dict(os.environ if base is None else base)
     for key in ENVIRONMENT_KEYS:
         result.pop(key, None)
+    output_run = int(run)
+    if isinstance(run, bool) or output_run <= 0 or output_run > 2147483647:
+        raise ValueError("Invalid Hodo output run")
+    result["E72_CALIB_OUTPUT_RUN"] = str(output_run)
     entry = selection(run, particle)
     if entry:
         result["E72_CALIB_HIST_SELECTION"] = "All"

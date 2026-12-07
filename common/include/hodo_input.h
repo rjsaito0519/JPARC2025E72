@@ -1,6 +1,8 @@
 #ifndef HODO_INPUT_H
 #define HODO_INPUT_H
 
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
@@ -15,6 +17,25 @@
 #include "config.h"
 
 namespace hodo_input {
+// Explicit output identity for merged Hodo input; retain event run numbers.
+inline Int_t
+output_run_number(Int_t input_run)
+{
+    const char* value = std::getenv("E72_CALIB_OUTPUT_RUN");
+    if (!value) return input_run;
+    if (!*value)
+        throw std::runtime_error("Empty E72_CALIB_OUTPUT_RUN");
+    for (const char* p = value; *p; ++p)
+        if (*p < '0' || *p > '9')
+            throw std::runtime_error("Invalid E72_CALIB_OUTPUT_RUN");
+    errno = 0;
+    char* end = nullptr;
+    const long run = std::strtol(value, &end, 10);
+    if (errno == ERANGE || !end || *end || run <= 0 || run > INT_MAX)
+        throw std::runtime_error("E72_CALIB_OUTPUT_RUN is outside the valid run range");
+    return static_cast<Int_t>(run);
+}
+
 //_____________________________________________________________________________
 inline bool
 all_histograms()

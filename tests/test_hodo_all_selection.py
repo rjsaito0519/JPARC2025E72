@@ -27,7 +27,7 @@ class AllSelectionTests(unittest.TestCase):
 
     def test_environment_cannot_leak_into_normal_runs(self):
         base={"E72_CALIB_HIST_SELECTION":"All","E72_CALIB_PHC_TIME_WINDOW":"-1 1","E72_CALIB_T0_TIME_WINDOW":"0 3","KEEP":"yes"}
-        self.assertEqual({"KEEP":"yes"},selection.environment(2,"Pi",base))
+        self.assertEqual({"KEEP":"yes","E72_CALIB_OUTPUT_RUN":"2"},selection.environment(2,"Pi",base))
         self.assertEqual("All",selection.environment(1,"Pi",base)["E72_CALIB_HIST_SELECTION"])
 
     def test_invalid_selection_is_not_silently_ignored(self):
