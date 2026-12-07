@@ -1,0 +1,30 @@
+# Physics runs, kaon beam at 0.735 GeV/c; Hodo parameters are shared within this group.
+# Human TDC-window confirmation at representative run 02298 is required before calibration.
+# BcIn/BcOut/D5 are per-run except planned short-physics references: none.
+HODO_GROUP:
+  runs: [2297, 2298, 2299, 2300]
+  representative_run: 2298
+  calib_particle: kaon
+  hdphc_iter: 10
+
+DEFAULT:
+  calib_particle: kaon
+  beam_particle: kaon
+  momentum: 0.735
+  charge: -1
+  hodo: true
+  bcin: true
+  bcout: true
+  d5: true
+  local: true
+  force: false
+  auto: false
+  dry_run: false
+  max_iter: 10
+  hdphc_iter: 10
+
+RUN:
+  2297: {}
+  2298: {}
+  2299: {}
+  2300: {}
