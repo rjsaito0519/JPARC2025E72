@@ -8,6 +8,7 @@ Usage:
   ./ops.py status  <run>
   ./ops.py stop    <run> [--lane LANE]
   ./ops.py resume  <run> [--lane LANE] [--local] [--dry]
+  ./ops.py reconcile <run> --dead-pid PID --subject-sha SHA --process-proof PATH --reason TEXT [--dry]
   ./ops.py rewind  <run> --lane LANE --step STEP
   ./ops.py refresh-qa <run> --lane bcin|bcout [--local] [--dry]
   ./ops.py hold    <run> [reason…]
@@ -58,7 +59,7 @@ def parse_args():
         "command",
         choices=(
             "status", "stop", "resume", "rewind", "recover", "refresh-qa", "hold",
-            "decide", "approve", "revoke",
+            "decide", "approve", "revoke", "reconcile",
         ),
     )
     p.add_argument("run", type=int, help="run number")
@@ -74,11 +75,14 @@ def parse_args():
     p.add_argument("--reopen-completed", action="store_true",
                    help="rewind: reopen completed QA, archive it and revoke its approval")
     p.add_argument("--subject-sha",
-                   help="rewind --reopen-completed: pin the current final-QA subject")
+                   help="rewind: pin final QA; reconcile: exact raw parent-state SHA256")
     p.add_argument("--qa-only", action="store_true",
                    help="rewind: repeat final DC QA without updating parameters")
     p.add_argument("--dead-pid", type=int,
-                   help="rewind: PID verified exited after a targeted stop")
+                   help="rewind/reconcile: PID verified exited after a targeted stop")
+    p.add_argument("--process-proof", type=Path,
+                   help="reconcile: captured PID/PPID JSON list; passing attests complete local "
+                        "process-group coverage on this host/boot, with no unlisted/remote jobs")
     p.add_argument("--local", action="store_true",
                    help="resume: myrun --local")
     p.add_argument("--dry", "--dry-run", dest="dry_run", action="store_true",
@@ -101,6 +105,18 @@ def main():
     a = parse_args()
     if a.run < 1:
         runner.fail("run must be >= 1")
+
+    if a.command == "reconcile":
+        from common.lib.calib_coordinator_reconcile import reconcile
+        if a.lane or a.dead_pid is None or not a.subject_sha or not a.reason or not a.process_proof:
+            runner.fail("reconcile requires --dead-pid, --subject-sha, --process-proof and --reason; no --lane")
+        try:
+            proof = reconcile(a.run, dead_pid=a.dead_pid, expected_parent_sha=a.subject_sha,
+                              reason=a.reason, process_proof=a.process_proof, dry_run=a.dry_run)
+        except (OSError, ValueError, RuntimeError) as error:
+            runner.fail(str(error))
+        runner.info(f"coordinator reconciliation: {proof}")
+        return
 
     if a.command == "status":
         _, cfg = resolve_cfg(a.run)
