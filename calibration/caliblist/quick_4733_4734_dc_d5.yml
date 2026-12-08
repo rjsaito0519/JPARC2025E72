@@ -17,4 +17,5 @@ DEFAULT:
   max_iter: 10
 RUN:
   4733: {}
-  4734: {}
+# 4734: independent calibration stopped by user.
+# Inherit BcIn/BcOut/D5 from 4733 only after the source human approvals.
