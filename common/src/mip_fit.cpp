@@ -1,7 +1,11 @@
 #include <cmath>
+#include <algorithm>
+#include <limits>
+#include <Math/ProbFuncMathCore.h>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <ostream>
 #include <sstream>
 #include <stdexcept>
 
@@ -120,6 +124,88 @@ load_hdprm_fit_settings(
     return path && read_hdprm_fit_settings(path, detector, segment, side, quantity, particle, settings);
 }
 
+
+namespace {
+// Exact equal-tail order-statistic interval for the population quantile.
+// Whole-bin endpoints retain the information lost by histogramming. This is
+// conditional on the existing analysis window; it does not model its choice.
+void median_confidence_interval(TH1D* h, int first, int last, double probability,
+                                MipStatistics& summary)
+{
+    summary.median_error_method = "median_ci_unavailable_counts";
+    const double entries = summary.entries;
+    if (!(entries >= 1.) || entries > std::numeric_limits<unsigned int>::max()
+        || std::abs(entries-std::round(entries)) > 1.e-7) return;
+    if (h->GetSumw2N() > 0) {
+        // Selected-bin moments alone cannot establish unit Fill weights: e.g.
+        // one weight=2 plus eight weight=.5 has sumw=sumw2=6, but nine fills.
+        // Use all bins including flow because GetEntries counts all Fill calls.
+        if (h->GetSumw2N() != h->GetNbinsX()+2
+            || !std::isfinite(h->GetEntries()) || h->GetEntries() < 1.) return;
+        long double sumw = 0., sumw2 = 0.;
+        for (int bin = 0; bin <= h->GetNbinsX()+1; ++bin) {
+            const double weight = h->GetBinContent(bin);
+            const double square = h->GetSumw2()->At(bin);
+            if (!std::isfinite(weight) || !std::isfinite(square) || square < 0.) return;
+            sumw += weight; sumw2 += square;
+        }
+        // True unit-frequency integer totals are exact at supported counts.
+        // Keep an absolute tolerance so a large unrelated population cannot
+        // mask a small weighted subwindow. Edited/reset statistics are not a
+        // proof of original Fill provenance; the frequency assumption remains.
+        constexpr long double tolerance = 1.e-7L;
+        if (std::abs(sumw-h->GetEntries()) > tolerance
+            || std::abs(sumw2-h->GetEntries()) > tolerance) return;
+    }
+    for (int bin = first; bin <= last; ++bin) {
+        const double count = h->GetBinContent(bin);
+        if (!std::isfinite(count) || count < 0.
+            || std::abs(count-std::round(count)) > 1.e-7) return;
+        // Sumw2 distinguishes weighted spectra from unweighted frequency bins.
+        if (h->GetSumw2N() > 0
+            && std::abs(h->GetSumw2()->At(bin)-count) > 1.e-7) return;
+    }
+    const unsigned int n = static_cast<unsigned int>(std::llround(entries));
+    const double tail = (1.-summary.median_confidence)/2.;
+    summary.median_error_method = "median_ci_unavailable_low_statistics";
+    // A finite two-sided interval cannot be asserted from too few observations.
+    if (ROOT::Math::binomial_cdf(0, probability, n) > tail
+        || ROOT::Math::binomial_cdf_c(n-1, probability, n) > tail) return;
+    unsigned int lo = 0, hi = n-1;
+    while (lo < hi) {
+        const unsigned int mid = lo+(hi-lo+1)/2;
+        if (ROOT::Math::binomial_cdf(mid, probability, n) <= tail) lo = mid;
+        else hi = mid-1;
+    }
+    const unsigned int lower_rank = lo+1;
+    lo = 0; hi = n-1;
+    while (lo < hi) {
+        const unsigned int mid = lo+(hi-lo)/2;
+        if (ROOT::Math::binomial_cdf_c(mid, probability, n) <= tail) hi = mid;
+        else lo = mid+1;
+    }
+    const unsigned int upper_rank = lo+1;
+    double cumulative = 0.;
+    for (int bin = first; bin <= last; ++bin) {
+        cumulative += h->GetBinContent(bin);
+        if (!std::isfinite(summary.median_ci_lower) && cumulative >= lower_rank)
+            summary.median_ci_lower = h->GetBinLowEdge(bin);
+        if (cumulative >= upper_rank) {
+            summary.median_ci_upper = h->GetBinLowEdge(bin)+h->GetBinWidth(bin);
+            break;
+        }
+    }
+    summary.median_error = std::max(summary.median-summary.median_ci_lower,
+                                    summary.median_ci_upper-summary.median);
+    summary.median_error_valid = std::isfinite(summary.median_error)
+        && summary.median_error > 0. && summary.median_ci_lower <= summary.median
+        && summary.median <= summary.median_ci_upper;
+    if (summary.median_error_valid)
+        summary.median_error_method = "median_binomial_68pct_bin_edges";
+}
+} // namespace
+
+
 //_____________________________________________________________________________
 MipStatistics
 summarize_mip_statistics(
@@ -174,8 +260,26 @@ summarize_mip_statistics(
         const double variance = std::max(0., squares/summary.selected_entries-summary.mean*summary.mean);
         summary.error = std::sqrt(variance/summary.selected_entries);
         summary.valid = std::isfinite(summary.mean) && std::isfinite(summary.median);
+        if (summary.valid) median_confidence_interval(histogram, first, last,
+                                                     .5*(qlo+qhi), summary);
     }
     return summary;
+}
+
+//_____________________________________________________________________________
+void write_median_uncertainty_json(std::ostream& output, const MipStatistics& summary)
+{
+    auto number = [&](double value) {
+        if (std::isfinite(value)) output << value;
+        else output << "null";
+    };
+    output << ",\"error_method\":\"mean_standard_error\",\"median_error\":";
+    number(summary.median_error);
+    output << ",\"median_error_valid\":" << (summary.median_error_valid ? "true" : "false")
+           << ",\"median_error_method\":\"" << summary.median_error_method
+           << "\",\"median_interval\":[";
+    number(summary.median_ci_lower); output << ','; number(summary.median_ci_upper);
+    output << "],\"median_confidence\":" << summary.median_confidence;
 }
 
 //_____________________________________________________________________________

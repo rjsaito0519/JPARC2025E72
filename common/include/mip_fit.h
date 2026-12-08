@@ -3,6 +3,8 @@
 
 #include <array>
 #include <string>
+#include <limits>
+#include <iosfwd>
 
 #include <TH1.h>
 #include <TF1.h>
@@ -26,7 +28,13 @@ struct MipStatistics {
     double window_median = 0.;
     double entries = 0.;
     double selected_entries = 0.;
-    double error = 0.;
+    double error = 0.; // Existing standard error of the selected mean.
+    double median_error = std::numeric_limits<double>::quiet_NaN();
+    double median_ci_lower = std::numeric_limits<double>::quiet_NaN();
+    double median_ci_upper = std::numeric_limits<double>::quiet_NaN();
+    double median_confidence = 0.6826894921370859;
+    bool median_error_valid = false;
+    std::string median_error_method = "not_evaluated";
     bool valid = false;
 };
 
@@ -44,6 +52,7 @@ struct MipFitState {
     std::string rejection_reason;
 };
 
+void write_median_uncertainty_json(std::ostream& output, const MipStatistics& summary);
 MipStatistics summarize_mip_statistics(TH1D* histogram, double lower, double upper, double qlo = 0., double qhi = 1.);
 bool read_mip_settings(const std::string& path, const std::string& key, MipFitSettings& settings);
 bool load_mip_settings(const std::string& key, MipFitSettings& settings);

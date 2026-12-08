@@ -454,7 +454,9 @@ void write_json(const std::string& path, const Preview& preview, int parameter_c
         << ",\"window_median\":" << finite_or_zero(stats.window_median)
         << ",\"entries\":" << finite_or_zero(stats.entries)
         << ",\"selected_entries\":" << finite_or_zero(stats.selected_entries)
-        << ",\"error\":" << finite_or_zero(stats.error) << "}\n}\n";
+        << ",\"error\":" << finite_or_zero(stats.error);
+    ana_helper::write_median_uncertainty_json(out, stats);
+    out << "}\n}\n";
     if (!out) throw std::runtime_error("failed while writing JSON output: " + path);
 }
 std::vector<std::string> split(const std::string& value, char delimiter) {

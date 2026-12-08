@@ -1,3 +1,4 @@
+#include "fit_uncertainty.h"
 // c++
 #include <iostream>
 #include <sys/stat.h>
@@ -216,6 +217,8 @@ void analyze(TString path, TString particle){
     tree->Branch("tdc_p0_val", &tdc_p0_val);
     tree->Branch("adc_p0_err", &adc_p0_err);
     tree->Branch("adc_p1_err", &adc_p1_err);
+    ana_helper::CenterErrorColumns adc_p1_uncertainty;
+    adc_p1_uncertainty.branch(tree, "adc_p1");
     tree->Branch("tdc_p0_err", &tdc_p0_err);
     tree->Branch("tdc_fit_status", &tdc_fit_status);
     tree->Branch("tdc_fit_valid", &tdc_fit_valid);
@@ -234,6 +237,7 @@ void analyze(TString path, TString particle){
         ch = i;
         adc_p0_val.clear(); adc_p1_val.clear(); tdc_p0_val.clear();
         adc_p0_err.clear(); adc_p1_err.clear(); tdc_p0_err.clear();
+        adc_p1_uncertainty.clear();
         tdc_fit_status.clear(); tdc_fit_valid.clear(); tdc_fit_method.clear();
         tdc_fit_covariance_status.clear();
         adc_ped_fit_status.clear(); adc_ped_fit_valid.clear(); adc_ped_fit_method.clear();
@@ -257,7 +261,9 @@ void analyze(TString path, TString particle){
         adc_p1_val.push_back(adc_up[i].par[4]);
         adc_p1_val.push_back(adc_down[i].par[4]);
         adc_p1_err.push_back(adc_up[i].err[4]);
+        adc_p1_uncertainty.append(adc_up[i], 4);
         adc_p1_err.push_back(adc_down[i].err[4]);
+        adc_p1_uncertainty.append(adc_down[i], 4);
         for (const auto* fit : {&adc_up[i], &adc_down[i]}) {
             adc_mip_fit_status.push_back(fit->migrad_stats);
             adc_mip_fit_valid.push_back(fit->fit_valid);
@@ -288,7 +294,9 @@ void analyze(TString path, TString particle){
     Double_t mip_parameters[4], mip_range[2], mip_chi_square;
     std::string mip_function;
     Double_t mip_statistics[10];
-    Bool_t mip_statistics_valid;
+    Bool_t mip_statistics_valid, mip_median_error_valid;
+    Double_t mip_median_error, mip_median_interval[2], mip_median_confidence;
+    std::string mip_median_error_method;
     mip_tree.Branch("seg", &mip_seg);
     mip_tree.Branch("side", &mip_side);
     mip_tree.Branch("parameters", mip_parameters, "parameters[4]/D");
@@ -301,6 +309,11 @@ void analyze(TString path, TString particle){
     mip_tree.Branch("success", &mip_success);
     mip_tree.Branch("statistics", mip_statistics, "statistics[10]/D");
     mip_tree.Branch("statistics_valid", &mip_statistics_valid);
+    mip_tree.Branch("median_error", &mip_median_error);
+    mip_tree.Branch("median_error_valid", &mip_median_error_valid);
+    mip_tree.Branch("median_error_method", &mip_median_error_method);
+    mip_tree.Branch("median_interval", mip_median_interval, "median_interval[2]/D");
+    mip_tree.Branch("median_confidence", &mip_median_confidence);
     for (mip_seg = 0; mip_seg < conf.num_of_ch.at("bh2"); ++mip_seg) {
         for (mip_side = 0; mip_side < 2; ++mip_side) {
             const auto& snapshot = mip_states[mip_side][mip_seg];
@@ -319,6 +332,12 @@ void analyze(TString path, TString particle){
                 summary.entries, summary.selected_entries, summary.error}};
             std::copy(values.begin(), values.end(), mip_statistics);
             mip_statistics_valid = summary.valid;
+            mip_median_error = summary.median_error;
+            mip_median_error_valid = summary.median_error_valid;
+            mip_median_error_method = summary.median_error_method;
+            mip_median_interval[0] = summary.median_ci_lower;
+            mip_median_interval[1] = summary.median_ci_upper;
+            mip_median_confidence = summary.median_confidence;
             mip_tree.Fill();
         }
     }

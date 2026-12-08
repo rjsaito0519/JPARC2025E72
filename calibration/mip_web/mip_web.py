@@ -6,6 +6,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -41,6 +42,45 @@ def read_json(path, default=None):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def mip_statistics_snapshot(columns, index):
+    """Read the original ten values plus optional median-only uncertainty."""
+    values = columns["statistics"][index].tolist()
+    summary = {"valid": True, "window": values[:2], "range": values[2:4],
+               **dict(zip(("mean", "median", "window_median", "entries", "selected_entries", "error"),
+                          values[4:])),
+               "error_method": "mean_standard_error",
+               "median_error": None, "median_error_valid": False,
+               "median_error_method": "not_recorded", "median_interval": [None, None],
+               "median_confidence": None}
+    metadata = {"median_error_valid", "median_error", "median_error_method",
+                "median_interval", "median_confidence"}
+    if metadata <= set(columns):
+        def finite(value):
+            value = float(value)
+            return value if math.isfinite(value) else None
+        summary.update(
+            median_error=finite(columns["median_error"][index]),
+            median_error_valid=bool(columns["median_error_valid"][index]),
+            median_error_method=str(columns["median_error_method"][index]),
+            median_interval=[finite(value) for value in columns["median_interval"][index]],
+            median_confidence=finite(columns["median_confidence"][index]),
+        )
+        claimed = summary["median_error_valid"]
+        bounds = summary["median_interval"]
+        complete = (summary["median_error"] is not None and summary["median_error"] > 0
+                    and len(bounds) == 2 and all(value is not None for value in bounds)
+                    and bounds[0] <= summary["median"] <= bounds[1]
+                    and summary["median_confidence"] is not None
+                    and 0 < summary["median_confidence"] < 1)
+        if not claimed or not complete:
+            summary.update(median_error=None, median_error_valid=False, median_interval=[None, None])
+            if claimed:
+                summary["median_error_method"] = "invalid_recorded_metadata"
+    elif metadata & set(columns):
+        summary["median_error_method"] = "incomplete_metadata"
+    return summary
 
 
 class App:
@@ -534,9 +574,7 @@ class App:
                                                 "covariance": int(columns["covariance"][index]), "ndf": int(columns["ndf"][index]),
                                                 "origin": f"前回実行の統計値（{'平均' if function == 'mean' else '中央値'}）" if function in ("mean", "median") else "前回実行のFit結果"}
                                     if "statistics" in columns and bool(columns["statistics_valid"][index]):
-                                        values = columns["statistics"][index].tolist()
-                                        snapshot["statistics"] = {"valid": True, "window": values[:2], "range": values[2:4],
-                                            **dict(zip(("mean", "median", "window_median", "entries", "selected_entries", "error"), values[4:]))}
+                                        snapshot["statistics"] = mip_statistics_snapshot(columns, index)
                                         if function in ("mean", "median"):
                                             snapshot["range"] = snapshot["statistics"]["range"]
                                     elif snapshot["status"] < 0:

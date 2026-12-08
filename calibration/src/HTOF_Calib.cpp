@@ -1,3 +1,4 @@
+#include "fit_uncertainty.h"
 // c++
 #include <iostream>
 #include <fstream>
@@ -945,6 +946,8 @@ Bool_t analyze(std::vector<TString> hodo_paths, std::vector<TString> dst_paths, 
         tree->Branch("adc_p1_val", &adc_p1_val);
         tree->Branch("adc_p0_err", &adc_p0_err);
         tree->Branch("adc_p1_err", &adc_p1_err);
+        ana_helper::CenterErrorColumns adc_p1_uncertainty;
+        adc_p1_uncertainty.branch(tree, "adc_p1");
         tree->Branch("adc_flag", &adc_flag);
         tree->Branch("adc_chi2", &adc_chi2);
         tree->Branch("adc_ndf", &adc_ndf);
@@ -959,6 +962,7 @@ Bool_t analyze(std::vector<TString> hodo_paths, std::vector<TString> dst_paths, 
         for (Int_t i = 0; i < n_seg; i++) {
             ch = i;
             adc_p0_val.clear(); adc_p1_val.clear(); adc_p0_err.clear(); adc_p1_err.clear();
+            adc_p1_uncertainty.clear();
             adc_flag.clear(); adc_chi2.clear(); adc_ndf.clear();
             adc_ped_fit_status.clear(); adc_ped_fit_valid.clear(); adc_ped_fit_method.clear(); adc_ped_fit_covariance_status.clear();
             adc_mip_fit_status.clear(); adc_mip_fit_valid.clear(); adc_mip_fit_method.clear(); adc_mip_fit_covariance_status.clear();
@@ -966,6 +970,7 @@ Bool_t analyze(std::vector<TString> hodo_paths, std::vector<TString> dst_paths, 
                 const FitResult& r = adc_result[s][i];
                 adc_p0_val.push_back(r.par[1]); adc_p0_err.push_back(r.err[1]);   // pedestal
                 adc_p1_val.push_back(r.par[4]); adc_p1_err.push_back(r.err[4]);   // mip
+                adc_p1_uncertainty.append(r, 4);
                 adc_flag.push_back(static_cast<Int_t>(r.additional[0]));
                 adc_chi2.push_back(r.chi_square);
                 adc_ndf.push_back(r.ndf);

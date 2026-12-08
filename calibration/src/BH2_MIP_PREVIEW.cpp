@@ -104,7 +104,9 @@ main(
             << "],\"range\":[" << summary.lower << ',' << summary.upper
             << "],\"mean\":" << summary.mean << ",\"median\":" << summary.median
             << ",\"window_median\":" << summary.window_median << ",\"entries\":" << summary.entries
-            << ",\"selected_entries\":" << summary.selected_entries << ",\"error\":" << summary.error << "}}";
+            << ",\"selected_entries\":" << summary.selected_entries << ",\"error\":" << summary.error;
+        ana_helper::write_median_uncertainty_json(output, summary);
+        output << "}}";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;

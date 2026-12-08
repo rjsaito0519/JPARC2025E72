@@ -458,7 +458,14 @@ namespace ana_helper {
             result.par.push_back(summary.selected_entries);
             result.err.push_back(0.);
             result.par.push_back(adopted_value);
-            result.err.push_back(summary.error);
+            result.err.push_back(use_median ? summary.median_error : summary.error);
+            result.center_error_valid = use_median ? summary.median_error_valid : summary.valid;
+            result.center_error_method = use_median ? summary.median_error_method : "mean_standard_error";
+            if (use_median) {
+                result.center_ci_lower = summary.median_ci_lower;
+                result.center_ci_upper = summary.median_ci_upper;
+                result.center_ci_confidence = summary.median_confidence;
+            }
             result.par.push_back(std::max(1., summary.error*std::sqrt(summary.selected_entries)));
             result.err.push_back(0.);
             if (state_output) {
@@ -706,6 +713,7 @@ namespace ana_helper {
             }
             result.migrad_stats = -1;
             result.fit_method = "quantile_mean";
+            result.center_error_method = "mean_standard_error_window";
             result.fit_valid = mip_state ? mip_state->statistics.valid
                 : summarize_mip_statistics(h, mip_range_left, window_right, adc_mip_qlo, adc_mip_qhi).valid;
 
@@ -1716,7 +1724,12 @@ namespace ana_helper {
             FitResult result;
             result.par = {state.statistics.entries, state.statistics.median,
                           state.parameters[2], 0.};
-            result.err = {0., 0., 0., 0.};
+            result.err = {0., state.statistics.median_error, 0., 0.};
+            result.center_error_valid = state.statistics.median_error_valid;
+            result.center_error_method = state.statistics.median_error_method;
+            result.center_ci_lower = state.statistics.median_ci_lower;
+            result.center_ci_upper = state.statistics.median_ci_upper;
+            result.center_ci_confidence = state.statistics.median_confidence;
             result.migrad_stats = -1;
             result.covariance_status = -1;
             result.fit_valid = state.success;

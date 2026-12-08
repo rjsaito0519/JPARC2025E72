@@ -1,6 +1,7 @@
 // config.h
 #ifndef CONFIG_H
 #define CONFIG_H
+#include <limits>
 
 // c++
 #include <vector>
@@ -22,6 +23,12 @@ struct FitResult {
     Int_t covariance_status = -1;
     Bool_t fit_valid = kFALSE;
     std::string fit_method = "none";
+    // A usable center does not require a known statistical uncertainty.
+    Bool_t center_error_valid = kTRUE;
+    std::string center_error_method = "fit_standard_error";
+    Double_t center_ci_lower = std::numeric_limits<double>::quiet_NaN();
+    Double_t center_ci_upper = std::numeric_limits<double>::quiet_NaN();
+    Double_t center_ci_confidence = 0.;
     Int_t pedestal_fit_status = -1;
     Int_t pedestal_covariance_status = -1;
     Bool_t pedestal_fit_valid = kFALSE;
