@@ -1,0 +1,282 @@
+"""Read-only D5 successor provenance for ledger and composite reference pins.
+
+This does not approve BcIn's current subject or modify any state. It joins the
+original BcIn approval to a later exact D5 approval for an explicitly described
+ledger view; strict approval matching remains unchanged.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+
+from . import calib_approval, config, qa_session
+
+BCIN_LABEL = "初期版承認済み・D5で最終調整済み"
+CHAIN_LABEL = "較正完了（D5最終版承認済み）"
+BCIN_APPROVAL = "初期版承認記録を保持・最終DCGEOはD5承認（BcIn単独の再承認ではない）"
+_ALLOWED_MISSING = {
+    "qa_input:dc:reso:bcin",
+}
+
+
+def _require(value):
+    if not value:
+        raise ValueError("D5/BcIn provenance is incomplete")
+
+
+def _time(value):
+    result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    _require(result.tzinfo is not None)
+    return result
+
+
+def _read(path):
+    result = json.loads(path.read_text())
+    _require(isinstance(result, dict))
+    return result
+
+
+def _token(path):
+    st = path.stat()
+    return st.st_size, st.st_mtime_ns
+
+
+def _param(subject, key):
+    rows = [row for row in subject.get("params", []) if row.get("key") == key]
+    _require(len(rows) == 1 and not rows[0].get("missing"))
+    return rows[0]
+
+
+def _qa(subject, mode):
+    rows = [row for row in subject.get("qa_manifests", [])
+            if row.get("family") == "dc" and row.get("chamber") == "bcin"
+            and row.get("mode") == mode]
+    _require(len(rows) == 1)
+    return rows[0]
+
+
+def _unchanged_initial_scope(saved, current):
+    """Permit only the verified downstream geometry/decode/resi replacement."""
+    a = copy.deepcopy(calib_approval._approval_comparison_subject(saved))
+    b = copy.deepcopy(calib_approval._approval_comparison_subject(current))
+    _require(not a.get("missing") and not a.get("unverified")
+             and not a.get("open_channel_flags"))
+    _require(set(b.get("missing") or []) <= _ALLOWED_MISSING
+             and not b.get("unverified") and not b.get("open_channel_flags"))
+    _require(a.get("families") == b.get("families") == ["dc"])
+    _require(a.get("qa_final") == b.get("qa_final")
+             == [{"family": "dc", "mode": "reso", "chamber": "bcin"}])
+    for key in ("DCTDC", "DCDRFT"):
+        _require(_param(a, key) == _param(b, key))
+    old_geo, new_geo = _param(a, "DCGEO"), _param(b, "DCGEO")
+    _require(old_geo.get("name") == new_geo.get("name")
+             and old_geo.get("path") == new_geo.get("path"))
+    for geo in (old_geo, new_geo):
+        scope = geo.get("scope") or {}
+        _require(scope.get("chamber") == "BcIn" and scope.get("row_count", 0) > 0
+                 and scope.get("sha256") == geo.get("sha"))
+    _require(old_geo["scope"]["row_count"] == new_geo["scope"]["row_count"])
+    for doc in (a, b):
+        _require(len(doc.get("decodes", [])) == 1
+                 and doc["decodes"][0].get("key") == "BcIn"
+                 and not doc["decodes"][0].get("missing"))
+        _require(_qa(doc, "reso").get("required") is True)
+        _require(_qa(doc, "resi").get("required") is True)
+        _require(_qa(doc, "resi").get("checks_ok") is True)
+        # reso must remain the original sealed book, not an unrelated later fit.
+        _qa(doc, "reso").pop("checks_ok", None)
+        doc["qa_manifests"] = [row for row in doc["qa_manifests"]
+                               if not (row.get("family") == "dc"
+                                       and row.get("chamber") == "bcin"
+                                       and row.get("mode") == "resi")]
+        doc["params"] = [row for row in doc["params"] if row.get("key") != "DCGEO"]
+        doc.pop("decodes", None)
+        doc.pop("missing", None)
+    _require(a == b)
+
+
+def _sealed(manifest, run, particle):
+    _require(manifest.get("outputs")
+             and all(row.get("sha") for row in manifest["outputs"]))
+    ok, _, paths = qa_session.resolve_sealed_outputs(
+        manifest, run=run, mode=manifest["meta"]["mode"], particle=particle,
+    )
+    _require(ok and paths)
+    return [qa_session.file_sha256(path) for path in paths]
+
+
+def derive(run, snapshot, *, folder=None, subject_builder=None):
+    """Return evidence or None, without writes, subprocesses or network calls."""
+    lanes = snapshot.get("lanes") or {}
+    bcin, d5 = lanes.get("bcin") or {}, lanes.get("d5") or {}
+    if (not snapshot.get("consistent") or bcin.get("status") != "approved"
+            or d5.get("status") != "approved" or d5.get("approval") != "照合済み"
+            or bcin.get("approval") != "版不一致・要確認"
+            or any(row.get("error") or row.get("unverified") for row in (bcin, d5))
+            or set(bcin.get("missing") or []) - _ALLOWED_MISSING
+            or d5.get("missing") or bcin.get("rc") != 0 or d5.get("rc") != 0):
+        return None
+    run = int(run)
+    folder = Path(folder) if folder is not None else Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}"
+    builder = subject_builder or calib_approval.build_subject
+    try:
+        bp = folder / "lanes/bcin/calib_dispatch_state.json"
+        dp = folder / "lanes/d5/calib_dispatch_state.json"
+        pp = folder / "progress.jsonl"
+        before = [_token(path) for path in (bp, dp, pp)]
+        bs, ds = _read(bp), _read(dp)
+        _require(bs.get("status") == ds.get("status") == "approved"
+                 and bs.get("rc") == ds.get("rc") == 0)
+        ba, da = bs["approval"], ds["approval"]
+        saved = ba["subject"]
+        _require(calib_approval.subject_sha(saved) == ba["subject_sha"])
+        current, final = builder(run, bs), builder(run, ds)
+        _require(calib_approval.subject_sha(current) == bcin["version"]
+                 and calib_approval.subject_sha(final) == d5["version"])
+        _require(current == builder(run, bs) and final == builder(run, ds))
+        _require(calib_approval.subject_sha(da["subject"]) == da["subject_sha"]
+                 == calib_approval.subject_sha(final))
+        _require(not final.get("missing") and not final.get("unverified")
+                 and not final.get("open_channel_flags") and final.get("families") == ["d5"])
+        _require(current.get("particle") == final.get("particle")
+                 and current.get("suffix") == final.get("suffix"))
+        _unchanged_initial_scope(saved, current)
+        approved_at, final_at = _time(ba["at"]), _time(da["at"])
+        _require(approved_at < final_at and da.get("via") in ("slack", "web", "cli")
+                 and ba.get("via") in ("slack", "web", "cli"))
+        geo = _param(final, "DCGEO")
+        _require(qa_session.file_sha256(Path(geo["path"])) == geo["sha"])
+        resi_row = _qa(current, "resi")
+        resi = _read(folder / "qa_manifests" / resi_row["manifest"])
+        meta = resi["meta"]
+        _require(resi.get("run") == run and meta.get("family") == "dc"
+                 and meta.get("mode") == "resi" and meta.get("bcin") is True
+                 and meta.get("particle") == final["particle"]
+                 and meta.get("fit_rc") in (0, 1))
+        _require(resi.get("input_token") == current["decodes"][0]["token"]
+                 == resi_row.get("input_token"))
+        _require(any(row.get("name") == geo["name"] and row.get("sha") == geo["sha"]
+                     for row in resi.get("params_written") or []))
+        declared = (meta.get("dcgeo_scope") or {}).get("chambers", {}).get("BcIn")
+        scope = _param(current, "DCGEO")["scope"]
+        _require(declared == {"row_count": scope["row_count"], "sha256": scope["sha256"]})
+        _sealed(resi, run, final["particle"])
+        final_rows = [row for row in final.get("qa_manifests") or []
+                      if row.get("family") == "d5" and row.get("mode") == "pos_review"
+                      and row.get("required") is True and row.get("final") is True
+                      and row.get("checks_ok") is True]
+        _require(len(final_rows) == 1)
+        pos = _read(folder / "qa_manifests" / final_rows[0]["manifest"])
+        _sealed(pos, run, final["particle"])
+        _require(pos["meta"].get("family") == "d5"
+                 and pos["meta"].get("mode") == "pos_review"
+                 and pos["meta"].get("particle") == final["particle"]
+                 and pos.get("input_token") == final_rows[0]["input_token"])
+        _require(approved_at < _time(resi["finished_at"]) <= _time(pos["finished_at"]) < final_at)
+        _require(any(row.get("name") == geo["name"] and row.get("sha") == geo["sha"]
+                     for row in pos.get("params") or []))
+        # A final layer book was generated with the same D5 input and geometry.
+        # It is provenance evidence, not an extra independently human-approved QA.
+        layers = []
+        for path in (folder / "qa_manifests").glob("*.json"):
+            man = _read(path)
+            mm = man.get("meta") or {}
+            if (mm.get("family") == "d5" and mm.get("mode") == "plane_resi_qa"
+                    and mm.get("particle") == final["particle"]
+                    and mm.get("d5_pass") == pos["meta"].get("d5_pass")
+                    and man.get("input_token") == pos["input_token"]
+                    and _time(pos["finished_at"]) <= _time(man["started_at"])
+                    <= _time(man["finished_at"]) < final_at
+                    and any(row.get("name") == geo["name"] and row.get("sha") == geo["sha"]
+                            for row in man.get("params") or [])):
+                _sealed(man, run, final["particle"])
+                layers.append(man)
+        _require(len(layers) == 1)
+        progress = [json.loads(line) for line in pp.read_text().splitlines() if line.strip()]
+        records = [row for row in progress if row.get("lane") == "d5"
+                   and row.get("step") == "d5_align"]
+        joins = [row for row in records
+                 if re.fullmatch(r"bcin_resi\[pass=\d+\]", str(row.get("stage")))
+                 and row.get("rc") == meta["fit_rc"]
+                 and _time(resi["finished_at"]) <= _time(row["at"]) < _time(pos["finished_at"])]
+        successes = [row for row in records
+                     if row.get("stage") == f"pos[pass={pos['meta']['d5_pass']}]"
+                     and row.get("rc") == 0 and row.get("status") == "done"
+                     and _time(layers[0]["finished_at"]) <= _time(row["at"]) < final_at]
+        _require(joins and successes)
+        success_time = max(_time(row["at"]) for row in successes)
+        _require(not any(row.get("lane") == "d5" and row.get("rc") in (1, 3)
+                         and _time(row["at"]) > success_time for row in progress))
+        _require(before == [_token(path) for path in (bp, dp, pp)])
+        _require(current == builder(run, bs) and final == builder(run, ds))
+        manifest_pins = []
+        for name, manifest in [(resi_row["manifest"], resi),
+                               (final_rows[0]["manifest"], pos),
+                               (layers[0]["exec_id"] + ".json", layers[0])]:
+            path = folder / "qa_manifests" / name
+            manifest_pins.append({
+                "exec_id": manifest["exec_id"], "mode": manifest["meta"]["mode"],
+                "manifest": name, "sha": qa_session.file_sha256(path),
+                "input_token": manifest["input_token"],
+                "output_shas": [{"name": row["name"], "sha": row["sha"]}
+                                for row in manifest["outputs"]],
+            })
+        return {
+            "schema": 1, "kind": "bcin_initial_approval_then_d5_adjustment",
+            "initial_bcin_approval_sha": ba["subject_sha"], "initial_bcin_approved_at": ba["at"],
+            "d5_approval_sha": da["subject_sha"], "d5_approved_at": da["at"],
+            "current_bcin_subject_sha": bcin["version"],
+            "current_bcin_decode_token": resi["input_token"],
+            "bcin_resi_exec_id": resi["exec_id"], "bcin_resi_fit_rc": meta["fit_rc"],
+            "d5_pos_exec_id": pos["exec_id"], "d5_layer_exec_id": layers[0]["exec_id"],
+            "parameters": [_param(current, "DCTDC"), _param(current, "DCDRFT"), geo],
+            "independent_current_bcin_approval": False, "manifest_pins": manifest_pins,
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def display_view(snapshot, evidence):
+    """Project known provenance while preserving the caller's raw snapshot."""
+    if not evidence:
+        return snapshot
+    view = copy.deepcopy(snapshot)
+    row = view["lanes"]["bcin"]
+    row["approval_raw"] = row.get("approval")
+    row["approval"] = BCIN_APPROVAL
+    row["label"] = BCIN_LABEL
+    row["provenance"] = evidence
+    row["missing_raw"] = row.get("missing") or []
+    row["missing"] = []
+    states = list(view["lanes"].values())
+    parent = view.get("parent") or {}
+    if parent.get("status") in ("running", "pending", "queued", "held", "stopped", "failed", "error", "unknown"):
+        states.append(parent)
+    complete_scope = {"bcin", "bcout", "d5"} <= set(view["lanes"])
+    if complete_scope and all(s.get("status") == "approved" and not s.get("error") and not s.get("missing")
+           and not s.get("unverified")
+           and (s.get("approval") == "照合済み" or s is row) for s in states):
+        view["label"] = CHAIN_LABEL
+    else:
+        # The old global label may include the expected BcIn-only difference.
+        # Keep every unrelated active, incomplete, failed or uncertain state.
+        labels = []
+        if not complete_scope:
+            labels.append("未確認（DC・D5工程記録が不足）")
+        if any(s.get("status") in ("failed", "error") for s in states):
+            labels.append("失敗あり")
+        if any(s.get("status") in ("running", "pending", "queued") for s in states):
+            labels.append("実行中/待機中")
+        if any(s.get("status") in ("held", "stopped") for s in states):
+            labels.append("保留/停止あり")
+        if any(s.get("status") in ("awaiting_final_approval", "finished") for s in states):
+            labels.append("処理完了・最終確認待ち")
+        if any(s is not row and ("要確認" in s.get("approval", "") or s.get("missing")
+                                or s.get("unverified") or s.get("error")
+                                or s.get("status") == "unknown") for s in states):
+            labels.append("承認対象差分あり")
+        view["label"] = " / ".join(labels) or snapshot["label"]
+    return view

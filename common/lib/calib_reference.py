@@ -54,8 +54,23 @@ def write_plan(run, source_run, *, particle, momentum):
     return document
 
 
+def _bcin_d5_pin(source, subject):
+    """Pin a verified successor chain; this is not a new BcIn approval."""
+    from . import calib_d5_provenance, calib_snapshot
+
+    snapshot = calib_snapshot.snapshot_run(source)
+    proof = calib_d5_provenance.derive(source, snapshot)
+    if (not proof or proof.get("schema") != 1
+            or proof.get("kind") != "bcin_initial_approval_then_d5_adjustment"
+            or proof.get("independent_current_bcin_approval") is not False
+            or proof.get("current_bcin_subject_sha") != calib_approval.subject_sha(subject)):
+        return None
+    encoded = json.dumps(proof, sort_keys=True, ensure_ascii=False).encode()
+    return "d5-chain:" + hashlib.sha256(encoded).hexdigest()
+
+
 def source_subjects(document):
-    """Require current human approvals; never reconcile, approve or resume."""
+    """Require current human approvals or an explicitly pinned D5 successor."""
     source = document["source_run"]
     directory = Path(config.OUTPUT_DIR) / "calib" / f"run{source:05d}" / "lanes"
     for path in directory.glob("*/calib_dispatch_state.json"):
@@ -73,14 +88,25 @@ def source_subjects(document):
             raise ValueError(f"run{source:05d} [{lane}] requires manual approval")
         subject = calib_approval.build_subject(source, state)
         if (subject.get("particle") != document["particle"]
-                or calib_approval.subject_missing(subject) or subject.get("unverified")
-                or subject.get("open_channel_flags") or not subject.get("families")):
+                or subject.get("unverified") or subject.get("open_channel_flags")
+                or not subject.get("families")):
             raise ValueError(f"run{source:05d} [{lane}] QA is not current")
-        if not calib_approval.approval_subject_matches(state.get("approval") or {}, subject):
+        missing = calib_approval.subject_missing(subject)
+        matches = calib_approval.approval_subject_matches(state.get("approval") or {}, subject)
+        successor = None
+        if lane == "bcin" and (missing or not matches):
+            successor = _bcin_d5_pin(source, subject)
+        if missing and successor is None:
+            raise ValueError(f"run{source:05d} [{lane}] QA is not current")
+        if not matches and successor is None:
             raise ValueError(f"run{source:05d} [{lane}] approval differs from current input")
-        pin = calib_approval.subject_sha(subject)
-        if before != path.read_bytes() or pin != calib_approval.subject_sha(calib_approval.build_subject(source, state)):
+        subject_pin = calib_approval.subject_sha(subject)
+        pin = successor or subject_pin
+        if (before != path.read_bytes()
+                or subject_pin != calib_approval.subject_sha(calib_approval.build_subject(source, state))):
             raise ValueError("reference source changed during verification")
+        if successor is not None and _bcin_d5_pin(source, subject) != successor:
+            raise ValueError("D5 successor approval changed during verification")
         pins[lane] = pin
     return pins
 

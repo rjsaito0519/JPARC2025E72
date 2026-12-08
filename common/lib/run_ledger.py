@@ -17,7 +17,7 @@ from pathlib import Path
 
 import yaml
 
-from . import calib_snapshot, config
+from . import calib_snapshot, config, calib_d5_provenance
 from .calib_state_io import write_json
 
 MACHINE_HEADERS = ['run_key', 'run番号', '元情報', '開始', '終了', '所要時間', '粒子', '運動量(原文)', 'タイトル',
@@ -371,6 +371,36 @@ def hodo_group_memberships():
 
 
 #_____________________________________________________________________________
+def _d5_coordinator_context(run, snapshot, evidence):
+    """Explain only the duplicate old BcIn QA check in a completed coordinator."""
+    parent = snapshot.get('parent') or {}
+    if (not evidence or parent.get('status') != 'done' or parent.get('rc') != 0
+            or parent.get('error') or parent.get('unverified')
+            or parent.get('missing') != ['qa_input:dc:reso:bcin']
+            or parent.get('approval') != '未承認'):
+        return False
+    observed = {row.get('key'): row for row in parent.get('parameters') or []}
+    for pin in evidence['parameters']:
+        row = observed.get(pin['key']) or {}
+        if (row.get('missing') or row.get('sha') != pin['sha']
+                or row.get('path') != pin['path']):
+            return False
+    path = Path(config.OUTPUT_DIR) / 'calib' / f'run{int(run):05d}' / 'calib_dispatch_state.json'
+    try:
+        raw = json.loads(path.read_text())
+        steps = (raw.get('plan') or {}).get('steps') or []
+        return bool(
+            raw.get('mode') == 'lane_coordinator' and raw.get('status') == 'done'
+            and raw.get('rc') == 0 and not raw.get('unverified')
+            and not raw.get('stop_requested') and not raw.get('hold_requested')
+            and raw.get('updated_at') == parent.get('updated_at')
+            and any(row.get('name') in ('d5_pass', 'd5_align') for row in steps)
+        )
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+#_____________________________________________________________________________
 def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapshot.snapshot_run, now=None, junk_runs=()):
     now = now or utc_now()
     previous = previous or {'runs': {}}
@@ -419,7 +449,21 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
                   '範囲行を展開' if any(record['is_range'] for row in observations.values() for record in row['records']) else
                   '取得済み' if presence else '元情報未確認')
         snapshot = snapshotter(run)
-        state_cache, state_checked_at, display_snapshot, stale_lanes = snapshot_view(snapshot, old, now)
+        d5_bcin_provenance = calib_d5_provenance.derive(run, snapshot)
+        display_input = calib_d5_provenance.display_view(snapshot, d5_bcin_provenance)
+        coordinator_context = _d5_coordinator_context(run, snapshot, d5_bcin_provenance)
+        if coordinator_context:
+            parent_view = display_input['parent']
+            parent_view['missing_raw'] = list(parent_view['missing'])
+            parent_view['missing'] = []
+            parent_view['approval_raw'] = parent_view['approval']
+            parent_view['approval'] = '工程別の承認で管理（親は承認対象外）'
+            parent_view['d5_context'] = '旧BcIn最終QAの差分は後続D5の由来で追跡'
+        elif (display_input['label'] == calib_d5_provenance.CHAIN_LABEL
+              and any((snapshot.get('parent') or {}).get(key)
+                      for key in ('missing', 'unverified', 'error'))):
+            display_input['label'] = '処理完了・QA/対象の未確認あり'
+        state_cache, state_checked_at, display_snapshot, stale_lanes = snapshot_view(display_input, old, now)
         last_success = dict(old.get('last_success') or {})
         completion_records = dict(old.get('completion_records') or {})
         completion_records.pop('parent', None)
@@ -465,9 +509,14 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
         if not snapshot['consistent']:
             issues.append('較正snapshot未確認（前回値はcacheに保持）')
         for lane, state in states.items():
+            # Only this proven downstream replacement is represented separately;
+            # the raw snapshot and all other incomplete/error states stay intact.
+            if lane == 'bcin' and d5_bcin_provenance:
+                continue
             if '要確認' in state.get('approval', '') or state.get('error'):
                 issues.append(f'{lane}: {state.get("approval") or state.get("error")}')
-            if state.get('process_complete') and (state.get('missing') or state.get('unverified')):
+            if (state.get('process_complete') and (state.get('missing') or state.get('unverified'))
+                    and not (lane == 'parent' and coordinator_context)):
                 issues.append(f'{lane}: QA/対象の未確認あり')
         if not snapshot['consistent'] or any(state.get('error') for state in states.values()):
             retained = old.get('snapshot') or {}
@@ -486,6 +535,7 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
                             'sources': observations, 'fields': fields, 'conflicts': conflicts, 'source_value_state': source_value_state,
                             'hodo_group': hodo_groups.get(run),
                             'snapshot': snapshot, 'display_snapshot': display_snapshot,
+                            'd5_bcin_provenance': d5_bcin_provenance,
                             'state_cache': state_cache, 'state_checked_at': state_checked_at,
                             'stale_lanes': stale_lanes, 'last_success': last_success,
                             'completion_records': completion_records,
@@ -543,8 +593,10 @@ def sheet_row(record):
                          'Hodo保留/停止' if group_status in ('held', 'stopped') else
                          'Hodo未実行' if group_status in ('pending', 'queued') else 'Hodo要確認')
         if calibration_label in ('較正完了', '工程別の記録あり', '対象範囲の承認済み',
-                                  '自動処理完了（承認不要）'):
+                                  '自動処理完了（承認不要）', calib_d5_provenance.CHAIN_LABEL):
             calibration_label = f"処理完了・{group_summary}"
+            if record.get('d5_bcin_provenance'):
+                calibration_label += "（DC・D5最終承認済み）"
         elif group_summary not in calibration_label:
             calibration_label += f" / {group_summary}"
     result.update({'run_key': record['run_key'], 'run番号': str(record['run']), '元情報': record['source_status'],
