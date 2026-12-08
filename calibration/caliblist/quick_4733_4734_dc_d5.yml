@@ -1,0 +1,20 @@
+# Explicit high-priority pbar runs at -0.933 GeV/c; K is the existing DC/D5 calibration selector.
+# User requested independent BcIn/BcOut/D5 despite short physics durations; no Hodo calibration.
+# TDC windows: user confirmed 4734; copy its saved window to 4733 before starting.
+DEFAULT:
+  calib_particle: kaon
+  beam_particle: proton
+  momentum: 0.933
+  charge: -1
+  hodo: false
+  bcin: true
+  bcout: true
+  d5: true
+  local: true
+  auto: false
+  force: false
+  write_table: false
+  max_iter: 10
+RUN:
+  4733: {}
+  4734: {}
