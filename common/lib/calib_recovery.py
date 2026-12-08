@@ -86,6 +86,8 @@ def execution(run, lane):
         if not record:
             record = {"schema": 1, "generation": secrets.token_hex(12), "phase": "stopped"}
         host = socket.gethostname().split(".")[0]
+        if host in record.get("revoked_hosts", []) and record.get("allowed_host") != host:
+            raise RuntimeError(f"Calibration host {host} was retired for run{int(run):05d}/{lane}")
         if record.get("phase") == "pending" and record.get("allowed_host") != host:
             raise RuntimeError("Recovery is reserved for a different host")
         lease = (base/f"execution_{record['generation']}.lock").open("a+")
