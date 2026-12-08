@@ -58,9 +58,12 @@ def attempt_runlist(runlist):
             doc = yaml.safe_load(raw)
             private = Path(config.SCRATCH_DIR)/"decode_attempts"/Path(name).stem
             private.mkdir(parents=True, exist_ok=True)
+            from . import decode_inventory
+            destination = yaml.safe_load(raw)
             for entry in doc["RUN"].values():
                 if isinstance(entry, dict) and "root" in entry:
                     entry["root"] = str(private/Path(str(entry["root"])).name)
+            decode_inventory.create_manifest(private, name, runlist, ctx, doc, destination)
             raw = yaml.safe_dump(doc, sort_keys=False).encode()
         stream.write(raw)
     return Path(name)
@@ -93,6 +96,8 @@ def publish_attempt_roots(effective, original):
                 os.replace(staged, target)
             finally:
                 staged.unlink(missing_ok=True)
+    from . import decode_inventory
+    decode_inventory.mark_attempt(effective, "published")
 
 
 #_____________________________________________________________________________
@@ -456,6 +461,8 @@ def run_decode(runlist, *, dry_run=False, local=False):
                     segments_started=None,
                 )
             raise
+        from . import decode_inventory
+        decode_inventory.mark_attempt(effective, "verified")
         after = calibration_inputs(yml)
         changed = sorted(path for path in before.keys() | after.keys()
                          if before.get(path) != after.get(path))
