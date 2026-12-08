@@ -22,6 +22,8 @@ CORE_POLICY = {**DEFAULT_POLICY, "flow_fraction": .005, "tail_fraction": .005,
 
 
 def policy(values=None, *, version=2):
+    if type(version) is not int or version not in (2, 3):
+        raise ValueError("invalid PHC scoring version")
     defaults = CORE_POLICY if version == 3 else DEFAULT_POLICY
     result = dict(defaults if values is None else values)
     if set(result) != set(defaults) or any(
@@ -131,19 +133,84 @@ def integrity_from_score(score):
     return result
 
 
+def time_validity_reasons(original, current, *, exact=False):
+    """Validate identity versions explicitly; legacy nonempty keys are ambiguous.
+
+    Legacy empty lists prove that no bad hit can be hidden by event collisions.
+    A fresh single-run decode cannot prove the run provenance of old v1 keys.
+    """
+    reasons = []
+    try:
+        if not isinstance(original, dict) or not isinstance(current, dict):
+            raise ValueError
+        if (not original.get("raw_hit_signature")
+                or original["raw_hit_signature"] != current.get("raw_hit_signature")):
+            reasons.append("raw hit population or uncorrected timing changed")
+        if any(original[name] != current[name] for name in ("n_cmt", "n_events")):
+            reasons.append("decoded hit population changed")
+        sets = []
+        for validity in (original, current):
+            schema = validity.get("schema", 1)
+            if (type(schema) is not int or schema not in (1, 2)
+                    or validity.get("raw_signature_schema", "field-major-v1") != "field-major-v1"):
+                raise ValueError
+            keys = validity["nonfinite_keys"]
+            if not isinstance(keys, list):
+                raise ValueError
+            for key in keys:
+                if not isinstance(key, list) or len(key) != (4 if schema == 2 else 2):
+                    raise ValueError
+                coordinates = key[1:] if schema == 2 else key
+                if any(type(value) is not int for value in coordinates):
+                    raise ValueError
+                if schema == 2 and ((key[0] is None) != (validity.get("run_metadata") == "absent")
+                                    or (key[0] is not None and type(key[0]) is not int)):
+                    raise ValueError
+            if schema == 2 and (not validity.get("identity_signature")
+                                or validity.get("run_metadata") not in ("present", "absent")):
+                raise ValueError
+            identities = set(map(tuple, keys))
+            if schema == 2 and len(identities) != len(keys):
+                raise ValueError
+            sets.append(identities)
+        modern = original.get("schema", 1) == current.get("schema", 1) == 2
+        if modern:
+            if (original["identity_signature"] != current["identity_signature"]
+                    or original["run_metadata"] != current["run_metadata"]):
+                reasons.append("run/event/entry input identity changed")
+            if not sets[1].issubset(sets[0]):
+                reasons.append("newly non-finite corrected time")
+            if exact and sets[0] != sets[1]:
+                reasons.append("corrected-time non-finite hits changed")
+        elif sets[0] or sets[1]:
+            reasons.append("legacy corrected-time identity ambiguous; re-evaluate saved inputs with schema 2")
+            if not sets[0] or (original.get("schema", 1) == current.get("schema", 1)
+                               and not sets[1].issubset(sets[0])):
+                reasons.append("newly non-finite corrected time")
+    except (KeyError, TypeError, ValueError):
+        reasons.append("corrected-time validity unavailable")
+    return reasons
+
+
 def compare(journal):
     if not journal:
         return []
     first = journal[0]
     context = first.get("scoring_context") or {}
-    version = context.get("version")
-    settings = policy(context.get("quality_policy"), version=version)
+    source_version = context.get("version")
+    version_valid = type(source_version) is int and source_version in (2, 3)
+    version = source_version if version_valid else 2
+    settings = policy(context.get("quality_policy") if version_valid else None, version=version)
     detectors = context.get("required_detectors") or []
     primary = context.get("primary_detectors") or []
     population = {det: {row["histogram"]: row for row in first.get("per_det", {}).get(det, {}).get("segments", [])
                         if (available(row) if version == 3 else active(row))} for det in detectors}
     initial = first.get("input_integrity")
     common_reasons = []
+    if not version_valid:
+        common_reasons.append("integer PHC scoring version 2/3 required")
+    if first.get("_time_validity_migration_error"):
+        common_reasons.append(first["_time_validity_migration_error"])
     if (context.get("beam_selection") or {}).get("ok") is False:
         common_reasons.append("declared particle/BAC selection requirement is not met")
     if version == 3 and not all((context.get("fixed_parameters") or {}).get(name) for name in ("HDPRM", "USER")):
@@ -167,8 +234,13 @@ def compare(journal):
     results = []
     for entry in journal:
         reasons = list(common_reasons)
+        if entry.get("_time_validity_migration_error"):
+            reasons.append(entry["_time_validity_migration_error"])
         if not entry.get("ok"):
             reasons.append("evaluation incomplete")
+        entry_version = (entry.get("scoring_context") or {}).get("version")
+        if type(entry_version) is not int or entry_version not in (2, 3):
+            reasons.append("integer PHC scoring version 2/3 required")
         if entry.get("scoring_context") != context:
             reasons.append("particle/detector/scoring policy changed")
         details, quality, allowed, warnings = [], {}, [], []
@@ -187,18 +259,7 @@ def compare(journal):
                 reasons.append(f"{det}: TOF profile edges changed")
             original = (initial or {}).get("per_det", {}).get(det, {})
             valid0, valid1 = original.get("time_validity"), item.get("time_validity")
-            try:
-                if not isinstance(valid0, dict) or not isinstance(valid1, dict):
-                    raise ValueError
-                if (not valid0.get("raw_hit_signature")
-                        or valid0.get("raw_hit_signature") != valid1.get("raw_hit_signature")):
-                    reasons.append(f"{det}: raw hit population or uncorrected timing changed")
-                if valid0["n_cmt"] != valid1["n_cmt"] or valid0["n_events"] != valid1["n_events"]:
-                    reasons.append(f"{det}: decoded hit population changed")
-                if not set(map(tuple, valid1["nonfinite_keys"])).issubset(set(map(tuple, valid0["nonfinite_keys"]))):
-                    reasons.append(f"{det}: newly non-finite corrected time")
-            except (KeyError, TypeError, ValueError):
-                reasons.append(f"{det}: corrected-time validity unavailable")
+            reasons.extend(f"{det}: {reason}" for reason in time_validity_reasons(valid0, valid1))
             for row in original.get("segments", []):
                 name = row["histogram"]
                 value = current.get(name, {})
@@ -374,6 +435,9 @@ def stable_input(score):
         validity = detector.get("time_validity") or {}
         detector["time_validity"] = {key: validity.get(key)
                                      for key in ("raw_hit_signature", "n_cmt", "n_events")}
+        if validity.get("schema", 1) != 1:
+            detector["time_validity"].update({key: validity.get(key) for key in
+                ("schema", "raw_signature_schema", "identity_signature", "run_metadata")})
         for row in detector["segments"]:
             row.pop("tof_counts", None)
         detector["segments"].sort(key=lambda row: row["histogram"])

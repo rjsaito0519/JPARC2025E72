@@ -170,12 +170,24 @@ def load_journal(run: int) -> list[dict[str, Any]]:
         # Refit of a round invalidates every later snapshot's dependency chain.
         rows = {index: row for index, row in rows.items() if index < round_i}
         rows[round_i] = entry
-    return [rows[index] for index in sorted(rows)]
+    from .hodo_time_validity_migration import apply_migrations
+    return apply_migrations([rows[index] for index in sorted(rows)], path)
 
 
 #_____________________________________________________________________________
 def journal_signature(journal):
-    return hashlib.sha256(json.dumps(journal, sort_keys=True).encode()).hexdigest()
+    from .hodo_time_validity_migration import SourceBoundObservation
+    digest = hashlib.sha256(b"[")
+    for index, entry in enumerate(journal):
+        encoded = json.dumps(entry, sort_keys=True).encode()
+        if (isinstance(entry, SourceBoundObservation)
+                and hashlib.sha256(encoded).hexdigest() == entry.view_signature):
+            encoded = entry.source_json
+        if index:
+            digest.update(b", ")
+        digest.update(encoded)
+    digest.update(b"]")
+    return digest.hexdigest()
 
 
 #_____________________________________________________________________________
@@ -330,6 +342,12 @@ def restore_round(run: int, round_i: int, suffix: str) -> Path:
 def score_differences(expected, actual):
     """Compare the same saved PHC candidate after a fresh decode; no quality cuts."""
     differences = []
+    for observation in (expected, actual):
+        context = observation.get("scoring_context")
+        if context is not None and type(context.get("version")) is not int:
+            differences.append("integer PHC scoring version required")
+        if observation.get("_time_validity_migration_error"):
+            differences.append(observation["_time_validity_migration_error"])
     if not expected.get("ok") or not actual.get("ok"):
         differences.append("score is not valid")
     def compare(label, left, right):
@@ -350,9 +368,13 @@ def score_differences(expected, actual):
             if key != "width" or not empty_detector:
                 compare(f"{detector}.{key}", values.get(key), current.get(key))
         if (expected.get("scoring_context") or {}).get("version") in (2, 3):
-            for key in ("tof_edges", "global_tof", "time_validity"):
+            for key in ("tof_edges", "global_tof"):
                 if values.get(key) != current.get(key):
                     differences.append(f"{detector}.{key}: recorded profile/validity changed")
+            from . import phc_quality
+            differences.extend(f"{detector}.time_validity: {reason}" for reason in
+                               phc_quality.time_validity_reasons(values.get("time_validity"),
+                                                                current.get("time_validity"), exact=True))
         if "segments" in values:
             recorded_segments = {segment["histogram"]: segment for segment in values["segments"]}
             current_segments = {segment["histogram"]: segment for segment in current.get("segments", [])}

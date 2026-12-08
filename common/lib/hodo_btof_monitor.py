@@ -131,7 +131,7 @@ def _score_btof_impl(
         }
 
     from . import phc_quality
-    if scoring_version not in (1, 2, 3):
+    if type(scoring_version) is not int or scoring_version not in (1, 2, 3):
         root.close()
         raise ValueError("unknown PHC scoring version")
     validity = _time_validity(root, dets, histogram_particle, include_energy=scoring_version == 3) if scoring_version in (2, 3) else {}
@@ -237,56 +237,92 @@ def _score_btof_impl(
     }
 
 
-def _time_validity(root, detectors, particle, *, include_energy=False):
-    """Track non-finite corrected times by event and ordinal, without a TOF cut."""
+def _time_validity(root, detectors, particle, *, include_energy=False, step_size=16384):
+    """Bound array RAM by entries; retain legacy field-major raw SHA256 bytes.
+
+    Non-finite diagnostics necessarily scale with the number of bad hits. Raw
+    components spool to WORK_DIR rather than retaining all decoded arrays in RAM.
+    Uproot's ROOT basket/cluster buffers remain dependent on the source layout.
+    Entry positions refer to the unfiltered tree, never the selected chunk.
+    """
     import awkward as ak
+    from contextlib import ExitStack
+    import tempfile
+
     result = {}
     try:
         tree = root["hodo"]
-        fields = ["event_number", "beam_flag"] + [
-            det.lower() + suffix for det in detectors for suffix in ("_cmt", "_mt", "_hit_seg")]
         tree_names = set(tree.keys())
-        energy_fields = {det: [det.lower() + side for side in ("_de_u", "_de_d", "_de")
-                               if det.lower() + side in tree_names] for det in detectors}
-        if include_energy:
-            if any(not names for names in energy_fields.values()):
-                return {}
-            fields += [name for names in energy_fields.values() for name in names]
-        arrays = tree.arrays(fields, library="ak")
-        if particle != "All":
-            arrays = arrays[arrays.beam_flag == (2 if particle == "K" else 1)]
+        has_run = "run_number" in tree_names
         for det in detectors:
-            values = ak.flatten(arrays[det.lower() + "_cmt"], axis=2)
-            numbers = ak.broadcast_arrays(arrays.event_number, values)[0]
-            ordinal = ak.local_index(values, axis=1)
-            flat = ak.to_numpy(ak.flatten(values, axis=None))
-            invalid = ~np.isfinite(flat)
-            event_numbers = ak.to_numpy(ak.flatten(numbers, axis=None))[invalid]
-            positions = ak.to_numpy(ak.flatten(ordinal, axis=None))[invalid]
-            raw_signature = hashlib.sha256()
-            raw_mt = arrays[det.lower() + "_mt"]
-            raw_parts = [
-                np.asarray(ak.to_numpy(arrays.event_number), dtype="<i8"),
-                np.asarray(ak.to_numpy(ak.num(raw_mt, axis=1)), dtype="<i8"),
-                np.asarray(ak.to_numpy(ak.flatten(arrays[det.lower() + "_hit_seg"], axis=None)), dtype="<i8"),
-                np.asarray(ak.to_numpy(ak.flatten(ak.num(raw_mt, axis=2), axis=None)), dtype="<i8"),
-            ]
-            if include_energy:
-                for name in energy_fields[det]:
-                    energy = arrays[name]
-                    raw_energy = np.asarray(ak.to_numpy(ak.flatten(energy, axis=None)), dtype="<f8").copy()
-                    raw_energy[np.isnan(raw_energy)] = np.nan
-                    raw_signature.update(name.encode())
-                    raw_signature.update(np.asarray(ak.to_numpy(ak.num(energy, axis=1)), dtype="<i8").tobytes())
-                    raw_signature.update(raw_energy.tobytes())
-            raw_times = np.asarray(ak.to_numpy(ak.flatten(raw_mt, axis=None)), dtype="<f8").copy()
-            raw_times[np.isnan(raw_times)] = np.nan
-            for part in [*raw_parts, raw_times]:
-                raw_signature.update(part.tobytes())
-            result[det] = {"n_cmt": int(len(flat)), "raw_hit_signature": raw_signature.hexdigest(),
-                           "n_events": int(ak.sum(ak.num(values, axis=1) > 0)),
-                           "nonfinite_keys": [[int(event), int(index)] for event, index in zip(event_numbers, positions)]}
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            prefix = det.lower()
+            energies = [prefix + side for side in ("_de_u", "_de_d", "_de")
+                        if prefix + side in tree_names] if include_energy else []
+            if include_energy and not energies:
+                return {}
+            fields = ["event_number", "beam_flag"] + (["run_number"] if has_run else [])
+            fields += [prefix + suffix for suffix in ("_cmt", "_mt", "_hit_seg")] + energies
+            # Each component is concatenated across chunks before hashing in
+            # historical field order. Chunk-major hashing would change old hashes.
+            with ExitStack() as stack:
+                parts = [stack.enter_context(tempfile.TemporaryFile(dir=config.WORK_DIR))
+                         for _ in range(2 * len(energies) + 5)]
+                identity = hashlib.sha256(b"hodo-entry-identity-v2:" + bytes([has_run]))
+                offset = n_cmt = n_events = 0
+                keys = []
+                for arrays in tree.iterate(fields, step_size=step_size, library="ak"):
+                    entries = np.arange(offset, offset + len(arrays), dtype="<i8")
+                    offset += len(arrays)
+                    if particle != "All":
+                        selected = np.asarray(ak.to_numpy(arrays.beam_flag == (2 if particle == "K" else 1)))
+                        arrays, entries = arrays[selected], entries[selected]
+                    event = np.asarray(ak.to_numpy(arrays.event_number), dtype="<i8")
+                    run = np.asarray(ak.to_numpy(arrays.run_number), dtype="<i8") if has_run else np.zeros(len(event), dtype="<i8")
+                    identity.update(np.column_stack((run, event, entries)).astype("<i8", copy=False).tobytes())
+                    values = ak.flatten(arrays[prefix + "_cmt"], axis=2)
+                    flat = ak.to_numpy(ak.flatten(values, axis=None))
+                    invalid = ~np.isfinite(flat)
+                    n_cmt += len(flat)
+                    n_events += int(ak.sum(ak.num(values, axis=1) > 0))
+                    numbers = ak.broadcast_arrays(event, values)[0]
+                    positions = ak.broadcast_arrays(entries, values)[0]
+                    run_hits = ak.broadcast_arrays(run, values)[0]
+                    ordinal = ak.local_index(values, axis=1)
+                    bad = [ak.to_numpy(ak.flatten(value, axis=None))[invalid]
+                           for value in (run_hits, numbers, positions, ordinal)]
+                    keys.extend([[int(r) if has_run else None, int(e), int(entry), int(hit)]
+                                 for r, e, entry, hit in zip(*bad)])
+                    raw_mt = arrays[prefix + "_mt"]
+                    components = []
+                    for name in energies:
+                        energy = arrays[name]
+                        raw_energy = np.asarray(ak.to_numpy(ak.flatten(energy, axis=None)), dtype="<f8").copy()
+                        raw_energy[np.isnan(raw_energy)] = np.nan
+                        components += [np.asarray(ak.to_numpy(ak.num(energy, axis=1)), dtype="<i8"), raw_energy]
+                    raw_times = np.asarray(ak.to_numpy(ak.flatten(raw_mt, axis=None)), dtype="<f8").copy()
+                    raw_times[np.isnan(raw_times)] = np.nan
+                    components += [event,
+                                   np.asarray(ak.to_numpy(ak.num(raw_mt, axis=1)), dtype="<i8"),
+                                   np.asarray(ak.to_numpy(ak.flatten(arrays[prefix + "_hit_seg"], axis=None)), dtype="<i8"),
+                                   np.asarray(ak.to_numpy(ak.flatten(ak.num(raw_mt, axis=2), axis=None)), dtype="<i8"),
+                                   raw_times]
+                    for handle, component in zip(parts, components):
+                        handle.write(component.tobytes())
+                raw_signature = hashlib.sha256()
+                for index, handle in enumerate(parts):
+                    if index < 2 * len(energies) and index % 2 == 0:
+                        raw_signature.update(energies[index // 2].encode())
+                    handle.seek(0)
+                    while data := handle.read(1024 * 1024):
+                        raw_signature.update(data)
+                result[det] = {
+                    "schema": 2, "raw_signature_schema": "field-major-v1",
+                    "identity_signature": identity.hexdigest(),
+                    "run_metadata": "present" if has_run else "absent",
+                    "n_cmt": int(n_cmt), "n_events": int(n_events),
+                    "raw_hit_signature": raw_signature.hexdigest(), "nonfinite_keys": keys,
+                }
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OSError):
         return {}
     return result
 
