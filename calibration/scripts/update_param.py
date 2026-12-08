@@ -580,7 +580,13 @@ def collect_htofphc(a, pf):
 # -- DC ----------------------------------------------------------------------------
 def collect_dctdc(a, pf):
     path = fresh_outputs(a.run, [(a.blc, a.blc, "TDC", a.suffix)], [decode(a.run, a.chamber)], required=True)[a.blc]
-    data = update_dctdc.make_dictdata(str(path))
+    try:
+        data = update_dctdc.make_dictdata(str(path))
+    except ValueError as error:
+        reason = f"write_blocked:dctdc {a.blc}: {error}"
+        calib_anomaly.remember_check_reason(a.run, reason)
+        runner.warn(reason)
+        return {}, [conv.SETTLED]
     ok(f"{a.chamber} TDC", len(data))
     return data, []
 
@@ -885,16 +891,23 @@ def main():
     a = parse_args()
     cat = CATEGORIES[a.ptype]
     target = config.PARAM_DIR / cat["dir"] / config.SUB_DIR / f"{cat['prefix']}_run{a.run:05d}_{a.suffix}"
+    if a.ptype == "dctdc":
+        _, states = collect_dctdc(a, None)
+        if states:
+            sys.exit(conv.exit_code(states))
     # BcIn/BcOut (and any parallel writers) share this file: hold the lock for
     # the whole load → collect (may add to current rows) → update → write path.
     with exclusive_param_lock(target):
+        dctdc = collect_dctdc(a, None) if a.ptype == "dctdc" else None
+        if dctdc is not None and dctdc[1]:
+            sys.exit(conv.exit_code(dctdc[1]))
         if not target.exists():
             source = new_param_source(cat, a.run, a.suffix)
             runner.warn(f"{target.name} does not exist; created from {source.name}")
             ParamFile.create_from_template(source, target)
         pf = ParamFile(target)
         print(colored(f"\n>>> Collecting results for {a.ptype} <<<", "cyan"))
-        collected = COLLECT[a.ptype](a, pf)
+        collected = dctdc if dctdc is not None else COLLECT[a.ptype](a, pf)
         data, states = collected[0], collected[1]
         pending = collected[2] if len(collected) > 2 else []
         if data:
