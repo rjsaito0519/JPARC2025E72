@@ -15,6 +15,7 @@ import datetime
 import gzip
 import json
 import math
+from importlib import resources
 import os
 import tempfile
 from contextlib import ExitStack
@@ -38,7 +39,16 @@ from common.lib.param import ParamFile  # noqa: E402
 HERE = Path(__file__).resolve().parent
 BACKUP_BASE = Path("/group/had/sks/Users/sryuta/backup")
 TRIAL_DIR = Path("/group/had/sks/Users/sryuta/tmp/tdc_window_web")
-PLOTLY_JS = Path(np.__file__).parents[1] / "plotly" / "package_data" / "plotly.min.js"
+
+
+def _read_plotly_js():
+    """Read Plotly's bundled browser asset from Plotly's own package resources."""
+    try:
+        return resources.files("plotly").joinpath("package_data", "plotly.min.js").read_bytes()
+    except (ModuleNotFoundError, OSError, TypeError, AttributeError) as error:
+        raise RuntimeError("Plotly's bundled JavaScript asset is unavailable") from error
+
+
 USER_DIR = config.PARAM_DIR / "USER" / config.SUB_DIR
 UD_DETS = ["BHT", "T0", "T1", "BH2", "HTOF", "CVC", "SAC3", "SFV"]
 SUM_DETS = ["BAC", "KVC"]
@@ -257,7 +267,7 @@ class App:
         return res
 
 
-PLOTLY_RAW = PLOTLY_JS.read_bytes()
+PLOTLY_RAW = _read_plotly_js()
 PLOTLY_GZ = gzip.compress(PLOTLY_RAW, 9)
 
 
