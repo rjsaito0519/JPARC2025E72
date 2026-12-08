@@ -7,6 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import awkward as ak
+import numpy as np
+import uproot
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "calibration/scripts"))
@@ -23,6 +27,9 @@ class PrerequisiteTests(unittest.TestCase):
         output_patch = mock.patch.object(config, "OUTPUT_DIR", self.output)
         output_patch.start()
         self.addCleanup(output_patch.stop)
+        data_patch = mock.patch.object(config, "DATA_DIR", self.output / "data")
+        data_patch.start()
+        self.addCleanup(data_patch.stop)
         env_patch = mock.patch.dict(os.environ, {"E72_CALIB_LANE": "bcin"})
         env_patch.start()
         self.addCleanup(env_patch.stop)
@@ -90,6 +97,22 @@ class PrerequisiteTests(unittest.TestCase):
             self.assertIn("第2ラウンド",text)
             self.assertNotIn("今回の参考幅",text)
 
+    def valid_dc_t0_candidate(self, run=2977, lane="bcin"):
+        detector_tag = "BcIn" if lane == "bcin" else "BcOut"
+        chamber = "BLC1" if lane == "bcin" else "BLC2"
+        input_path = config.DATA_DIR / f"run{run:05d}_{detector_tag}.root"
+        input_path.parent.mkdir(parents=True, exist_ok=True)
+        input_path.write_bytes(b"valid decode fixture")
+        fit_path = (self.output / "root" / f"run{run:05d}"
+                    / f"run{run:05d}_{chamber}_TDC_Pi.root")
+        fit_path.parent.mkdir(parents=True, exist_ok=True)
+        values = ak.Array([[100.0, 101.0, 102.0, 103.0] for _ in range(8)])
+        with uproot.recreate(fit_path) as output:
+            output.mktree("tree", {"ch": np.arange(8, dtype=np.int32),
+                                    "tdc_p0_val": values})
+            output["dc_tdc_input_token"] = qa_session.input_token(input_path)
+        return fit_path
+
     def sealed_qa(self):
         exec_id = "20261111T000000Z_test"
         directory = qa_session.manifest_dir(2977)
@@ -104,6 +127,7 @@ class PrerequisiteTests(unittest.TestCase):
         return exec_id, pdf, digest
 
     def test_resend_of_exact_manifest_unblocks_delivery_failure(self):
+        self.valid_dc_t0_candidate()
         exec_id, pdf, digest = self.sealed_qa()
         hold = self.held(f"qa_delivery_failed: timeout; qa_exec_id={exec_id}")
         self.assertTrue(calib_approval.continue_block_reason(2977, hold))

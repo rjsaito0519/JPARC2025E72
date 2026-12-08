@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""BH2 ADC MIP and T0 tuning over a localhost SSH tunnel."""
+"""Hodo and BLC calibration review over a localhost SSH tunnel."""
 from __future__ import annotations
+
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import argparse
 import copy
 import hashlib
 import json
 import math
-import os
 import re
 import secrets
 import shutil
@@ -16,6 +18,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from importlib.resources import files
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -31,7 +34,7 @@ from common.lib.calib_state_io import locked_path, write_json  # noqa: E402
 HERE = Path(__file__).resolve().parent
 BINARY = PROJECT / "bin" / "BH2_MIP_PREVIEW"
 T0_BINARY = PROJECT / "bin" / "T0_OFFSET_PREVIEW"
-PLOTLY = Path(np.__file__).parents[1] / "plotly/package_data/plotly.min.js"
+PLOTLY = files("plotly").joinpath("package_data", "plotly.min.js")
 
 
 def read_json(path, default=None):
@@ -1112,6 +1115,16 @@ class Portal:
             row.setdefault("detector", "BH2")
             row.setdefault("quantity", "t0" if row["mode"] == "t0" else "mip")
             row.setdefault("target_label", "BH2 T0 offset" if row["mode"] == "t0" else "BH2 HDPRM")
+        for path in folder.glob("run*/run*_BLC[12]_TDC_*.root"):
+            match = re.fullmatch(r"run(\d{5})_BLC([12])_TDC_(Pi|K)\.root",path.name)
+            if not match:
+                continue
+            run,number,particle=int(match[1]),match[2],match[3]
+            chamber="BcIn" if number=="1" else "BcOut"
+            input_path=Path(config.SCRATCH_DIR)/f"run{run:05d}"/f"run{run:05d}_{chamber}_tdc_{particle}.root"
+            rows.append({"run":run,"particle":particle,"mode":"dc_tdc","detector":"BLC"+number+"a",
+                         "quantity":"tdc","target_label":"BLC"+number+" TDC", "hodo_group":None,
+                         "ready":input_path.is_file(),"reason":"" if input_path.is_file() else "入力ROOTなし"})
         return sorted(rows, key=lambda row: (-row["run"], row["particle"], row["mode"], row["detector"]))
 
     def infer_particle(self, run, mode, detector="BH2"):
@@ -1134,13 +1147,32 @@ class Portal:
         raise ValueError("この段階の保存済みFit結果がありません。先に較正を実行してください")
 
     def resolve(self, query):
-        if any(len(query.get(key, [])) > 1 for key in ("run", "mode", "particle", "detector", "quantity")):
+        if any(len(query.get(key, [])) > 1 for key in ("run", "mode", "particle", "detector", "quantity", "lane")):
             raise ValueError("対象の指定が重複しています")
         value = query.get("run", [str(self.default_run) if self.default_run is not None else ""])[0]
         if not re.fullmatch(r"\d{1,5}", value):
             raise ValueError("対象runを一覧またはSlackのリンクから選んでください")
         run = int(value)
         mode = query.get("mode", ["hdprm"])[0]
+        if mode == "dc_tdc":
+            from calibration.dc_tdc_web.backend import App as DcTdcApp
+            lane=query.get("lane",[None])[0]
+            detector=query.get("detector",["BLC2a" if lane=="bcout" else "BLC1a"])[0]
+            if detector not in ("BLC1a","BLC1b","BLC2a","BLC2b") or lane not in (None,"bcin","bcout"):
+                raise ValueError("invalid DC detector/lane")
+            if lane and lane != ("bcin" if detector.startswith("BLC1") else "bcout"):
+                raise ValueError("DC detector/lane mismatch")
+            particle=query.get("particle",[self.default_particle or "K"])[0]
+            if particle not in ("K","Pi"):
+                raise ValueError("invalid DC particle")
+            key=(run,particle,mode,detector)
+            with self.lock:
+                if key not in self.applications:
+                    app=DcTdcApp(run,particle)
+                    app.default_detector=detector
+                    app.preview_lock=self.preview_lock
+                    self.applications[key]=app
+                return self.applications[key]
         if mode not in ("hdprm", "t0"):
             raise ValueError("unknown Hodo tuning mode")
         default_root = Path(config.DATA_DIR) / f"run{run:05d}_Hodo.root"
@@ -1215,7 +1247,7 @@ def handler(app=None, t0_app=None, portal=None):
                 path = urlparse(self.path).path
                 query = parse_qs(urlparse(self.path).query)
                 if portal is not None and path == "/portal-health":
-                    self.send({"service": "e72_calib_portal", "version": 1, "features": ["detector_review"]})
+                    self.send({"service": "e72_calib_portal", "version": 1, "features": ["detector_review", "dc_tdc_review"]})
                     return
                 if portal is not None and path == "/runs":
                     self.send({"runs": portal.available()})
@@ -1238,7 +1270,8 @@ def handler(app=None, t0_app=None, portal=None):
                 if urlparse(self.path).path == "/state":
                     self.send(app.state())
                 elif urlparse(self.path).path == "/":
-                    page = (HERE / "mip_web.html").read_text().replace("__TOKEN__", app.token).replace("__RUN__", str(app.run)).replace("__PARTICLE__", app.particle).replace("__DETECTOR__", app.detector).replace("__QUANTITY__", app.quantity)
+                    page_path = HERE.parent/"dc_tdc_web"/"dc_tdc_web.html" if app.mode == "dc_tdc" else HERE/"mip_web.html"
+                    page = page_path.read_text().replace("__TOKEN__", app.token).replace("__RUN__", str(app.run)).replace("__PARTICLE__", app.particle).replace("__DETECTOR__", app.detector).replace("__QUANTITY__", app.quantity)
                     self.send(page.encode(), "text/html; charset=utf-8")
                 else:
                     self.send({"error": "not found"}, status=404)
@@ -1260,6 +1293,8 @@ def handler(app=None, t0_app=None, portal=None):
                 methods = {"/overview": app.overview, "/edit": app.edit, "/fit": app.fit,
                            "/curve": lambda req: app.fit(req, curve_only=True),
                            "/stage": app.stage, "/review": app.review, "/write": app.write}
+                if app.mode == "dc_tdc":
+                    methods["/retry"] = app.retry
                 method = methods.get(urlparse(self.path).path)
                 if method is None:
                     self.send({"error": "not found"}, status=404)
@@ -1277,6 +1312,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=int, nargs="?")
     parser.add_argument("--kaon", action="store_true")
+    parser.add_argument("--mode", choices=("hdprm","t0","dc_tdc"), default=None)
     parser.add_argument("--port", type=int, default=8767)
     args = parser.parse_args()
     if args.run is not None and not 0 <= args.run <= 99999:
@@ -1290,6 +1326,8 @@ def main():
     query = f"?run={args.run}" if args.run is not None else ""
     if args.kaon:
         query += ("&" if query else "?") + "particle=K"
+    if args.mode:
+        query += ("&" if query else "?")+"mode="+args.mode
     print(f"Calibration review / conda {sys.executable}", flush=True)
     print(f"open http://localhost:{args.port}/{query}  (Ctrl-C to stop)", flush=True)
     try:

@@ -17,6 +17,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("run", type=int, nargs="?")
     parser.add_argument("--kaon", action="store_true")
+    parser.add_argument("--mode", choices=("hdprm","t0","dc_tdc"), default=None)
     parser.add_argument("--port", type=int, default=8767)
     args = parser.parse_args(argv)
     try:
@@ -33,12 +34,17 @@ def main(argv=None):
     except (OSError, ValueError):
         print(f"ポート{args.port}のWebから正常な応答を取得できません。既存の起動端末を確認してください。", flush=True)
         return 2
+    if args.mode == "dc_tdc" and (not isinstance(health,dict) or "dc_tdc_review" not in health.get("features",[])):
+        print("既存portalはBLC TDC手直しに未対応です。元の端末で終了してから再起動してください。",flush=True)
+        return 2
     if not compatible(health):
         print(f"ポート{args.port}のWebは検出器選択に対応していません。元の起動端末で停止して起動し直すか、別のCALIB_PORTを指定してください。", flush=True)
         return 2
     query = f"?run={args.run}" if args.run is not None else ""
     if args.kaon:
         query += ("&" if query else "?") + "particle=K"
+    if args.mode:
+        query += ("&" if query else "?")+"mode="+args.mode
     print(f"open http://localhost:{args.port}/{query}  (existing calibration portal; Ctrl-C closes connection)", flush=True)
     try:
         while True:

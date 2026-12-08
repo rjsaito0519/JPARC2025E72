@@ -1,5 +1,9 @@
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <TFitResult.h>
+#include <TFitResultPtr.h>
+#include "dc_tdc_fit.h"
 
 #include <TLegend.h>
 
@@ -9,145 +13,208 @@ namespace ana_helper {
 
 namespace {
 
+
 constexpr Double_t kTdcFitWidth = 80.0;
 
-std::pair<Double_t, Double_t> dc_tdc_default_range(TH1D *h)
-{
-    Double_t fit_range_min = h->GetXaxis()->GetBinCenter(h->GetMaximumBin()) - 5.0;
-    return {fit_range_min, fit_range_min + kTdcFitWidth};
-}
-
-TF1 *make_dc_tdc_tf1(const char *name, Double_t fit_range_min, Double_t fit_range_max)
-{
-    return new TF1(name, "[0]*TMath::Erfc( (x-[1])/[2] ) + [3]", fit_range_min, fit_range_max);
-}
-
-void set_dc_tdc_init_params(TF1 *fit_f, TH1D *h)
-{
-    fit_f->SetParameter(0, h->GetMaximum() / 2.0);
-    fit_f->SetParameter(1, h->GetXaxis()->GetBinCenter(h->GetMaximumBin()) + 10.0);
-    fit_f->SetParameter(2, 10.0);
-    fit_f->SetParameter(3, 0.0);
-}
-
-void clear_hist_fit_functions(TH1D *h)
-{
-    if (!h) return;
-    TObject* obj = nullptr;
-    while ((obj = h->GetListOfFunctions()->First())) {
-        h->GetListOfFunctions()->Remove(obj);
-        delete obj;
-    }
-}
-
-Double_t dc_tdc_fixed_amplitude(TH1D *h, Double_t bg)
-{
-    Double_t signal_max = h->GetMaximum() - bg;
-    if (signal_max < 1.0) signal_max = h->GetMaximum();
-    return signal_max / 2.0;
-}
-
-TF1 *run_dc_tdc_fit(TH1D *h, TF1 *fit_f, const char *fit_option,
-                    Double_t fit_range_min, Double_t fit_range_max)
-{
-    h->Fit(fit_f, fit_option, "", fit_range_min, fit_range_max);
-    return fit_f;
-}
-
-Double_t dc_tdc_t0_from_fit(TF1 *fit_f, Double_t fit_range_max)
-{
-    std::vector<Double_t> par(4);
-    for (Int_t i = 0; i < 4; i++) {
-        par[i] = fit_f->GetParameter(i);
-    }
-
-    Double_t target_value_ratio = 0.005;
-    Double_t target_value = 2.0 * par[0] * target_value_ratio;
-    ROOT::Math::RootFinder rootFinder(ROOT::Math::RootFinder::kBRENT);
-    ROOT::Math::Functor1D erfc_func([=](Double_t x) {
-        return par[0] * TMath::Erfc((x - par[1]) / par[2]) - target_value;
-    });
-    rootFinder.SetFunction(erfc_func, par[1], fit_range_max);
-    return rootFinder.Solve() ? rootFinder.Root() : 0.0;
-}
-
-FitResult dc_tdc_fit_impl(TH1D *h, TCanvas *c, Int_t n_c)
-{
+struct DcTdcCandidate {
     FitResult result;
-    if (!h || h->GetEntries() <= 0) {
-        result.par.assign(4, 0.0);
-        result.err.assign(4, 0.0);
-        result.chi_square = 0.0;
-        result.ndf = 0;
-        result.additional.assign(1, 0.0);
-        return result;
+    double objective = std::numeric_limits<double>::infinity();
+};
+
+FitResult dc_tdc_fit_impl(TH1D *h, TCanvas *c, Int_t n_c,
+                         const DcTdcFitOptions *options)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    FitResult invalid;
+    invalid.par.assign(4, nan);
+    invalid.err.assign(4, nan);
+    invalid.additional.assign(3, nan);
+    invalid.fit_method = "dc_tdc_invalid_input";
+    // A previous QA draw may have selected a visible axis range. Analysis always
+    // starts from all regular bins; explicit fitting bounds are handled below.
+    if (h) h->GetXaxis()->SetRange(0, 0);
+    if (!h || h->GetEntries() <= 0 || !std::isfinite(h->GetMaximum()) ||
+        h->GetMaximum() <= 0) return invalid;
+
+    const double peak = h->GetMaximum();
+    const double xpeak = h->GetBinCenter(h->GetMaximumBin());
+    const double bin_width = h->GetBinWidth(h->GetMaximumBin());
+    double lower = std::max(xpeak - 5.0, h->GetXaxis()->GetXmin());
+    double upper = std::min(xpeak - 5.0 + kTdcFitWidth, h->GetXaxis()->GetXmax());
+    if (options && options->range_override) {
+        lower = options->lower;
+        upper = options->upper;
+    }
+    invalid.additional[1] = lower;
+    invalid.additional[2] = upper;
+    invalid.fit_method = "dc_tdc_invalid_settings";
+    if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper ||
+        lower < h->GetXaxis()->GetXmin() || upper > h->GetXaxis()->GetXmax() ||
+        upper - lower < 4.0 * bin_width) return invalid;
+    const double span = upper - lower;
+    const double min_sigma = 0.1 * bin_width;
+
+    std::vector<double> tail;
+    double first_observed = nan, last_observed = nan;
+    double left_sum = 0.0, right_sum = 0.0, left_variance = 0.0, right_variance = 0.0;
+    int left_bins = 0, right_bins = 0;
+    for (int i = 1; i <= h->GetNbinsX(); ++i) {
+        const double x = h->GetBinCenter(i);
+        const double count = h->GetBinContent(i);
+        if (x >= lower && x <= upper && (!std::isfinite(count) || count < 0)) return invalid;
+        if (x >= lower && x <= upper) {
+            if (!std::isfinite(first_observed)) first_observed = x;
+            last_observed = x;
+            const double error = h->GetBinError(i);
+            if (!std::isfinite(error)) return invalid;
+            if (x < lower + 0.25 * span) {
+                left_sum += count; left_variance += error * error; ++left_bins;
+            }
+            if (x > upper - 0.25 * span) {
+                right_sum += count; right_variance += error * error; ++right_bins;
+            }
+        }
+        if (x > lower + 0.8 * span && x < upper) tail.push_back(count);
+    }
+    double background = 0.0;
+    if (!tail.empty()) {
+        std::sort(tail.begin(), tail.end());
+        background = tail[tail.size() / 2];
+    }
+    background = std::clamp(background, 0.0, peak * 0.99);
+    double midpoint = xpeak + 10.0;
+    for (int i = h->GetMaximumBin(); i <= h->GetNbinsX(); ++i) {
+        if (h->GetBinCenter(i) < upper && h->GetBinContent(i) < (peak + background) / 2.0) {
+            midpoint = h->GetBinCenter(i);
+            break;
+        }
+    }
+    if (options && options->initial_override) {
+        for (double x : options->initial) if (!std::isfinite(x)) return invalid;
+        const auto &p = options->initial;
+        if (p[0] <= 0 || p[0] > peak || p[1] <= lower || p[1] >= upper ||
+            p[2] <= min_sigma || p[2] >= span || p[3] < 0 || p[3] >= peak) return invalid;
     }
 
-    Double_t fit_range_min = 0.0;
-    Double_t fit_range_max = 0.0;
-    std::tie(fit_range_min, fit_range_max) = dc_tdc_default_range(h);
-
-    c->cd(n_c);
-
-    TString fit_option = h->GetMaximum() > 500.0 ? "0QEMR" : "0QEMRL";
-
-    // Stage 1: free 4-parameter fit to estimate shape / background.
-    TF1 *prefit = make_dc_tdc_tf1(Form("dc_t0_%s_prefit", h->GetName()),
-                                  fit_range_min, fit_range_max);
-    set_dc_tdc_init_params(prefit, h);
-    run_dc_tdc_fit(h, prefit, fit_option.Data(), fit_range_min, fit_range_max);
-
-    Double_t pre_par[4] = {0.0, 0.0, 10.0, 0.0};
-    for (Int_t i = 0; i < 4; ++i) {
-        pre_par[i] = prefit->GetParameter(i);
+    // Covariance alone cannot distinguish a real edge from a flat histogram:
+    // amplitude/background degeneracy can otherwise put a tiny edge below the
+    // first observed bin. Require an observed falling contrast, using the
+    // histogram's count uncertainties, before accepting any fitted shape.
+    const double contrast_variance = left_bins && right_bins ?
+        left_variance / (left_bins * left_bins) + right_variance / (right_bins * right_bins) : nan;
+    const double contrast = left_bins && right_bins ?
+        left_sum / left_bins - right_sum / right_bins : nan;
+    if (!std::isfinite(contrast_variance) || contrast_variance <= 0 ||
+        !std::isfinite(contrast) || contrast < 3.0 * std::sqrt(contrast_variance)) {
+        invalid.fit_method = "dc_tdc_no_resolved_edge";
+        if (c) {
+            c->cd(n_c);
+            h->GetXaxis()->SetRangeUser(std::max(h->GetXaxis()->GetXmin(), lower - 40.0), upper);
+            h->Draw();
+            c->Update();
+        }
+        return invalid;
     }
 
-    // Stage 2: fix amplitude at (peak - background) / 2, inherit other inits from stage 1.
-    clear_hist_fit_functions(h);
-    Double_t amp_fixed = dc_tdc_fixed_amplitude(h, pre_par[3]);
-    TF1 *fit_f = make_dc_tdc_tf1(Form("dc_t0_%s", h->GetName()), fit_range_min, fit_range_max);
-    fit_f->SetParameter(0, amp_fixed);
-    fit_f->SetParameter(1, pre_par[1]);
-    fit_f->SetParameter(2, pre_par[2]);
-    fit_f->SetParameter(3, pre_par[3]);
-    fit_f->FixParameter(0, amp_fixed);
-    fit_f->SetLineColor(kOrange);
-    fit_f->SetLineWidth(1);
-    run_dc_tdc_fit(h, fit_f, fit_option.Data(), fit_range_min, fit_range_max);
+    // Keep the original erfc model and likelihood/chi-square choice. Bound only
+    // physically identifiable shape/background parameters; E/M are not required
+    // for the central-value minimization and can destabilize sparse histograms.
+    const TString option = peak > 500.0 ? "0QRSN" : "0QRSLN";
+    DcTdcCandidate best, diagnostic;
+    const int attempts = options && options->initial_override ? 1 : 6;
+    for (int seed = 0; seed < attempts; ++seed) {
+        const TString pre_name = Form("dc_t0_%s_prefit_%d", h->GetName(), seed);
+        TF1 prefit(pre_name, "[0]*TMath::Erfc((x-[1])/[2])+[3]", lower, upper);
+        double mu = seed >= 3 ? xpeak + 10.0 : midpoint;
+        double sigma = seed % 3 == 0 ? 3.0 : (seed % 3 == 1 ? 10.0 : 20.0);
+        mu = std::clamp(mu, lower + 0.01 * bin_width, upper - 0.01 * bin_width);
+        sigma = std::clamp(sigma, 1.01 * min_sigma, 0.99 * span);
+        prefit.SetParameters((peak - background) / 2.0, mu, sigma, background);
+        if (options && options->initial_override)
+            prefit.SetParameters(options->initial.data());
+        prefit.SetParLimits(0, 1.e-6, peak);
+        prefit.SetParLimits(1, lower, upper);
+        prefit.SetParLimits(2, min_sigma, span);
+        prefit.SetParLimits(3, 0.0, peak);
+        h->Fit(&prefit, option.Data(), "", lower, upper);
 
-    for (Int_t i = 0; i < 4; i++) {
-        result.par.push_back(fit_f->GetParameter(i));
-        result.err.push_back(fit_f->GetParError(i));
+        // Preserve the established fixed-amplitude final fit rule.
+        double signal_max = peak - prefit.GetParameter(3);
+        if (signal_max < 1.0) signal_max = peak;
+        const double fixed_amplitude = signal_max / 2.0;
+        TF1 fit(Form("dc_t0_%s_candidate_%d", h->GetName(), seed),
+                "[0]*TMath::Erfc((x-[1])/[2])+[3]", lower, upper);
+        fit.SetParameters(fixed_amplitude, prefit.GetParameter(1),
+                          prefit.GetParameter(2), prefit.GetParameter(3));
+        fit.FixParameter(0, fixed_amplitude);
+        fit.SetParLimits(1, lower, upper);
+        fit.SetParLimits(2, min_sigma, span);
+        fit.SetParLimits(3, 0.0, peak);
+        TFitResultPtr fitted = h->Fit(&fit, option.Data(), "", lower, upper);
+        if (!fitted.Get()) continue;
+        DcTdcCandidate candidate;
+        candidate.result = invalid;
+        auto &result = candidate.result;
+        result.fit_method = "dc_tdc_bounded_erfc";
+        result.migrad_stats = static_cast<int>(fitted);
+        result.covariance_status = fitted->CovMatrixStatus();
+        result.chi_square = fit.GetChisquare();
+        result.ndf = fit.GetNDF();
+        candidate.objective = fitted->MinFcnValue();
+        bool finite = std::isfinite(candidate.objective);
+        for (int j = 0; j < 4; ++j) {
+            result.par[j] = fit.GetParameter(j);
+            result.err[j] = fit.GetParError(j);
+            finite = finite && std::isfinite(result.par[j]) && std::isfinite(result.err[j]);
+        }
+        const auto &p = result.par;
+        bool physical = finite && result.ndf > 0 && p[0] > 0 &&
+            p[1] > first_observed && p[1] < last_observed &&
+            p[2] > 1.01 * min_sigma && p[2] < 0.999 * span && p[3] >= 0 && p[3] < peak;
+        if (physical) {
+            // t0 is still the point where the signal alone is 0.5% of plateau.
+            ROOT::Math::Functor1D equation([=](double x) {
+                return p[0] * TMath::Erfc((x - p[1]) / p[2]) - 0.01 * p[0];
+            });
+            if (equation(p[1]) * equation(upper) <= 0) {
+                ROOT::Math::RootFinder finder(ROOT::Math::RootFinder::kBRENT);
+                finder.SetFunction(equation, p[1], upper);
+                if (finder.Solve()) result.additional[0] = finder.Root();
+            }
+        }
+        result.fit_valid = physical && std::isfinite(result.additional[0]) &&
+            result.additional[0] >= lower && result.additional[0] <= upper &&
+            (result.migrad_stats == 0 || result.migrad_stats == 4000) &&
+            result.covariance_status >= 2;
+        if (finite && candidate.objective < diagnostic.objective) diagnostic = candidate;
+        if (result.fit_valid && candidate.objective < best.objective) best = candidate;
     }
-    result.chi_square = fit_f->GetChisquare();
-    result.ndf = fit_f->GetNDF();
-
-    Double_t t0 = dc_tdc_t0_from_fit(fit_f, fit_range_max);
-    result.additional.push_back(t0);
-
-    Double_t xrange_min = fit_range_min - kTdcFitWidth / 2.0;
-    Double_t xrange_max = fit_range_max;
-    if (t0 > 0.0 && std::isfinite(t0)) {
-        if (t0 < xrange_min) xrange_min = t0 - 10.0;
-        if (t0 > xrange_max) xrange_max = t0 + 10.0;
-    } else {
-        std::cerr << "Warning: dc_tdc_fit could not determine t0 for "
-                  << h->GetName() << std::endl;
+    FitResult result = best.result.fit_valid ? best.result : diagnostic.result;
+    if (result.par.size() != 4) result = invalid;
+    if (!result.fit_valid) {
+        result.additional[0] = nan;
+        result.fit_method = "dc_tdc_bounded_erfc_invalid";
     }
-
-    h->GetXaxis()->SetRangeUser(xrange_min, xrange_max);
-    h->Draw();
-    fit_f->Draw("same");
-    c->Update();
-
-    if (t0 > 0.0 && std::isfinite(t0)) {
-        TLine *line = new TLine(t0, gPad->GetUymin(), t0, gPad->GetUymax());
-        line->SetLineStyle(2);
-        line->SetLineColor(kRed);
-        line->Draw("same");
+    // Draw an owned, persisted copy of the selected curve; fitting itself never
+    // installs stack TF1 objects in the histogram.
+    if (c) {
+        c->cd(n_c);
+        h->GetXaxis()->SetRangeUser(std::max(h->GetXaxis()->GetXmin(), lower - 40.0), upper);
+        h->Draw();
+        if (std::all_of(result.par.begin(), result.par.end(), [](double x) { return std::isfinite(x); })) {
+            TF1 curve(Form("dc_t0_%s", h->GetName()), "[0]*TMath::Erfc((x-[1])/[2])+[3]", lower, upper);
+            curve.SetParameters(result.par.data());
+            curve.SetLineColor(kOrange);
+            curve.DrawCopy("same");
+        }
+        c->Update();
+        if (result.fit_valid) {
+            TLine line(result.additional[0], gPad->GetUymin(), result.additional[0], gPad->GetUymax());
+            line.SetLineStyle(2);
+            line.SetLineColor(kRed);
+            line.DrawClone("same");
+        }
     }
-
-    // fit_f is owned by the histogram after h->Fit(); do not delete here.
     return result;
 }
 
@@ -156,7 +223,12 @@ FitResult dc_tdc_fit_impl(TH1D *h, TCanvas *c, Int_t n_c)
     // ____________________________________________________________________________________________
     FitResult dc_tdc_fit(TH1D *h, TCanvas *c, Int_t n_c)
     {
-        return dc_tdc_fit_impl(h, c, n_c);
+        return dc_tdc_fit_impl(h, c, n_c, nullptr);
+    }
+
+    FitResult dc_tdc_fit(TH1D *h, TCanvas *c, Int_t n_c, const DcTdcFitOptions *options)
+    {
+        return dc_tdc_fit_impl(h, c, n_c, options);
     }
 
     // ____________________________________________________________________________________________

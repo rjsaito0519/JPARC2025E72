@@ -581,11 +581,18 @@ def collect_htofphc(a, pf):
 def collect_dctdc(a, pf):
     path = fresh_outputs(a.run, [(a.blc, a.blc, "TDC", a.suffix)], [decode(a.run, a.chamber)], required=True)[a.blc]
     try:
-        data = update_dctdc.make_dictdata(str(path))
+        data = update_dctdc.make_dictdata(str(path), input_path=decode(a.run, a.chamber))
     except ValueError as error:
         reason = f"write_blocked:dctdc {a.blc}: {error}"
         calib_anomaly.remember_check_reason(a.run, reason)
         runner.warn(reason)
+        return {}, [conv.SETTLED]
+    kept = getattr(data, "kept_keys", ())
+    if kept:
+        runner.info(f"{a.chamber} TDC kept {len(kept)} existing keys: " + " ".join(kept))
+    if not data:
+        reason = f"write_blocked:dctdc {a.blc}: no usable nonempty half; existing values retained"
+        calib_anomaly.remember_check_reason(a.run, reason)
         return {}, [conv.SETTLED]
     ok(f"{a.chamber} TDC", len(data))
     return data, []
@@ -911,7 +918,8 @@ def main():
         data, states = collected[0], collected[1]
         pending = collected[2] if len(collected) > 2 else []
         if data:
-            missing, duplicates = pf.key_issues(data, key_len=cat["key_len"])
+            candidate_keys = dict.fromkeys([*data, *getattr(data, "kept_keys", ())])
+            missing, duplicates = pf.key_issues(candidate_keys, key_len=cat["key_len"])
             if missing or duplicates:
                 parts = []
                 if missing:

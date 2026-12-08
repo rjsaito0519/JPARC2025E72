@@ -1267,6 +1267,207 @@ def _resendable_qa(run: int, hold_id: str, reason: str, step: str):
     return match[1], manifest, paths
 
 
+def _dc_lane_state_path(run: int, lane: str) -> Path:
+    return (Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}"
+            / "lanes" / lane / "calib_dispatch_state.json")
+
+
+def _dc_lane_state(run: int, lane: str) -> dict[str, Any] | None:
+    """Read one explicit DC lane state; never infer a lane from options."""
+    if lane not in ("bcin", "bcout"):
+        return None
+    try:
+        value = json.loads(_dc_lane_state_path(run, lane).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _dc_t0_lane_for_gate(run: int, lane: str, index: int, hold_id: str = "") -> tuple[str, str]:
+    """Resolve a DC lane only from a unique matching persisted dc_t0 state."""
+    lane = str(lane or "").lower()
+    if lane in ("bcin", "bcout"):
+        state = _dc_lane_state(run, lane)
+        if state is None:
+            if _dc_lane_state_path(run, lane).exists():
+                return "", "保存状態を読み取れないため続行できません。対象laneの状態を確認してください。"
+            return "", ""
+        if ((state.get("lane") and str(state["lane"]).lower() != lane)
+                or not _dc_state_run_matches(state, run)
+                or _dc_state_step(state) != "dc_t0" or _dc_state_index(state) != index):
+            return "", "この確認は現在の保存状態と一致しません。最新のlane別確認を開いてください。"
+        return lane, ""
+    matches = []
+    current_dc_states = []
+    unreadable = []
+    for candidate in ("bcin", "bcout"):
+        state = _dc_lane_state(run, candidate)
+        if not state:
+            if _dc_lane_state_path(run, candidate).exists():
+                unreadable.append(candidate)
+            continue
+        if _dc_state_step(state) == "dc_t0":
+            current_dc_states.append(candidate)
+        if _dc_state_step(state) != "dc_t0" or _dc_state_index(state) != index:
+            continue
+        current_hold = _dc_state_hold(state)
+        current_id = str(current_hold.get("id") or "").strip()
+        if hold_id and current_id and current_id != str(hold_id):
+            continue
+        matches.append(candidate)
+    if len(matches) == 1:
+        return matches[0], ""
+    if len(matches) > 1:
+        return "", "対象laneを一意に確認できないため続行できません。lane別の最新確認を開いてください。"
+    if current_dc_states:
+        return "", "この確認は現在の保存状態と一致しません。最新のlane別確認を開いてください。"
+    if unreadable:
+        return "", "保存状態を読み取れないため続行できません。対象laneの状態を確認してください。"
+    return "", ""
+
+
+def _dc_state_run_matches(state: dict[str, Any], run: int) -> bool:
+    if state.get("run") is None:
+        return True
+    try:
+        return int(state["run"]) == int(run)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _dc_state_hold(state: dict[str, Any]) -> dict[str, Any]:
+    hold = state.get("hold")
+    return hold if isinstance(hold, dict) else {}
+
+
+def _dc_state_step(state: dict[str, Any]) -> Any:
+    return state.get("step") if "step" in state else _dc_state_hold(state).get("step")
+
+
+def _dc_state_index(state: dict[str, Any]) -> Any:
+    return state.get("index") if "index" in state else _dc_state_hold(state).get("index")
+
+
+def _dc_state_particle_suffix(state: dict[str, Any]) -> str | None:
+    """Use saved particle metadata; legacy absence follows particle_suffix's Pi default."""
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    raw = plan.get("calib_particle") or state.get("calib_particle")
+    if raw is not None and str(raw).strip().lower() not in ("kaon", "pion"):
+        return None
+    flags = [value for value in (state.get("kaon"), plan.get("kaon")) if value is not None]
+    if any(type(value) is not bool for value in flags) or len(set(flags)) > 1:
+        return None
+    suffix = particle_suffix(state)[1]
+    if raw is not None:
+        expected = "K" if str(raw).strip().lower() == "kaon" else "Pi"
+        if suffix != expected:
+            return None
+    if flags and suffix != ("K" if flags[0] else "Pi"):
+        return None
+    return suffix
+
+
+def dc_tdc_web_link_block(run: int, lane: str, opts=None) -> dict[str, Any] | None:
+    """Link the current, explicit DC T0 lane to its particle-specific TDC editor."""
+    lane = str(lane or "").lower()
+    state = _dc_lane_state(run, lane)
+    if (not state or _dc_state_step(state) != "dc_t0"
+            or (state.get("lane") and str(state["lane"]).lower() != lane)
+            or not _dc_state_run_matches(state, run)):
+        return None
+    suffix = _dc_state_particle_suffix(state)
+    if suffix is None:
+        return None
+    detector = "BLC1a" if lane == "bcin" else "BLC2a"
+    url = (f"http://localhost:8767/?run={int(run)}&mode=dc_tdc"
+           f"&particle={suffix}&lane={lane}&detector={detector}")
+    return {"type": "context", "elements": [{"type": "mrkdwn", "text": (
+        f"DC TDC手直し: <{url}|{detector}をWebで確認> · "
+        "PCで ~/calib.sh を起動してから開いてください"
+    )}]}
+
+
+def _dc_t0_guard(run: int, lane: str, *, hold=None, index=None) -> str:
+    """Validate a real dc_t0 gate before offering Continue; synthetic calls stay compatible."""
+    lane = str(lane or "").lower()
+    lanes = ("bcin", "bcout")
+    if lane not in lanes:
+        if any(_dc_lane_state_path(run, candidate).exists() for candidate in lanes):
+            return "停止情報のlaneを確認できません。対象を特定できる最新のlane別確認を開いてください。"
+        # Pure/synthetic message builders historically work without persisted state.
+        return ""
+    state_path = _dc_lane_state_path(run, lane)
+    state = _dc_lane_state(run, lane)
+    if state is None:
+        if state_path.exists():
+            return "保存状態を読み取れません。状態を修復してから続行してください。"
+        other = "bcout" if lane == "bcin" else "bcin"
+        other_state = _dc_lane_state(run, other)
+        if other_state and _dc_state_step(other_state) == "dc_t0":
+            return "保存状態のlaneが停止情報と異なります。対象laneの最新状態を確認してください。"
+        # Pure/synthetic message builders historically work without persisted state.
+        return ""
+    if state.get("lane") and str(state["lane"]).lower() != lane:
+        return "保存状態のlaneがファイル位置と一致しません。対象laneを確認してください。"
+    if not _dc_state_run_matches(state, run):
+        return "保存状態のrun番号が一致しません。対象runを確認してください。"
+    hold = hold if isinstance(hold, dict) else {}
+    if hold.get("lane") and str(hold["lane"]).lower() != lane:
+        return "停止情報のlaneと保存状態が一致しません。対象laneの状態を確認してください。"
+    hold_particle = str(hold.get("calib_particle") or hold.get("particle") or "").lower()
+    if hold_particle in ("k", "kaon") and particle_suffix(state)[1] != "K":
+        return "停止情報と保存状態の粒子設定が一致しません。最新のlane別確認を開いてください。"
+    if hold_particle in ("pi", "pion") and particle_suffix(state)[1] != "Pi":
+        return "停止情報と保存状態の粒子設定が一致しません。最新のlane別確認を開いてください。"
+    if hold.get("step") and hold.get("step") != "dc_t0":
+        return "停止情報がdc_t0ではありません。現在の段階を確認してください。"
+    state_step = _dc_state_step(state)
+    if state_step != "dc_t0":
+        return "保存状態がdc_t0ではありません。古い確認操作の可能性があるため続行できません。"
+    state_index = _dc_state_index(state)
+    expected_index = hold.get("index", index)
+    if expected_index is not None and state_index != expected_index:
+        return "停止情報と保存状態の段階番号が一致しません。状態を更新して確認してください。"
+    expected_hold = str(hold.get("id") or "").strip()
+    current_hold = state.get("hold") if isinstance(state.get("hold"), dict) else {}
+    current_hold_id = str(current_hold.get("id") or "").strip()
+    if expected_hold and current_hold_id and expected_hold != current_hold_id:
+        return "停止IDが現在の保存状態と一致しません。最新の確認を開いてください。"
+
+    suffix = _dc_state_particle_suffix(state)
+    if suffix is None:
+        return "保存状態の粒子設定を確認できません。粒子条件を確認してRefitしてください。"
+    chamber = "BLC1" if lane == "bcin" else "BLC2"
+    detector_tag = "BcIn" if lane == "bcin" else "BcOut"
+    root = (Path(config.OUTPUT_DIR) / "root" / f"run{int(run):05d}"
+            / f"run{int(run):05d}_{chamber}_TDC_{suffix}.root")
+    input_path = Path(config.DATA_DIR) / f"run{int(run):05d}_{detector_tag}.root"
+    try:
+        if not input_path.is_file():
+            raise OSError(f"missing decode input {input_path.name}")
+        if not root.is_file():
+            raise OSError(f"missing {root.name}")
+        from calibration.scripts import update_dctdc
+        rows = update_dctdc.make_dictdata(root, input_path=input_path)
+        if not rows:
+            raise ValueError("fit produced no DCTDC rows")
+    except Exception as error:
+        return (f"{chamber} TDC fit ROOTを検証できません（{type(error).__name__}: {error}）。"
+                "Webで設定を確認してRefitし、新しいQAを確認してください。")
+
+    try:
+        from . import dc_tdc_tuning
+        check = getattr(dc_tdc_tuning, "unapplied_settings", None)
+        if not callable(check):
+            raise RuntimeError("unapplied_settings is unavailable")
+        if check(int(run), suffix, lane):
+            return "Webで保存したTDC設定が現在のfit QAに未反映です。Refitで新しいQAを作成してから続行してください。"
+    except Exception as error:
+        return (f"WebのTDC設定がQAへ反映済みか確認できません（{type(error).__name__}）。"
+                "Refitして新しいQAを作成するまで続行できません。")
+    return ""
+
+
 def step_gate_action_blocks(
     run: int, step: str, index: int, hold_id: str = "", opts=None,
     *, lane: str = "",
@@ -1342,6 +1543,19 @@ def step_gate_action_blocks(
         })
     if step_s in ("hodo_hdprm", "hodo_t0"):
         blocks.append(mip_web_link_block(int(run), mode="t0" if step_s == "hodo_t0" else "hdprm"))
+    if step_s == "dc_t0":
+        dc_lane, resolve_error = _dc_t0_lane_for_gate(run, lane, int(index), hold_id)
+        if resolve_error:
+            blocks[1]["elements"].pop(0)
+            blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": resolve_error}]})
+        elif dc_lane:
+            blocked = _dc_t0_guard(run, dc_lane, index=int(index))
+            if blocked:
+                blocks[1]["elements"].pop(0)
+                blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": blocked}]})
+            link = dc_tdc_web_link_block(run, dc_lane, opts)
+            if link:
+                blocks.append(link)
     return blocks
 
 
@@ -1403,6 +1617,13 @@ def continue_block_reason(run: int, hold: dict[str, Any]) -> str:
         return "PHC の更新または幅評価が未完了です。設定を確認して Refit してください。"
     if "stale_input:" in reason:
         return "fit 未実行のため続行できません。Refit で decode から再実行してください。"
+    if hold.get("step") == "dc_t0":
+        blocked = _dc_t0_guard(
+            int(run), str(hold.get("lane") or ""), hold=hold,
+            index=hold.get("index"),
+        )
+        if blocked:
+            return blocked
     if "qa_delivery_failed:" not in reason:
         return ""
     missing = "今回の QA PDF の送信成功を確認できません。--manifest で再送するか Refit してください。"
@@ -1458,7 +1679,17 @@ def exit_check_action_blocks(
     hold_s = str(hold_id or "").strip()
     value = f"{run_s}:{hold_s}" if hold_s else run_s
     lane_label = f"[{lane}] " if lane else ""
+    hold_context = {"reason": reason, "step": step_s, "index": int(index),
+                    "lane": lane, "id": hold_s}
+    blocked_reason = continue_block_reason(int(run), hold_context)
+    extra_blocks = []
+    if step_s == "dc_t0" and lane in ("bcin", "bcout"):
+        link = dc_tdc_web_link_block(run, lane)
+        if link:
+            extra_blocks.append(link)
     detail = exit_check_detail(reason)
+    if blocked_reason:
+        detail += "\n" + blocked_reason
     if step_s == "d5_pass":
         detail += (
             "\nこの周回は要確認として記録したまま次の周回へ進めます。"
@@ -1472,21 +1703,21 @@ def exit_check_action_blocks(
                 gate_context(int(run), step_s, int(index), lane=lane)
                 + f"\n【要確認・停止中】\n{detail}"
                 + ("\n次へ進む操作はありません。原因を解決して『手直ししてやり直し』を選んでください。"
-                   if continue_block_reason(int(run), {"reason": reason}) else "")
+                   if blocked_reason else "")
             ),
         },
     }
     if "qa_delivery_failed:" in reason:
         resend = _resendable_qa(int(run), hold_s, reason, step_s)
         if not resend:
-            return [section]
+            return [section, *extra_blocks]
         exec_id, _manifest, _paths = resend
         scope = f"run{run_s} {lane or 'calib'} {stage_title(step_s)}"
         section["text"]["text"] += (
             "\n封印済みPDFだけを再送します。再decode・fit・パラメータ更新はしません。"
             "届いた後に、次へ進むか手直しする操作を別に表示します。"
         )
-        return [section, {
+        return [section, *extra_blocks, {
             "type": "actions",
             "block_id": f"calib_qa_resend_{run_s}_{int(index)}",
             "elements": [{
@@ -1539,7 +1770,7 @@ def exit_check_action_blocks(
         },
     ]
 
-    if continue_block_reason(int(run), {"reason": reason}):
+    if blocked_reason:
         blocks[1]["elements"].pop(0)
     if step_s in ("hodo_hdprm", "hodo_t0"):
         mode = "t0" if step_s == "hodo_t0" else "hdprm"
@@ -1547,6 +1778,7 @@ def exit_check_action_blocks(
             blocks.append(channel_review_context(int(run), mode))
         else:
             blocks.append(mip_web_link_block(int(run), mode=mode))
+    blocks.extend(extra_blocks)
     return blocks
 
 

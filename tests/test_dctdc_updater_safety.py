@@ -20,7 +20,7 @@ sys.path[:0] = [str(REPO / "calibration/scripts"), str(REPO)]
 import update_dctdc
 import update_param
 import run_dcprm
-from common.lib import config
+from common.lib import config, qa_session
 
 
 def candidate_values(count=4):
@@ -54,10 +54,45 @@ class DctdcSafetyTests(unittest.TestCase):
             f"{detector}\t{plane}\t{wire}\t999\t-0.8333333333\n"
             for detector in (101, 102, 103, 104) for plane in range(8) for wire in range(32)))
 
-    def write_fit(self, values=None):
+    def write_fit(self, values=None, input_token=None):
         values = candidate_values() if values is None else values
         with uproot.recreate(self.fit) as root:
             root["tree"] = values
+            if input_token is not None:
+                root["dc_tdc_input_token"] = input_token
+
+    def keep_candidate(self, kept=((1, 2),), raw_nonempty=False):
+        kept = set(kept)
+        values = {key: ak.to_list(value) if isinstance(value, ak.Array) else value
+                  for key, value in {**candidate_values(), **fit_metadata()}.items()}
+        values["tdc_fit_keep_existing"] = [[0] * 4 for _ in range(8)]
+        values["tdc_half_entries"] = [[160.] * 4 for _ in range(8)]
+        values["tdc_half_wire_bounds"] = [[0, 15, 16, 31, 0, 15, 16, 31] for _ in range(8)]
+        for plane, half in kept:
+            values["tdc_p0_val"][plane][half] = float("nan")
+            values["tdc_fit_keep_existing"][plane][half] = 1
+            values["tdc_fit_valid"][plane][half] = 0
+            values["tdc_fit_status"][plane][half] = -1
+            values["tdc_fit_covariance"][plane][half] = -1
+            values["tdc_fit_method"][plane][half] = "dc_tdc_no_entries_keep_existing"
+            values["tdc_half_entries"][plane][half] = 0.
+        with uproot.recreate(self.decode) as root:
+            for plane in range(8):
+                for side in ("a", "b"):
+                    counts = np.ones((32, 10))
+                    for half in range(4):
+                        if (plane, half) in kept and (half < 2) == (side == "a"):
+                            start = 0 if half % 2 == 0 else 16
+                            counts[start:start + 16] = 0
+                    if raw_nonempty and plane == 1 and side == "b":
+                        counts[0, 0] = 1
+                    root[f"BLC2{side}_CTDC_vs_HitPat_plane{plane}_K"] = (
+                        counts, np.arange(33) - .5, np.arange(11))
+        return {key: ak.Array(value) if isinstance(value, list) else value for key, value in values.items()}
+
+    def write_keep(self, values=None):
+        values = self.keep_candidate() if values is None else values
+        self.write_fit(values, input_token=qa_session.input_token(self.decode.resolve()))
 
     def command(self):
         source = (
@@ -214,6 +249,75 @@ class DctdcSafetyTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as stopped:
                 update_param.main()
         self.assertEqual(stopped.exception.code, 3)
+        self.assertFalse(self.target.exists())
+
+    def test_explicit_empty_half_retains_template_or_current_values_and_updates_496(self):
+        for existing in (False, True):
+            self.write_keep()
+            if existing:
+                self.target.write_text(self.template.read_text().replace("999", "1234"))
+            before = { "-".join(line.split()[:3]): line for line in
+                      (self.target if existing else self.template).read_text().splitlines()
+                      if line and not line.startswith("#") }
+            result = self.command()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("kept 16 existing keys", result.stdout)
+            after = {"-".join(line.split()[:3]): line for line in self.target.read_text().splitlines()
+                     if line and not line.startswith("#")}
+            for wire in range(16):
+                self.assertEqual(after[f"104-1-{wire}"], before[f"104-1-{wire}"])
+            self.assertEqual(float(after["104-1-16"].split()[3]), 104.)
+            data = update_dctdc.make_dictdata(str(self.fit), input_path=self.decode)
+            self.assertEqual(len(data), 496)
+            self.assertEqual(set(data.kept_keys), {f"104-1-{wire}" for wire in range(16)})
+
+    def test_forged_or_incomplete_keep_proof_is_rejected(self):
+        for branch, invalid in (("tdc_half_entries", 1.), ("tdc_fit_valid", 1),
+                                 ("tdc_fit_status", 0), ("tdc_fit_covariance", 3),
+                                 ("tdc_fit_method", "dc_tdc_bounded_erfc"), ("tdc_p0_val", 0.)):
+            values = self.keep_candidate()
+            rows = ak.to_list(values[branch])
+            rows[1][2] = invalid
+            values[branch] = ak.Array(rows)
+            self.write_keep(values)
+            with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, "unverified keep-existing"):
+                update_dctdc.make_dictdata(str(self.fit), input_path=self.decode)
+        for missing in ("tdc_half_entries", "tdc_half_wire_bounds", "tdc_fit_method"):
+            values = self.keep_candidate()
+            values.pop(missing)
+            self.write_keep(values)
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                update_dctdc.make_dictdata(str(self.fit), input_path=self.decode)
+        self.write_keep(self.keep_candidate(raw_nonempty=True))
+        with self.assertRaisesRegex(ValueError, "nonempty raw projection"):
+            update_dctdc.make_dictdata(str(self.fit), input_path=self.decode)
+        result = self.command()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertFalse(self.target.exists())
+
+    def test_kept_keys_must_exist_and_nonempty_failure_still_blocks_every_write(self):
+        self.write_keep()
+        text = "".join(line for line in self.template.read_text().splitlines(True)
+                       if not line.startswith("104\t1\t0\t"))
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.target.write_text(text)
+        result = self.command()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.target.read_text(), text)
+        values = self.keep_candidate()
+        rows = ak.to_list(values["tdc_p0_val"])
+        rows[2][0] = float("nan")
+        values["tdc_p0_val"] = ak.Array(rows)
+        self.write_keep(values)
+        result = self.command()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.target.read_text(), text)
+
+    def test_all_empty_is_check_without_new_target(self):
+        self.write_keep(self.keep_candidate(kept={(plane, half) for plane in range(8) for half in range(4)}))
+        result = self.command()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("no usable nonempty half", result.stdout + result.stderr)
         self.assertFalse(self.target.exists())
 
     def test_run_dcprm_attempts_available_pdf_before_failure_notice_on_fit_or_update_check(self):

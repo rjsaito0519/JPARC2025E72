@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(dc_tdc_fit_regression LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(ROOT REQUIRED COMPONENTS Core Hist MathCore RIO Minuit Graf Gpad Gui Tree)
+add_executable(dc_tdc_fit_probe probe.cpp ../../common/src/dcana.cpp)
+target_include_directories(dc_tdc_fit_probe PRIVATE ../../common/include)
+target_link_libraries(dc_tdc_fit_probe PRIVATE ROOT::Core ROOT::Hist ROOT::MathCore ROOT::RIO ROOT::Minuit ROOT::Graf ROOT::Gpad ROOT::Gui ROOT::Tree)

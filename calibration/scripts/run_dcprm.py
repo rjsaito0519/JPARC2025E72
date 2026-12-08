@@ -117,10 +117,29 @@ def fit_and_update(run, suffix, args, exe_name, ptype, mode):
     session = _dc_session(run, suffix, args, mode, root)
     runner.step(f"run{run:05d}: {exe_name} ({chamber(args)})")
     try:
-        runner.sh(f"{exe} {root} {suffix}")
+        command = f"{exe} {root} {suffix}"
+        if mode == "t0":
+            from common.lib import dc_tdc_tuning, calib_anomaly
+            from shlex import quote
+            try:
+                settings = dc_tdc_tuning.settings_path(run, suffix)
+            except (OSError, ValueError) as error:
+                reason = f"write_blocked:dctdc manual fit settings invalid: {error}"
+                calib_anomaly.remember_check_reason(run, reason)
+                runner.warn(reason)
+                raise SystemExit(runner.EXIT_CHECK)
+            if settings is not None:
+                command += " --fit-settings " + quote(str(settings))
+                qa_session.attach_params(session, [settings], role="fit_settings")
+        runner.sh(command)
         rc = runner.update_param(run, suffix, ptype, chamber_flag(args), debug=args.debug)
     except SystemExit as error:
         rc = error.code if isinstance(error.code, int) else runner.EXIT_FAIL
+        if mode == "t0" and rc == runner.EXIT_CHECK:
+            from common.lib import calib_anomaly
+            calib_anomaly.remember_check_reason(
+                run, "write_blocked:dctdc invalid half-plane fit or manual settings; inspect TDC QA",
+            )
         runner.warn(f"{exe_name} stage stopped with exit={rc}; attempting the available QA")
     return after_qa_slack(run, mode, args, rc, session=session)
 
