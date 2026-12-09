@@ -21,6 +21,8 @@ own Slack gates / PHC modal as usual.
 
 State ops: ./ops.py status|stop|… <run>  (or Slack /calib …).
 Prefer this over calib_session.py / calib_dispatch.py.
+Use --detach for background work: one e72-calib session, one named window per
+run/caliblist; logs and exit status remain after the job window closes.
 """
 import argparse
 import json
@@ -70,6 +72,8 @@ def parse_args():
         help="caliblist YAML (DEFAULT+RUN batch)",
     )
     p.add_argument("--list-entry", type=json.loads, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--detach", action="store_true",
+                   help="run in a named window of the shared e72-calib tmux session")
     p.add_argument("--init", action="store_true",
                    help="prepare Hodo.root for TDC windows; no session/chain")
     p.add_argument("--pion", action="store_true", help="calib window pion (default)")
@@ -757,6 +761,17 @@ def do_list(path, *, cli_local=False, cli_dry=False, cli_force=False):
 #_____________________________________________________________________________
 def main():
     a = parse_args()
+    if getattr(a, "detach", False):
+        from common.lib import calib_tmux
+        try:
+            receipt = calib_tmux.detach_calibration(a, sys.argv[1:], CALIB_SCRIPT)
+        except (OSError, ValueError, RuntimeError) as error:
+            runner.fail(str(error))
+        if receipt.get("dry_run"):
+            runner.info(f"[dry-run] tmux {receipt['session']}:{receipt['window']}; no process started")
+        else:
+            runner.info(f"tmux {receipt['session']}:{receipt['window']}; log: {receipt['log']}")
+        return
     if a.list is not None:
         if a.init:
             runner.fail("--list cannot be combined with --init")
