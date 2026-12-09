@@ -216,6 +216,67 @@ class ParentStatusTests(unittest.TestCase):
             status.refresh_review_colors(2977)
         api.assert_not_called()
 
+    def test_colored_dc_gates_refresh_missing_web_link_without_changing_hold(self):
+        for source in ("step_gate", "exit_check"):
+            with self.subTest(source=source):
+                hold = {"id": "dc-live", "source": source, "step": "dc_t0",
+                        "index": 0, "decision": None, "lane": "bcout",
+                        "reason": "write_blocked: refit required" if source == "exit_check" else "OK"}
+                opts = {"bcin": False}
+                self.lane("bcout", run=2977, status="held", step="dc_t0", index=0,
+                          opts=opts, plan={"calib_particle": "kaon"}, hold=hold)
+                key = f"{source}:0:dc_t0:bcout:dc-live"
+                self.thread(failures={key: {"text": "run02977 [bcout] DC TDC確認待ち",
+                                           "ts": "101.2", "color_layout": 2,
+                                           "blocks_sha": "old-without-web-link"}})
+                path = self.directory / "lanes/bcout/calib_dispatch_state.json"
+                before = path.read_bytes()
+                with mock.patch.object(status.calib_approval, "_dc_t0_guard", return_value=""), \
+                     mock.patch.object(slack_notify, "_api", return_value=(True, {}, "ok")) as api, \
+                     mock.patch.object(status.calib_approval, "step_gate_action_blocks",
+                                       wraps=status.calib_approval.step_gate_action_blocks) as builder:
+                    status.refresh_review_colors(2977)
+                    status.refresh_review_colors(2977)
+                api.assert_called_once()
+                payload = api.call_args.args[2]
+                rendered = json.dumps(payload)
+                self.assertIn("mode=dc_tdc&particle=K&lane=bcout&detector=BLC2a", rendered)
+                self.assertIn("Webで手直し", json.dumps(payload, ensure_ascii=False))
+                self.assertEqual(payload["ts"], "101.2")
+                self.assertEqual(path.read_bytes(), before)
+                if source == "step_gate":
+                    self.assertEqual(builder.call_args.kwargs["lane"], "bcout")
+                    self.assertEqual(builder.call_args.kwargs["opts"], opts)
+
+    def test_current_colored_gate_does_not_send_an_update(self):
+        hold = {"id": "live", "source": "step_gate", "step": "hodo_hdphc",
+                "index": 0, "decision": None, "lane": "hodo"}
+        self.lane("hodo", status="held", index=0, hold=hold)
+        key = "step_gate:0:hodo_hdphc:hodo:live"
+        text = "run02977 Hodo確認待ち"
+        blocks = status.calib_approval.step_gate_action_blocks(
+            2977, "hodo_hdphc", 0, "live", lane="hodo", opts={"hdphc_round": 3})
+        blocks[0]["text"]["text"] = text
+        self.thread(failures={key: slack_notify._failure_note(text, "101.2", blocks)})
+        with mock.patch.object(slack_notify, "_api") as api:
+            status.refresh_review_colors(2977)
+        api.assert_not_called()
+
+    def test_failed_link_update_is_retried_on_next_refresh(self):
+        hold = {"id": "live", "source": "step_gate", "step": "hodo_t0",
+                "index": 0, "decision": None, "lane": "hodo"}
+        self.lane("hodo", status="held", step="hodo_t0", index=0, hold=hold)
+        key = "step_gate:0:hodo_t0:hodo:live"
+        self.thread(failures={key: {"text": "run02977 T0確認待ち", "ts": "101.2",
+                                   "color_layout": 2, "blocks_sha": "old"}})
+        with mock.patch.object(slack_notify, "_api",
+                               side_effect=[(False, {}, "temporary failure"), (True, {}, "ok")]) as api:
+            status.refresh_review_colors(2977)
+            self.assertEqual(slack_notify.load_state(2977)["failures"][key]["blocks_sha"], "old")
+            status.refresh_review_colors(2977)
+            status.refresh_review_colors(2977)
+        self.assertEqual(api.call_count, 2)
+
     def test_old_channel_is_never_updated(self):
         self.lane('hodo'); self.thread(channel_id='OLD')
         with mock.patch.object(slack_notify,'_api') as api:

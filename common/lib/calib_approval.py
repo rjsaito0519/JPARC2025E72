@@ -1382,7 +1382,7 @@ def dc_tdc_web_link_block(run: int, lane: str, opts=None) -> dict[str, Any] | No
     url = (f"http://localhost:8767/?run={int(run)}&mode=dc_tdc"
            f"&particle={suffix}&lane={lane}&detector={detector}")
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": (
-        f"DC TDC手直し: <{url}|{detector}をWebで確認> · "
+        f"DCTDC（{'BcIn / BLC1' if lane == 'bcin' else 'BcOut / BLC2'}）: <{url}|Webで手直し> · "
         "PCで ~/calib.sh を起動してから開いてください"
     )}]}
 

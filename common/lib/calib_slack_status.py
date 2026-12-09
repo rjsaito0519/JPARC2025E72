@@ -296,7 +296,7 @@ def parent_layout(run, text):
 
 #_____________________________________________________________________________
 def refresh_review_colors(run, *, owner_check=None):
-    """Restyle only still-active holds, including gates from older workers."""
+    """Refresh changed review content for active holds, including older workers."""
     directory = Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}"
     for path in [directory / "calib_dispatch_state.json", *sorted(directory.glob("lanes/*/calib_dispatch_state.json"))]:
         if not path.is_file():
@@ -316,19 +316,29 @@ def refresh_review_colors(run, *, owner_check=None):
                 keys = [phc_range_gate.ask_slack_key(run)]
             for key in keys:
                 note = notes.get(key) or {}
-                if not note.get("ts") or note.get("color_layout") == 2:
+                if not note.get("ts"):
                     continue
                 if key.startswith("phc_range_ask"):
                     proposal = phc_range_gate.read_proposal(run) or {}
                     blocks = phc_range_gate.phc_range_action_blocks(run, proposal.get("proposals") or [])
                 elif source == "step_gate":
-                    blocks = calib_approval.step_gate_action_blocks(run, hold["step"], hold["index"], str(hold_id))
+                    lane = str(hold.get("lane") or
+                               (path.parent.name if path.parent.parent.name == "lanes" else ""))
+                    blocks = calib_approval.step_gate_action_blocks(
+                        run, hold["step"], hold["index"], str(hold_id),
+                        opts=state.get("opts"), lane=lane,
+                    )
                     blocks[0]["text"]["text"] = note.get("text") or blocks[0]["text"]["text"]
                 else:
                     blocks = calib_approval.exit_check_action_blocks(
                         run, hold["step"], hold["index"], str(hold_id),
                         lane=str(hold.get("lane") or ""), reason=str(hold.get("reason") or ""),
                     )
+                # Color migration alone does not capture newly added links or changed actions.
+                # Compare the rendered content and leave unchanged posts alone.
+                if (note.get("color_layout") == 2
+                        and note.get("blocks_sha") == slack_notify._blocks_signature(blocks)):
+                    continue
                 if owner_check is not None:
                     owner_check()
                 ok, message = slack_notify.update_failure_message(run, key, note["text"], blocks=blocks)
