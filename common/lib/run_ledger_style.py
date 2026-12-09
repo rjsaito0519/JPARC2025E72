@@ -29,7 +29,8 @@ def rules_for(sheet_id, headers, row_count=1000):
                           'format': {'backgroundColor': color(shade)}}})
     tag_cell = '$'+column_name(headers.index('タグ'))+'2'
     no_data = f'REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)データなし(\\s*;|$)")'
-    add(headers.index('run_key'), no_data, 'no_data',
+    unavailable = f'OR({no_data},REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)使用不可(\\s*;|$)"))'
+    add(headers.index('run_key'), unavailable, 'no_data',
         targets=[headers.index(header) for header in ('run_key', 'run番号', 'タイトル')])
     for header in STATUS_COLUMNS:
         column = headers.index(header)

@@ -766,6 +766,8 @@ class UsageAndStyleTests(unittest.TestCase):
         self.assertIn(f'TO_TEXT({tag_cell})', formula)
         self.assertIn(r'(^|;\s*)データなし(\s*;|$)', formula)
         self.assertIn('データなし', formula)
+        self.assertIn(r'(^|;\s*)使用不可(\s*;|$)', formula)
+        self.assertIn('OR(', formula)
         self.assertNotIn('2285', formula)
         rgb = rule['booleanRule']['format']['backgroundColor']
         expected_rgb = run_ledger_style.color('no_data')
