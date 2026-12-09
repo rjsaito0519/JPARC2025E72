@@ -2559,9 +2559,10 @@ def run_steps(cfg, dry_run, start_index, steps_hist, label):
                 phc_extra_review_round=phc_extra_review_round,
             )
             write_state(cfg["run"], running_payload)
-            if i == start_index:
-                sync_hodo_group_status(cfg["run"], running_payload, "running")
-                sync_run_ledger(cfg["run"], running_payload)
+            # A prior gate publishes held/stopped. Publish every new running
+            # stage so long decodes cannot leave that old state on the sheet.
+            sync_hodo_group_status(cfg["run"], running_payload, "running")
+            sync_run_ledger(cfg["run"], running_payload)
         if dry_run:
             print(f"[dry-run] {cmd}")
             rc = runner.EXIT_OK
