@@ -390,40 +390,61 @@ class App:
             return result
 
     def write(self, request):
+        # The shared GUI can confirm several halves of one lane together.
+        # Validate every native preview before saving any setting.
+        requests = request.get("requests", [request])
+        if not isinstance(requests, list) or not requests or len(requests) > 32:
+            raise ValueError("invalid DCTDC preview batch")
         with self.lock,locked_path(self.staging_path),locked_path(tuning.paths(self.run,self.particle)[0]):
-            key,detector,fingerprint=self.request_context(request)
-            if self.automatic(key).get("keep_existing"):
-                raise ValueError("hitなし・現行TDC値を保持します。設定変更は不要です")
-            state_path,state,gate=self.gate(detector)
+            checked = []
+            seen = set()
+            for item in requests:
+                key,detector,fingerprint=self.request_context(item)
+                if key in seen:
+                    raise ValueError("duplicate DCTDC channel")
+                seen.add(key)
+                if self.automatic(key).get("keep_existing"):
+                    raise ValueError("hitなし・現行TDC値を保持します。設定変更は不要です")
+                state_path,state,gate=self.gate(detector)
+                if checked and (state_path,state,gate) != checked[0][3:]:
+                    raise ValueError("DCTDC batch must belong to one current lane/gate")
+                checked.append((item,key,fingerprint,state_path,state,gate))
+            state_path,state,gate=checked[0][3:]
             with locked_path(self.base/"calib_dispatch_state.json"),locked_path(state_path):
-                _,latest_state,latest_gate=self.gate(detector)
-                if latest_state!=state or latest_gate!=gate:
-                    raise ValueError("gate changed")
-                if read(state_path)!=(state):
-                    raise ValueError("gate changed")
-                if request.get("hold_id")!=gate["id"]:
-                    raise ValueError("holdID changed")
                 doc=tuning.load(self.run,self.particle)
-                if request.get("revision")!=doc["revision"]:
-                    raise ValueError("設定が更新されました。再読込してください")
                 session=read(self.staging_path,{"receipts":{}})
-                receipt=session["receipts"].get(request.get("receipt"))
-                if not receipt or receipt["key"]!=key or receipt["fingerprint"]!=fingerprint or not receipt["result"].get("success") or receipt.get("gate")!=gate:
-                    raise ValueError("現在の入力で成功した再fit previewが必要です")
-                self.request_context(request)
-                _,input_path=self.input(detector)
-                resolved=input_path.resolve(strict=True)
-                input_stat=resolved.stat()
-                doc["rows"][histname(key,self.particle)]={**receipt,"hold_id":gate["id"],"lane":gate["lane"],
-                    "preview_token":request["receipt"],"input_path":str(resolved),
-                    "input_token":f"{resolved.name}:{input_stat.st_size}:{input_stat.st_mtime_ns}",
-                    "preview_binary":str(BINARY.resolve())}
+                prepared = {}
+                for item,key,fingerprint,_,_,_ in checked:
+                    detector,_,_=key_parts(key)
+                    _,latest_state,latest_gate=self.gate(detector)
+                    if latest_state!=state or latest_gate!=gate or read(state_path)!=state:
+                        raise ValueError("gate changed")
+                    if item.get("hold_id")!=gate["id"]:
+                        raise ValueError("holdID changed")
+                    if item.get("revision")!=doc["revision"]:
+                        raise ValueError("設定が更新されました。再読込してください")
+                    receipt=session["receipts"].get(item.get("receipt"))
+                    if (not receipt or receipt["key"]!=key
+                            or receipt["fingerprint"]!=fingerprint
+                            or not receipt["result"].get("success") or receipt.get("gate")!=gate):
+                        raise ValueError("現在の入力で成功した再fit previewが必要です")
+                    self.request_context(item)
+                    _,input_path=self.input(detector)
+                    resolved=input_path.resolve(strict=True)
+                    input_stat=resolved.stat()
+                    prepared[histname(key,self.particle)]={**receipt,"hold_id":gate["id"],"lane":gate["lane"],
+                        "preview_token":item["receipt"],"input_path":str(resolved),
+                        "input_token":f"{resolved.name}:{input_stat.st_size}:{input_stat.st_mtime_ns}",
+                        "preview_binary":str(BINARY.resolve())}
+                doc["rows"].update(prepared)
                 doc["revision"]+=1
                 tuning.save(self.run,self.particle,doc)
-                session["receipts"]={}
+                session["receipts"]={token:row for token,row in session["receipts"].items()
+                                     if row["key"] not in seen}
                 write_json(self.staging_path,session)
                 return {**self.state(),"saved":True,"hold_id":gate["id"],"save_only":gate["save_only"],
-                        "saved_key":key,"fingerprint":fingerprint,
+                        "saved_key":checked[-1][1],"saved_keys":[row[1] for row in checked],
+                        "fingerprint":checked[-1][2],
                         "message":"設定を保存しました。停止中のため明示的な再開操作が必要です" if gate["save_only"] else "設定を保存しました。明示的な再実行で新しいQAを作成し、承認を待ちます"}
 
     def retry(self, request):
@@ -453,7 +474,10 @@ class App:
                 row["retry_requested"]=True
                 doc["revision"]+=1
                 tuning.save(self.run,self.particle,doc)
-                write_json(self.staging_path,{"receipts":{}})
+                session=read(self.staging_path,{"receipts":{}})
+                session["receipts"]={token:entry for token,entry in session["receipts"].items()
+                                     if self.input(key_parts(entry["key"])[0])[0]!=gate["lane"]}
+                write_json(self.staging_path,session)
                 return {**self.state(),"queued":True,"message":message}
 
     def stage(self, request):

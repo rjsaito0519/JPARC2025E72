@@ -20,7 +20,15 @@ from calibration.mip_web import mip_web
 from common.lib import dc_tdc_tuning as tuning
 
 
+class NativeBackendPortal(mip_web.Portal):
+    """Keep native API regression coverage separate from the shared GUI contract."""
+    def resolve(self, query):
+        app = super().resolve(query)
+        return app.native if app.mode == "dc_tdc" else app
+
+
 class DcTdcWebTests(unittest.TestCase):
+    portal_class = NativeBackendPortal
     def setUp(self):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -56,7 +64,7 @@ class DcTdcWebTests(unittest.TestCase):
         output.mkdir(parents=True)
         self.result_root=output/"run00012_BLC1_TDC_K.root"
         self.make_result()
-        self.portal=mip_web.Portal(12,"K")
+        self.portal=self.portal_class(12,"K")
         self.query="?run=12&particle=K&mode=dc_tdc&detector=BLC1a&lane=bcin"
         self.app=self.portal.resolve({"run":["12"],"particle":["K"],"mode":["dc_tdc"],"detector":["BLC1a"],"lane":["bcin"]})
         self.server=ThreadingHTTPServer(("127.0.0.1",0),mip_web.handler(portal=self.portal))

@@ -1155,20 +1155,20 @@ class Portal:
         run = int(value)
         mode = query.get("mode", ["hdprm"])[0]
         if mode == "dc_tdc":
-            from calibration.dc_tdc_web.backend import App as DcTdcApp
+            from calibration.dc_tdc_web.gui import App as DcTdcApp
             lane=query.get("lane",[None])[0]
             detector=query.get("detector",["BLC2a" if lane=="bcout" else "BLC1a"])[0]
-            if detector not in ("BLC1a","BLC1b","BLC2a","BLC2b") or lane not in (None,"bcin","bcout"):
+            if detector not in ("BLC1","BLC1a","BLC1b","BLC2","BLC2a","BLC2b") or lane not in (None,"bcin","bcout"):
                 raise ValueError("invalid DC detector/lane")
             if lane and lane != ("bcin" if detector.startswith("BLC1") else "bcout"):
                 raise ValueError("DC detector/lane mismatch")
             particle=query.get("particle",[self.default_particle or "K"])[0]
             if particle not in ("K","Pi"):
                 raise ValueError("invalid DC particle")
-            key=(run,particle,mode,detector)
+            key=(run,particle,mode,detector[:4])
             with self.lock:
                 if key not in self.applications:
-                    app=DcTdcApp(run,particle)
+                    app=DcTdcApp(run,particle,detector)
                     app.default_detector=detector
                     app.preview_lock=self.preview_lock
                     self.applications[key]=app
@@ -1270,7 +1270,7 @@ def handler(app=None, t0_app=None, portal=None):
                 if urlparse(self.path).path == "/state":
                     self.send(app.state())
                 elif urlparse(self.path).path == "/":
-                    page_path = HERE.parent/"dc_tdc_web"/"dc_tdc_web.html" if app.mode == "dc_tdc" else HERE/"mip_web.html"
+                    page_path = HERE/"mip_web.html"
                     page = page_path.read_text().replace("__TOKEN__", app.token).replace("__RUN__", str(app.run)).replace("__PARTICLE__", app.particle).replace("__DETECTOR__", app.detector).replace("__QUANTITY__", app.quantity)
                     self.send(page.encode(), "text/html; charset=utf-8")
                 else:
@@ -1293,7 +1293,7 @@ def handler(app=None, t0_app=None, portal=None):
                 methods = {"/overview": app.overview, "/edit": app.edit, "/fit": app.fit,
                            "/curve": lambda req: app.fit(req, curve_only=True),
                            "/stage": app.stage, "/review": app.review, "/write": app.write}
-                if app.mode == "dc_tdc":
+                if app.mode == "dc_tdc" and hasattr(app, "retry"):
                     methods["/retry"] = app.retry
                 method = methods.get(urlparse(self.path).path)
                 if method is None:
