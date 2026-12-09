@@ -40,7 +40,7 @@ class HodoOutputRunTests(unittest.TestCase):
             if fallback.is_file():
                 root_config = str(fallback)
         if not root_config:
-            raise RuntimeError("root-config is required to test hodo_input.h")
+            raise unittest.SkipTest("compiled helper test requires ROOT/root-config; see tests/README.md")
         flags = subprocess.run(
             [root_config, "--cflags", "--libs"], check=True,
             capture_output=True, text=True,

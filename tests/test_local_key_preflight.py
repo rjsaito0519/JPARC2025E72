@@ -28,6 +28,10 @@ class LocalKeyPreflightTests(unittest.TestCase):
         latest.write_text(json.dumps({**common, "kind": "retry_failure", "reason": "new reason",
                                       "recorded_at_epoch": 104.0}))
         malformed.write_text(json.dumps({**common, "kind": "bad", "recorded_at_epoch": 102.0, "run": []}))
+        # A copied older record must not hide the newer recorded failure.
+        import os
+        os.utime(current, (2000., 2000.))
+        os.utime(latest, (1000., 1000.))
         state = {"worker_execution": {"run": 2263, "lane": "hodo", "execution_id": "exec-1"}}
         with patch.object(local_key_preflight.calib_recovery, "folder", return_value=self.base):
             result = local_key_preflight.failure_for_state(2263, state, since_epoch=100.0)

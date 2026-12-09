@@ -25,6 +25,10 @@ class BHTTotMedianTests(unittest.TestCase):
             patcher = patch.object(config, name, self.root / name)
             patcher.start()
             self.addCleanup(patcher.stop)
+        routing = patch.object(web.hodo_group, "resolve_representative_input",
+                               side_effect=lambda run, default: (default, None))
+        routing.start()
+        self.addCleanup(routing.stop)
         self.app = web.HodoApp(2270, "K", "BHT", "tot")
         self.app.fingerprint = lambda: "source-token"
         self.app.gate = lambda: (_ for _ in ()).throw(ValueError("no gate"))
@@ -75,6 +79,8 @@ class BHTTotMedianTests(unittest.TestCase):
         self.assertEqual([40., 60.], saved["range"])
         self.assertIn("bht-2-u-tot:K median fixed 40 60", fit_overrides.flat_hdprm_fit_path(2270).read_text())
         restored = web.HodoApp(2270, "K", "BHT", "tot")
+        # Reload the same isolated source identity; never fall back to real group data.
+        restored.fingerprint = self.app.fingerprint
         loaded = fit_overrides.load(2270)["fit"]["BHT"]["hdprm"]["bht-2-u-tot"]["tot_fit"]["K"]
         self.assertEqual("median", loaded["function"])
         self.assertEqual([40., 60.], loaded["range"])

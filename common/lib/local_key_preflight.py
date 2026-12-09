@@ -213,8 +213,6 @@ def failure_for_state(
             mtime = path.stat().st_mtime
         except OSError:
             continue
-        candidates.append((mtime, path))
-    for _, path in sorted(candidates, key=lambda item: item[0], reverse=True):
         try:
             import json
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -241,8 +239,10 @@ def failure_for_state(
             if not math.isfinite(cutoff) or recorded < cutoff:
                 continue
         data["failure_path"] = str(path)
-        return data
-    return None
+        candidates.append((recorded, mtime, str(path), data))
+    # Files can have equal/coarse mtimes or be copied after a newer failure.
+    # The attempt's recorded event time determines which failure is current.
+    return max(candidates, key=lambda item: item[:3])[3] if candidates else None
 
 
 def web_failure_message(failure: dict) -> str:

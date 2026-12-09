@@ -53,10 +53,14 @@ class DecodeInputChangesTests(unittest.TestCase):
         self.assertEqual(3,self.calls)
 
     def test_stable_inputs_only_decode_once(self):
-        with patch.object(decode_run.runner,'sh',side_effect=lambda *args,**kwargs:self.decode()) as shell:
+        ready = {"ok": True, "host": "unit-test", "socket": None,
+                 "identity_count": 1, "checked_at": None, "reason": "mocked ready key"}
+        with patch.object(decode_run.local_key_preflight, "probe", return_value=ready) as probe, \
+             patch.object(decode_run.runner,'sh',side_effect=lambda *args,**kwargs:self.decode()) as shell:
             self.assertEqual(0,decode_run.run_decode(self.runlist,local=True))
         self.assertEqual(1,self.calls)
         self.assertIn('--local',shell.call_args.args[0])
+        probe.assert_called_once()
 
     def d5_inputs(self):
         self.conf.write_text(

@@ -139,13 +139,18 @@ class SlackBotOwnershipLossTests(unittest.TestCase):
 
     def test_heartbeat_thread_exits_after_foreign_token(self):
         self.acquire_and_publish()
-        self.sbe.start_heartbeat_loop(interval_s=0.01)
+        created = []
+        real_thread = self.sbe.threading.Thread
+        def capture_thread(*args, **kwargs):
+            thread = real_thread(*args, **kwargs)
+            created.append(thread)
+            return thread
+        with mock.patch.object(self.sbe.threading, "Thread", side_effect=capture_thread):
+            self.sbe.start_heartbeat_loop(interval_s=0.01)
+        self.assertEqual(len(created), 1)
+        thread = created[0]
         self.replace_heartbeat_owner()
         self.assertTrue(self.sbe.ownership_lost_event().wait(1.0))
-        thread = next(
-            row for row in __import__("threading").enumerate()
-            if row.name == "calib-slack-bot-heartbeat"
-        )
         thread.join(timeout=1.0)
         self.assertFalse(thread.is_alive())
         with self.assertRaises(self.sbe.OwnershipLostError):
