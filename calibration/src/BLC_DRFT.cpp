@@ -67,6 +67,26 @@ TGraph* draw_drift_graph(TH1D* h, TCanvas* c, Int_t pad, Int_t plane, const char
     return ana_helper::make_drift_function(h, c, pad, plane, wire_range_suffix);
 }
 
+void draw_borrowed_drift(TH1D* empty, TGraph* borrowed, TCanvas* canvas,
+                         Int_t hist_pad, Int_t graph_pad,
+                         const char* target_half, const char* source_half)
+{
+    if (!borrowed || !canvas) return;
+    canvas->cd(hist_pad);
+    if (empty) empty->Draw();
+    TLatex label;
+    label.SetTextColor(kBlue + 2);
+    label.SetTextSize(0.045);
+    label.DrawLatexNDC(0.23, 0.83, Form("No hits: wire %s", target_half));
+    label.DrawLatexNDC(0.23, 0.71, Form("Copy drift map from wire %s", source_half));
+    label.DrawLatexNDC(0.23, 0.59, "(same detector and plane)");
+    canvas->cd(graph_pad);
+    borrowed->Draw("APC");
+    std::cout << "DRIFT borrowed half: " << borrowed->GetName()
+              << " wire " << target_half << " <- " << source_half
+              << " (no hits in target)" << std::endl;
+}
+
 // Legacy PDF layout per 2x2 page:
 //   [lo DriftTime hist] [lo DriftFunction]
 //   [hi DriftTime hist] [hi DriftFunction]
@@ -78,7 +98,6 @@ void make_halfwise_drift_page(TH1D* h_lo, TH1D* h_hi, TH1D* h_all,
 {
     const bool lo_ok  = (h_lo  && h_lo->GetEntries() > 0);
     const bool hi_ok  = (h_hi  && h_hi->GetEntries() > 0);
-    const bool all_ok = (h_all && h_all->GetEntries() > 0);
 
     TGraph* g_lo = nullptr;
     TGraph* g_hi = nullptr;
@@ -92,14 +111,12 @@ void make_halfwise_drift_page(TH1D* h_lo, TH1D* h_hi, TH1D* h_all,
         draw_drift_hist(h_lo, c, pad_lo_hist);
         g_lo = draw_drift_graph(h_lo, c, pad_lo_graph, plane, "-w0-15");
         g_hi = clone_drift_graph(g_lo, plane, "-w16-31");
+        draw_borrowed_drift(h_hi, g_hi, c, pad_hi_hist, pad_hi_graph, "16-31", "0-15");
     } else if (!lo_ok && hi_ok) {
         draw_drift_hist(h_hi, c, pad_hi_hist);
         g_hi = draw_drift_graph(h_hi, c, pad_hi_graph, plane, "-w16-31");
         g_lo = clone_drift_graph(g_hi, plane, "-w0-15");
-    } else if (all_ok) {
-        draw_drift_hist(h_all, c, pad_lo_hist);
-        g_lo = draw_drift_graph(h_all, c, pad_lo_graph, plane, "-w0-15");
-        g_hi = clone_drift_graph(g_lo, plane, "-w16-31");
+        draw_borrowed_drift(h_lo, g_lo, c, pad_lo_hist, pad_lo_graph, "0-15", "16-31");
     }
 
     if (!g_lo || !g_hi) {
@@ -215,12 +232,12 @@ Int_t analyze(TString path, TString particle, Bool_t debug){
         TH2D* h2b = h2_blcb_drift[i];
         auto* xax = h2a->GetXaxis();
 
-        Int_t bLo1  = xax->FindBin(-0.5);
-        Int_t bHi1  = xax->FindBin(15.5);
-        Int_t bLo2  = xax->FindBin(16.5);
-        Int_t bHi2  = xax->FindBin(31.5);
-        Int_t bLoAll = xax->FindBin(-0.5);
-        Int_t bHiAll = xax->FindBin(31.5);
+        Int_t bLo1  = xax->FindBin(0.0);
+        Int_t bHi1  = xax->FindBin(15.0);
+        Int_t bLo2  = xax->FindBin(16.0);
+        Int_t bHi2  = xax->FindBin(31.0);
+        Int_t bLoAll = xax->FindBin(0.0);
+        Int_t bHiAll = xax->FindBin(31.0);
 
         TH1D* h_a_lo = h2a->ProjectionY(Form("BLC%sa_Hit_DriftTime_plane%d_w0-15_%s", in_or_out.Data(), i, particle.Data()),
                                         bLo1, bHi1);

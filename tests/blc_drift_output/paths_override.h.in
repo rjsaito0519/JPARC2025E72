@@ -1,0 +1,10 @@
+#ifndef PATHS_EXAMPLE_H
+#define PATHS_EXAMPLE_H
+#include <TString.h>
+static const TString DATA_DIR = "@BLC_DRIFT_TEST_OUTPUT@/data";
+static const TString OUTPUT_DIR = "@BLC_DRIFT_TEST_OUTPUT@";
+static const TString SCRATCH_DIR = "@BLC_DRIFT_TEST_OUTPUT@/scratch";
+static const TString DECODE_DIR = "@BLC_DRIFT_TEST_OUTPUT@/decode";
+static const TString WORK_DIR = "@BLC_DRIFT_TEST_OUTPUT@/work";
+static const TString ANALYZER_DIR = "@BLC_DRIFT_TEST_OUTPUT@/analyzer";
+#endif
