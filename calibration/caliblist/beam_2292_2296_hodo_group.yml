@@ -1,6 +1,7 @@
-# Physics runs, kaon beam at 0.735 GeV/c; Hodo parameters are shared within this group.
-# Human TDC-window confirmation at representative run 02295 is required before calibration.
-# BcIn/BcOut/D5 are per-run except planned short-physics references: 2293->2292, 2294->2295.
+# Existing approved Hodo scope retained by user decision on 2026-12-11; no recalibration.
+# Runs2293 (Beam trigger) and2294 (KBeam trigger) are calibration data, not Physics.
+# Retain current DC/D5 references2293->2292 and2294->2295. New batches separate purposes.
+# Representative TDC-window run:2295; Hodo parameters remain shared in this legacy group.
 HODO_GROUP:
   runs: [2292, 2293, 2294, 2295, 2296]
   representative_run: 2295
