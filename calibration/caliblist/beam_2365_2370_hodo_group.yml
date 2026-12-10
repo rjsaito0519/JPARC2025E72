@@ -1,8 +1,9 @@
 # Prepare representative ROOT first; manually confirm TDC windows before calibration.
-# Run2366 is pending user review of the MPS source memo; do not include yet.
+# Run2366: MPS stopped acquisition; user accepted inclusion. Check ordinary QA.
 HODO_GROUP:
   runs:
   - 2365
+  - 2366
   - 2368
   - 2369
   - 2370
@@ -26,6 +27,7 @@ DEFAULT:
   hdphc_iter: 10
 RUN:
   2365: {}
+  2366: {}
   2368: {}
   2369: {}
   2370: {}
