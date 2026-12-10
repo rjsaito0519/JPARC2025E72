@@ -638,7 +638,7 @@ def is_physics(title):
 def is_plain_beam(title):
     if re.search(r'physics|through|study|scan|tune|tuning|junk|dummy|off|calibration|cosmic', title, re.I):
         return False
-    return bool(re.search(r'\bk?beam\s*(?:\([^)]*\)\s*)?(?:ps\s*=|[x×]\s*1)', title, re.I))
+    return bool(re.search(r'\bk?beam\s*(?:\([^)]*\)\s*)?(?:ps\s*=|[x×]\s*[1-9]\d*)', title, re.I))
 
 
 #_____________________________________________________________________________

@@ -710,6 +710,24 @@ class UsageAndStyleTests(unittest.TestCase):
                        [(1, 'KBeamx /KVCxHTOF-Mp2'), (2, 'Physics Run')]):
             self.assertEqual(set(), run_ledger.prephysics_runs(sources(titles)))
 
+    def test_integer_beam_prescales_before_physics_are_calibration(self):
+        titles = [(2293, '0.735 GeV/c Beam x80: BH2 4-10'),
+                  (2294, '0.735 GeV/c KBeam x10: BH2 4-10'),
+                  (2295, '0.735 GeV/c Physics Run : Beam x1/3000')]
+        sources = [{'ok': True, 'records': [
+            {'run': run, 'fields': {'title': title}} for run, title in titles]}]
+        candidates = run_ledger.prephysics_runs(sources)
+        self.assertEqual({2293, 2294}, candidates)
+        for run, title in titles[:2]:
+            with self.subTest(run=run):
+                self.assertEqual('較正', run_ledger.classify_usage(run, title, candidates)[0])
+        self.assertEqual('Physics', run_ledger.classify_usage(2295, titles[-1][1], candidates)[0])
+        for title in ('Beam x80', 'KBeam ×10', 'Beam x1/3000', 'Beam ps=80'):
+            self.assertTrue(run_ledger.is_plain_beam(title), title)
+        for title in ('Beam x0', 'Beam x80 junk', 'Beam x80 threshold scan',
+                      'Physics Run : Beam x80'):
+            self.assertFalse(run_ledger.is_plain_beam(title), title)
+
     def test_old_headers_upgrade_without_changing_personal_columns(self):
         old_headers = [header for header in HEADERS if header not in run_ledger.OPTIONAL_HEADERS]+['自由列']
         old_row = ['run00001' if header == 'run_key' else 'my memo' if header == 'メモ'
