@@ -136,13 +136,14 @@ MODES = {
 DEFAULTS = {
     "USER:": "param/USER/UserParam_e72_20260403",
     "TPCPRM:": "param/TPCPRM/e72/TPCParam_e72_example",
-    "TPCPOS:": "param/TPCPOS/TPCPositionCorrectionMap_e72_0",
-    "DCGEO:": "param/DCGEO/DCGeomParam_e72_example",
+    "TPCPOS:": "param/TPCPOS/TPCPositionCorrectionMap_e72_1",
+    "DCGEO:": "param/DCGEO/example/DCGeomParam_e72_example",
     "FLDMAP:": "param/FLDMAP/ShsFieldMap_20210526_Extrapolated_TPC0",
 }
 
 HSFLD_DEFAULTS = {
-    "HSFLDCALIB:": "1.020",
+    "HSFLDCALIB:": "1.0051",
+    "SHSMAPSCALE:": "1.0183",
     "HSFLDCALC:": "1.0",
     "HSFLDHALL:": "1.0",
 }
@@ -223,11 +224,37 @@ def era_conf_name(run_num: int) -> str:
     return "analyzer_e72_example3.conf"
 
 
-def find_run_specific(key: str, run_num: int):
-    """Return relative param/ path if a run-specific file exists."""
+def find_run_specific(key: str, run_num: int, mode_label: str = None):
+    """Return the run param already selected by a matching conf, if unique."""
     n = f"{run_num:05d}"
+    if key in ("TPCPRM:", "DCGEO:"):
+        conf_dir = config.PARAM_DIR / "conf" / SUB_DIR
+        patterns = []
+        if key == "DCGEO:" and mode_label:
+            patterns.append(f"analyzer_run{n}_dst_{mode_label}*.conf")
+        patterns.append(f"analyzer_run{n}_dst_tpchelix*.conf")
+        mode_names = sorted({path for pattern in patterns for path in conf_dir.glob(pattern)})
+        selected = {read_conf_map(path).get(key) for path in mode_names}
+        selected.discard(None)
+        existing = {value for value in selected if param_abs_path(value).is_file()}
+        if len(existing) == 1:
+            return next(iter(existing))
+        if len(existing) > 1:
+            return None
     candidates = []
     if key == "TPCPRM:":
+        prm_dir = config.PARAM_DIR / "TPCPRM" / SUB_DIR
+        versioned = list(prm_dir.glob(f"TPCParam_e72_run{n}_iter*"))
+        versioned = [path for path in versioned if path.is_file() and not path.name.endswith(".bak")]
+        if versioned:
+            def iter_number(path):
+                match = re.search(r"_iter(\d+)(?:_|$)", path.name)
+                return int(match.group(1)) if match else -1
+            latest_number = max(iter_number(path) for path in versioned)
+            latest = [path for path in versioned if iter_number(path) == latest_number]
+            if len(latest) == 1:
+                return f"param/TPCPRM/{SUB_DIR}/{latest[0].name}"
+            return None
         candidates = [
             f"param/TPCPRM/{SUB_DIR}/TPCParam_e72_run{n}",
             f"param/TPCPRM/TPCParam_e72_run{n}",
@@ -239,9 +266,16 @@ def find_run_specific(key: str, run_num: int):
             f"param/USER/UserParam_run{n}",
         ]
     elif key == "DCGEO:":
-        candidates = [
+        particle_specific = [
             f"param/DCGEO/{SUB_DIR}/DCGeomParam_run{n}_K",
             f"param/DCGEO/{SUB_DIR}/DCGeomParam_run{n}_Pi",
+        ]
+        existing_specific = [rel for rel in particle_specific if param_abs_path(rel).is_file()]
+        if len(existing_specific) == 1:
+            return existing_specific[0]
+        if len(existing_specific) > 1:
+            return None
+        candidates = [
             f"param/DCGEO/{SUB_DIR}/DCGeomParam_run{n}",
             f"param/DCGEO/DCGeomParam_run{n}",
         ]
@@ -280,13 +314,13 @@ def find_ref_conf(param_run: int, mode_label: str):
 
 def resolve_key_path(key: str, run_num: int, mode: dict, ref):
     # Tier 1: run-specific file for this run
-    own = find_run_specific(key, run_num)
+    own = find_run_specific(key, run_num, mode["mode_label"])
     if own is not None:
         return own
 
     # Tier 2: --ref
     if ref is not None:
-        ref_own = find_run_specific(key, ref)
+        ref_own = find_run_specific(key, ref, mode["mode_label"])
         if ref_own is not None:
             print(colored(
                 f"Warning: --ref {ref} using run-specific {key} {ref_own}",
@@ -326,7 +360,7 @@ def validate_dcgeo(dcgeo_rel: str) -> None:
 
 def validate_conf(conf_path: Path) -> None:
     cmap = read_conf_map(conf_path)
-    for key in ("HSFLDCALIB:", "HSFLDCALC:", "HSFLDHALL:"):
+    for key in ("HSFLDCALIB:", "SHSMAPSCALE:", "HSFLDCALC:", "HSFLDHALL:"):
         if key not in cmap:
             print(colored(f"Error: {key} missing in {conf_path}", "red"))
             sys.exit(1)
@@ -359,7 +393,7 @@ def resolve_conf_template(conf_dir: Path, name: str) -> Path:
     sys.exit(1)
 
 
-def ensure_dst_conf(run_num: int, mode: dict, ref) -> str:
+def ensure_dst_conf(run_num: int, mode: dict, ref, field_off: bool = False) -> str:
     conf_dir = config.PARAM_DIR / "conf"
     sub_conf = conf_dir / SUB_DIR
     sub_conf.mkdir(parents=True, exist_ok=True)
@@ -386,6 +420,8 @@ def ensure_dst_conf(run_num: int, mode: dict, ref) -> str:
             for k in HSFLD_DEFAULTS:
                 if k in ref_map:
                     hsfld[k] = ref_map[k]
+    if field_off:
+        hsfld["HSFLDHALL:"] = "0.0"
 
     out_lines = []
     seen_hsfld = set()
@@ -462,7 +498,7 @@ def batch_runlist_name(mode: dict, run_nums: list) -> str:
     return f"{prefix}_{run_nums[0]:05d}-{run_nums[-1]:05d}_{len(run_nums)}runs.yml"
 
 
-def setup_dst_run(run_num: int, mode: dict, ref):
+def setup_dst_run(run_num: int, mode: dict, ref, field_off: bool = False):
     run_tag = f"run{run_num:05d}"
     tag = mode["tag"]
 
@@ -484,7 +520,7 @@ def setup_dst_run(run_num: int, mode: dict, ref):
     symlink_path = config.DATA_DIR / root_name
     ensure_data_symlink(symlink_path, actual_root)
 
-    conf_rel = ensure_dst_conf(run_num, mode, ref)
+    conf_rel = ensure_dst_conf(run_num, mode, ref, field_off=field_off)
 
     run_info = {
         "run_num": run_num,
@@ -608,6 +644,7 @@ def main():
     group.add_argument("--pidsample", action="store_true", help="DstTpcDedxPidSamples (tag: PidSample)")
     group.add_argument("--tpchelixhtof", action="store_true", help="DstTPCHelixHTOF (tag: TPCHelixHTOF)")
     parser.add_argument("--ref", type=int, default=None, help="Borrow params from this run")
+    parser.add_argument("--field-off", action="store_true", help="Set HSFLDHALL: 0.0 in a newly created conf")
     parser.add_argument(
         "--migrate", action="store_true",
         help="Migrate standard flat dst_*.root to root/runNNNNN/runNNNNN_{TAG}.root",
@@ -653,7 +690,7 @@ def main():
     failed = []
 
     for run_num in run_nums:
-        result = setup_dst_run(run_num, mode, args.ref)
+        result = setup_dst_run(run_num, mode, args.ref, field_off=args.field_off)
         if result is None:
             failed.append(run_num)
             continue
