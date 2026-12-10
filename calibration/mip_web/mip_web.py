@@ -32,6 +32,7 @@ from common.lib import calib_lanes, channel_flags, config, fit_overrides, hodo_g
 from common.lib.calib_state_io import locked_path, write_json  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+GROUP_CONFIG_DIR = PROJECT / "calibration" / "caliblist"
 BINARY = PROJECT / "bin" / "BH2_MIP_PREVIEW"
 T0_BINARY = PROJECT / "bin" / "T0_OFFSET_PREVIEW"
 PLOTLY = files("plotly").joinpath("package_data", "plotly.min.js")
@@ -1057,14 +1058,34 @@ class Portal:
     def available(self):
         rows = []
         folder = Path(config.OUTPUT_DIR) / "root"
+        result_paths = tuple(folder.glob("run*/run*.root"))
+        groups = None
+
+        def input_for(run, default):
+            nonlocal groups
+            if groups is None:
+                groups = {}
+                for path in sorted(GROUP_CONFIG_DIR.glob("*.yml")):
+                    group = hodo_group.load_group(path)
+                    if group:
+                        groups.setdefault(group["representative_run"], []).append(group)
+            matches = groups.get(run, [])
+            if len(matches) > 1:
+                names = ", ".join(group["name"] for group in matches)
+                raise ValueError(f"run{run:05d} represents multiple Hodo groups: {names}")
+            if matches:
+                group = matches[0]
+                return hodo_group.input_path(group["name"], group["representative_run"]), group
+            return default, None
+
         pattern = re.compile(r"run(\d{5})_(BH2_HDPRM|T0_Offset)_(Pi|K)\.root")
-        for path in folder.glob("run*/run*.root"):
+        for path in result_paths:
             match = pattern.fullmatch(path.name)
             if not match or path.parent.name != "run"+match[1]:
                 continue
             run = int(match[1])
             default_root = Path(config.DATA_DIR) / f"run{run:05d}_Hodo.root"
-            input_root, group = hodo_group.resolve_representative_input(run, default_root)
+            input_root, group = input_for(run, default_root)
             if not input_root.is_file():
                 continue
             mode = "t0" if match[2] == "T0_Offset" else "hdprm"
@@ -1091,7 +1112,7 @@ class Portal:
                          "input_selection": hodo_selection.histogram_particle(run, match[3]),
                          "ready": readiness[0], "reason": readiness[1]})
         generic_pattern = re.compile(r"run(\d{5})_([A-Z0-9]+)_HDPRM_(Pi|K)\.root")
-        for path in folder.glob("run*/run*.root"):
+        for path in result_paths:
             match = generic_pattern.fullmatch(path.name)
             if not match or match[2] not in hodo_tuning.DETECTOR_QUANTITIES or match[2] == "BH2":
                 continue
@@ -1099,7 +1120,7 @@ class Portal:
             if path.parent.name != "run"+match[1]:
                 continue
             default_root = Path(config.DATA_DIR)/f"run{run:05d}_Hodo.root"
-            input_root, group = hodo_group.resolve_representative_input(run, default_root)
+            input_root, group = input_for(run, default_root)
             if not input_root.is_file():
                 continue
             quantity = hodo_tuning.DETECTOR_QUANTITIES[detector][0]
@@ -1115,7 +1136,7 @@ class Portal:
             row.setdefault("detector", "BH2")
             row.setdefault("quantity", "t0" if row["mode"] == "t0" else "mip")
             row.setdefault("target_label", "BH2 T0 offset" if row["mode"] == "t0" else "BH2 HDPRM")
-        for path in folder.glob("run*/run*_BLC[12]_TDC_*.root"):
+        for path in result_paths:
             match = re.fullmatch(r"run(\d{5})_BLC([12])_TDC_(Pi|K)\.root",path.name)
             if not match:
                 continue
@@ -1206,17 +1227,23 @@ class Portal:
 
 
 def handler(app=None, t0_app=None, portal=None):
+    plotly_bytes = PLOTLY.read_bytes()
+    plotly_version = hashlib.sha256(plotly_bytes).hexdigest()
+    plotly_etag = '"' + plotly_version + '"'
     applications = {"hdprm": app}
     if t0_app is not None:
         applications["t0"] = t0_app
     class Handler(BaseHTTPRequestHandler):
-        def send(self, payload, content_type="application/json", status=200):
+        def send(self, payload, content_type="application/json", status=200, *, cache_control="no-store", etag=None):
             body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
+            if etag is not None:
+                self.send_header("ETag", etag)
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(body)))
+            if status != 304:
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -1256,7 +1283,14 @@ def handler(app=None, t0_app=None, portal=None):
                     self.send((HERE / "calib_portal.html").read_bytes(), "text/html; charset=utf-8")
                     return
                 if path == "/plotly.min.js":
-                    self.send(PLOTLY.read_bytes(), "application/javascript")
+                    cache_control = ("private, max-age=31536000, immutable"
+                                     if query.get("v") == [plotly_version] else "no-cache")
+                    validators = [value.strip().removeprefix("W/")
+                                  for value in self.headers.get("If-None-Match", "").split(",")]
+                    unchanged = plotly_etag in validators or "*" in validators
+                    self.send(b"" if unchanged else plotly_bytes, "application/javascript",
+                              status=304 if unchanged else 200,
+                              cache_control=cache_control, etag=plotly_etag)
                     return
                 try:
                     app = self.application()
@@ -1271,7 +1305,7 @@ def handler(app=None, t0_app=None, portal=None):
                     self.send(app.state())
                 elif urlparse(self.path).path == "/":
                     page_path = HERE/"mip_web.html"
-                    page = page_path.read_text().replace("__TOKEN__", app.token).replace("__RUN__", str(app.run)).replace("__PARTICLE__", app.particle).replace("__DETECTOR__", app.detector).replace("__QUANTITY__", app.quantity)
+                    page = page_path.read_text().replace("__TOKEN__", app.token).replace("__RUN__", str(app.run)).replace("__PARTICLE__", app.particle).replace("__DETECTOR__", app.detector).replace("__QUANTITY__", app.quantity).replace("__PLOTLY_VERSION__", plotly_version)
                     self.send(page.encode(), "text/html; charset=utf-8")
                 else:
                     self.send({"error": "not found"}, status=404)

@@ -20,10 +20,15 @@ class PortalTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.folder = Path(self.directory.name)
-        for name in ("OUTPUT_DIR", "DATA_DIR", "WORK_DIR", "PARAM_DIR"):
+        for name in ("OUTPUT_DIR", "DATA_DIR", "WORK_DIR", "PARAM_DIR", "SCRATCH_DIR"):
             patcher = patch.object(web.config, name, self.folder/name)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.groups = self.folder / "groups"
+        self.groups.mkdir()
+        group_patch = patch.object(web, "GROUP_CONFIG_DIR", self.groups)
+        group_patch.start()
+        self.addCleanup(group_patch.stop)
         self.portal = web.Portal()
         for run in (12, 13):
             path = Path(web.config.DATA_DIR)/f"run{run:05d}_Hodo.root"
@@ -100,18 +105,66 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(before["gate"], after["gate"])
         self.assertEqual([12, 14], after["hodo_group_runs"])
 
+    def group(self, name="beam_group", representative=12, runs=(12, 14)):
+        path = self.groups / (name + ".yml")
+        path.write_text(json.dumps({"HODO_GROUP": {
+            "runs": list(runs), "representative_run": representative,
+            "calib_particle": "pion"}}))
+        root = web.hodo_group.input_path(name, representative)
+        root.parent.mkdir(parents=True, exist_ok=True)
+        root.touch()
+        return path, root
+
     def test_run_listing_identifies_group_and_individual_results(self):
-        root = Path(web.config.DATA_DIR)/"run00012_Hodo.root"
-        group = {"name": "beam_group", "runs": [12, 14], "representative_run": 12}
-
-        def resolve(run, default):
-            return (root, group) if run == 12 else (default, None)
-
-        with patch.object(web.hodo_group, "resolve_representative_input", side_effect=resolve):
-            rows = self.portal.available()
+        self.group()
+        rows = self.portal.available()
         for row in rows:
             self.assertEqual("beam_group" if row["run"] == 12 else None, row["hodo_group"])
             self.assertEqual([12, 14] if row["run"] == 12 else [], row["hodo_group_runs"])
+
+    def test_listing_reads_each_group_once_and_reloads_next_request(self):
+        path, _ = self.group()
+        with patch.object(web.hodo_group, "load_group", wraps=web.hodo_group.load_group) as load:
+            before = self.portal.available()
+            self.assertEqual(1, load.call_count)
+            data = json.loads(path.read_text())
+            data["HODO_GROUP"]["runs"] = [12, 15]
+            path.write_text(json.dumps(data))
+            after = self.portal.available()
+            self.assertEqual(2, load.call_count)
+        self.assertEqual([12, 14], next(row for row in before if row["run"] == 12)["hodo_group_runs"])
+        self.assertEqual([12, 15], next(row for row in after if row["run"] == 12)["hodo_group_runs"])
+
+    def test_group_input_missing_never_falls_back_to_individual_input(self):
+        _, root = self.group()
+        root.unlink()
+        self.assertEqual({13}, {row["run"] for row in self.portal.available()})
+
+    def test_duplicate_representative_and_invalid_config_remain_errors(self):
+        first, _ = self.group()
+        self.group("other_group")
+        with self.assertRaisesRegex(ValueError, "multiple Hodo groups"):
+            self.portal.available()
+        (self.groups / "other_group.yml").unlink()
+        first.write_text("HODO_GROUP: [")
+        with self.assertRaisesRegex(ValueError, "caliblist read failed"):
+            self.portal.available()
+
+    def test_dc_only_listing_does_not_require_hodo_configuration(self):
+        (self.groups / "invalid.yml").write_text("HODO_GROUP: [")
+        with patch.object(web.config, "OUTPUT_DIR", self.folder / "dc_only"):
+            self.assertEqual([], self.portal.available())
+            root = Path(web.config.OUTPUT_DIR) / "root/run00012/run00012_BLC1_TDC_K.root"
+            root.parent.mkdir(parents=True)
+            root.touch()
+            rows = self.portal.available()
+        self.assertEqual(1, len(rows))
+        self.assertEqual("dc_tdc", rows[0]["mode"])
+
+    def test_unused_duplicate_group_does_not_hide_other_results(self):
+        self.group("unused_first", 50, (50, 51))
+        self.group("unused_second", 50, (50, 52))
+        self.assertEqual({12, 13}, {row["run"] for row in self.portal.available()})
 
     def test_particle_ambiguity_requires_selection_without_a_session(self):
         self.fit(12, "K", "hdprm")
