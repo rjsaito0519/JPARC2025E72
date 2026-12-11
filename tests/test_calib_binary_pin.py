@@ -113,6 +113,18 @@ class CalibrationBinaryPinTests(unittest.TestCase):
         binding_root = self.output / "calib" / "binary_pins" / "bindings"
         self.assertEqual(list(binding_root.rglob("*.json")), [])
 
+    def test_elf_without_program_table_fails_without_binding(self):
+        ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
+        header = struct.pack(
+            "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, 64, 0, 64, 56, 0, 64, 1, 0,
+        )
+        section = b"\0" * 64
+        self.write_binary(ident + header + section)
+        with self.assertRaisesRegex(RuntimeError, "Missing or extended ELF table"):
+            self.pin()
+        binding_root = self.output / "calib" / "binary_pins" / "bindings"
+        self.assertEqual(list(binding_root.rglob("*.json")), [])
+
     def test_elf_segment_outside_file_fails_without_binding(self):
         ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
         header = struct.pack(
@@ -129,10 +141,11 @@ class CalibrationBinaryPinTests(unittest.TestCase):
     def test_elf_section_outside_file_fails_without_binding(self):
         ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
         header = struct.pack(
-            "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, 64, 0, 64, 56, 0, 64, 1, 0,
+            "<HHIQQQIHHHHHH", 2, 62, 1, 0, 64, 120, 0, 64, 56, 1, 64, 1, 0,
         )
-        section = struct.pack("<IIQQQQIIQQ", 0, 1, 0, 0, 128, 1, 0, 0, 1, 0)
-        self.write_binary(ident + header + section)
+        segment = b"\0" * 56
+        section = struct.pack("<IIQQQQIIQQ", 0, 1, 0, 0, 184, 1, 0, 0, 1, 0)
+        self.write_binary(ident + header + segment + section)
         with self.assertRaisesRegex(RuntimeError, "section exceeds file bounds"):
             self.pin()
         binding_root = self.output / "calib" / "binary_pins" / "bindings"

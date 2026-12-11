@@ -127,11 +127,12 @@ def _validate_executable_format(path: Path) -> None:
             if not ident:
                 raise RuntimeError(f"Calibration executable is empty: {path}")
             if ident.startswith(b"#!"):
-                if b"\n" not in ident and size > len(ident):
-                    stream.seek(0)
-                    first_line = stream.readline(4097)
-                    if len(first_line) > 4096 or b"\n" not in first_line:
-                        raise RuntimeError(f"Invalid executable script header: {path}")
+                stream.seek(0)
+                first_line = stream.readline(4097)
+                if (len(first_line) > 4096
+                        or (size > len(first_line) and b"\n" not in first_line)
+                        or not first_line[2:].strip()):
+                    raise RuntimeError(f"Invalid executable script header: {path}")
                 return
             if len(ident) != 16 or ident[:4] != b"\x7fELF":
                 raise RuntimeError(f"Calibration executable is not ELF or a shebang script: {path}")
@@ -156,9 +157,9 @@ def _validate_executable_format(path: Path) -> None:
                 expected_phentsize, expected_shentsize = 56, 64
             if elf_type not in (2, 3) or version != 1 or ehsize != header_size:
                 raise RuntimeError(f"Invalid ELF header fields: {path}")
-            if phnum == 0xffff or shnum == 0 or shstrndx == 0xffff:
-                raise RuntimeError(f"Extended ELF table numbering is unsupported: {path}")
-            if phnum and (phentsize != expected_phentsize or phoff + phentsize * phnum > size):
+            if phnum == 0 or phnum == 0xffff or shnum == 0 or shstrndx == 0xffff:
+                raise RuntimeError(f"Missing or extended ELF table numbering: {path}")
+            if phentsize != expected_phentsize or phoff + phentsize * phnum > size:
                 raise RuntimeError(f"Truncated ELF program-header table: {path}")
             if shnum and (shentsize != expected_shentsize or shoff + shentsize * shnum > size):
                 raise RuntimeError(f"Truncated ELF section-header table: {path}")
