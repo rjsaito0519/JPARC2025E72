@@ -1,0 +1,27 @@
+# A: rawdata/misc/comment.txt START/STOP; total acquisition 1:25:55.
+# run2373 STOP 10:07:45, run2374 START 10:07:55 (2025-11-16); no overlap.
+# User-confirmed representative windows; native bsub for this batch only.
+HODO_GROUP:
+  runs: [2372, 2373, 2374]
+  representative_run: 2373
+  calib_particle: kaon
+  hdphc_iter: 10
+DEFAULT:
+  calib_particle: kaon
+  beam_particle: kaon
+  momentum: 0.735
+  charge: -1
+  hodo: true
+  bcout: true
+  bcin: true
+  d5: true
+  local: false
+  force: false
+  auto: false
+  dry_run: false
+  max_iter: 10
+  hdphc_iter: 10
+RUN:
+  2372: {}
+  2373: {}
+  2374: {}
