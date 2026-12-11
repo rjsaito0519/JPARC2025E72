@@ -86,6 +86,8 @@ class AdaptivePhcTests(unittest.TestCase):
                 mock.patch.object(iterator, "run_hodo_ok", side_effect=fit), \
                 mock.patch.object(iterator.decode_run, "run_decode"), \
                 mock.patch.object(iterator.hodo_btof_monitor, "hodo_root", return_value=root_file), \
+                mock.patch.object(iterator.hodo_btof_monitor, "initial_candidate",
+                                  return_value=comparable_score(4.0, n_entries=1000)), \
                 mock.patch.object(iterator.hodo_btof_monitor, "score_btof", side_effect=scores), \
                 mock.patch.object(iterator.hodo_qa_pdf, "source_paths", return_value=[]):
             for index in range(1, 6):

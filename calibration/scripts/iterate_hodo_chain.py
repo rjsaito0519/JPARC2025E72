@@ -221,6 +221,18 @@ def run_t0_stage(a):
 
 
 #_____________________________________________________________________________
+def invalid_phc_score_reason(score, *, phase):
+    details = [str(score.get("message") or "TOF width unavailable")]
+    context = score.get("scoring_context") or {}
+    for detector in context.get("primary_detectors") or ["BHT"]:
+        metrics = (score.get("per_det", {}).get(detector, {}).get("global_tof") or {})
+        total, flow = metrics.get("n_total"), metrics.get("tof_flow")
+        if total and flow is not None:
+            details.append(f"{detector} TOF flow={flow / total:.2%}")
+    return f"phc_score_invalid: {phase}; " + "; ".join(details)
+
+
+#_____________________________________________________________________________
 def run_hdphc_one_round(a, round_i, *, clear_journal):
     global ACTIVE_STAGE
     ACTIVE_STAGE = f"hdphc_round_{round_i}"
@@ -228,6 +240,16 @@ def run_hdphc_one_round(a, round_i, *, clear_journal):
     if clear_journal:
         import os
         saved = hodo_hdphc_rounds.load_journal(a.run)
+        if (os.environ.get("E72_CALIB_STEP_RETRY") == "1"
+                and getattr(a, "only", None) == "hdphc" and saved
+                and saved[0]["round"] != 0
+                and (saved[0].get("scoring_context") or {}).get("version") == 3):
+            from common.lib import calib_anomaly
+            reason = ("phc_round_missing: initial round 0 snapshot is missing; "
+                      "refit cannot reconstruct the pre-update correction; recover the PHC series first")
+            calib_anomaly.remember_check_reason(a.run, reason)
+            runner.warn(reason)
+            sys.exit(runner.EXIT_CHECK)
         retry_initial = (os.environ.get("E72_CALIB_STEP_RETRY") == "1"
                          and getattr(a, "only", None) == "hdphc" and saved
                          and saved[0]["round"] == 0
@@ -239,6 +261,14 @@ def run_hdphc_one_round(a, round_i, *, clear_journal):
             hodo_hdphc_rounds.clear_rounds(a.run)
     journal = hodo_hdphc_rounds.load_journal(a.run)
     prior = [entry for entry in journal if int(entry["round"]) < round_i]
+    if prior and prior[0]["round"] == 0 and (
+            not prior[0].get("ok") or not hodo_hdphc_rounds.width_ok(prior[0].get("width"))):
+        from common.lib import calib_anomaly
+        reason = invalid_phc_score_reason(
+            prior[0], phase="initial reference is invalid; no PHC update performed")
+        calib_anomaly.remember_check_reason(a.run, reason)
+        runner.warn(reason)
+        sys.exit(runner.EXIT_CHECK)
     if hodo_hdphc_rounds.finish_requested(a.run, prior):
         runner.info(f"PHC iterations finished by user; round {round_i} skipped before best-round adoption")
         return runner.EXIT_SKIP
@@ -294,9 +324,16 @@ def run_hdphc_one_round(a, round_i, *, clear_journal):
             runner.warn(reason)
             sys.exit(runner.EXIT_CHECK)
         scoring_options["scoring_version"] = 3
-        if initial.get("ok") and initial.get("scoring_context", {}).get("version") == 3:
+        if initial.get("scoring_context", {}).get("version") == 3:
             hodo_hdphc_rounds.snapshot_round(a.run, 0, suffix, initial, input_path=hodo_path)
-            runner.info("PHC: saved initial correction for best-candidate comparison")
+            runner.info("PHC: saved initial correction before any update")
+        if not initial.get("ok") or not hodo_hdphc_rounds.width_ok(initial.get("width")):
+            from common.lib import calib_anomaly
+            reason = invalid_phc_score_reason(
+                initial, phase="initial TOF width unavailable before update; no PHC update performed")
+            calib_anomaly.remember_check_reason(a.run, reason)
+            runner.warn(reason)
+            sys.exit(runner.EXIT_CHECK)
     if scoring_options.get("scoring_version") == 3:
         scoring_options["parameter_files"] = hodo_btof_monitor.parameters_from_runlist(runlist)
         if prior:
@@ -358,7 +395,9 @@ def run_hdphc_one_round(a, round_i, *, clear_journal):
     )
     if not entry.get("ok") or not hodo_hdphc_rounds.width_ok(entry.get("width")):
         from common.lib import calib_anomaly
-        calib_anomaly.remember_check_reason(a.run, "phc_score_invalid: no finite TOF width after update")
+        reason = invalid_phc_score_reason(score, phase="no finite TOF width after update")
+        calib_anomaly.remember_check_reason(a.run, reason)
+        runner.warn(reason)
         sys.exit(runner.EXIT_CHECK)
     progress = hodo_hdphc_rounds.adaptive_progress(
         hodo_hdphc_rounds.load_journal(a.run),
