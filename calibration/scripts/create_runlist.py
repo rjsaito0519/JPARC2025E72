@@ -16,7 +16,7 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parent.parent.parent
 sys.path.append(str(project_root))
 
-from common.lib import calib_runlist, config, hodo_group
+from common.lib import calib_binary_pin, calib_runlist, config, hodo_group
 from common.lib.param import backup_file
 
 SCRATCH_RUNLIST_DIR = "scratch"
@@ -649,6 +649,7 @@ def seed_run_parameter(target: Path, template: Path):
 
 def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
     """Setup one run for hodo/bcin/bcout/d5/d5g4. Returns (yml, link, infos)."""
+    pinned_bin = calib_binary_pin.pin_executable(mode["bin"])
     SUB_DIR = config.SUB_DIR
     param_run = ref if ref is not None else run_num
     use_ref = ref is not None
@@ -821,7 +822,7 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
         all_runs_info.append({
             "run_num": run_num,
             "label": f"run{run_num:05d}_{label_suffix}_{mode_label}:",
-            "bin": mode["bin"],
+            "bin": pinned_bin,
             "conf": f"param/conf/{SUB_DIR}/{conf_target_file.name}",
             "data": f"rawdata/run{run_num:05d}.dat",
             "root": str(actual_root_abs),
