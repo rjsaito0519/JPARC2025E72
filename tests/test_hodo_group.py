@@ -171,8 +171,18 @@ class HodoGroupTests(unittest.TestCase):
     def test_group_stage_initializes_representative_before_referencing_members(self):
         calls = []
         group = dict(self.group, representative_run=2602)
-        with patch.object(chain.calib_runlist, "run_create_runlist",
-                          side_effect=lambda *args, **kwargs: calls.append(("create", args, kwargs))), \
+        runlist_dir = self.root / "isolated_runlists"
+        runlist_paths = {run: runlist_dir / f"hodo_run{run:05d}.yml" for run in self.group["runs"]}
+
+        def create_runlist(*args, **kwargs):
+            calls.append(("create", args, kwargs))
+            run = args[1]
+            path = runlist_paths[run]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"run: {run}\n", encoding="utf-8")
+
+        with patch.object(chain.calib_runlist, "run_create_runlist", side_effect=create_runlist), \
+             patch.object(chain.calib_runlist, "hodo_runlist_path", side_effect=lambda run: runlist_paths[run]), \
              patch.object(chain.decode_run, "run_decode",
                           side_effect=lambda runlist, **kwargs: calls.append(("decode", runlist, kwargs))), \
              patch.object(chain.hodo_btof_monitor, "hodo_root",
@@ -185,13 +195,14 @@ class HodoGroupTests(unittest.TestCase):
             )
         creates = [call for call in calls if call[0] == "create"]
         decodes = [call for call in calls if call[0] == "decode"]
+        self.assertTrue(all(path.is_file() for path in runlist_paths.values()))
         self.assertEqual(
             [(call[1][1], call[2]["ref"]) for call in creates],
             [(2602, None), (2601, 2602), (2603, 2602)],
         )
         self.assertEqual(len(decodes), 3)
         self.assertTrue(all(call[2]["local"] for call in decodes))
-        self.assertEqual(runlist, chain.calib_runlist.hodo_runlist_path(2602))
+        self.assertEqual(runlist, runlist_paths[2602])
         self.assertEqual(merge.call_args.args[0], group)
         self.assertEqual(
             merge.call_args.args[1],
