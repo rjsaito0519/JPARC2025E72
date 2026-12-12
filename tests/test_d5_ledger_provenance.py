@@ -69,7 +69,7 @@ class D5LedgerProvenanceTests(unittest.TestCase):
                                   "schema": 1, "input_token": "d5-current",
                                   "approved_raw_sha": geo_sha,
                                   "approved_raw_sha256": hashlib.sha256(self.geo.read_bytes()).hexdigest(),
-                                  "scopes": {"BcIn": {"row_count": 16, "sha256": "a" * 64},
+                                  "scopes": {"BcIn": {"row_count": 16, "sha256": "b" * 64},
                                              "BcOut": {"row_count": 16, "sha256": "b" * 64}}}}],
         }
         self.bs = {"status": "approved", "rc": 0, "kind": "bcin",
@@ -81,7 +81,8 @@ class D5LedgerProvenanceTests(unittest.TestCase):
         self.resi = self.make_manifest(
             "resi", "dc", "resi", "new", "2026-12-07T11:00:00Z",
             extra={"bcin": True, "fit_rc": 0, "dcgeo_scope": {
-                "chambers": {"BcIn": {"row_count": 16, "sha256": "b" * 64}}}},
+                "chambers": {"BcIn": {"row_count": 16, "sha256": "b" * 64},
+                              "BcOut": {"row_count": 16, "sha256": "b" * 64}}}},
             params=[full_geo], written=[full_geo])
         self.pos = self.make_manifest(
             "pos", "d5", "pos_review", "d5-current", "2026-12-07T12:00:00Z",
@@ -89,6 +90,7 @@ class D5LedgerProvenanceTests(unittest.TestCase):
         self.layer = self.make_manifest(
             "layer", "d5", "plane_resi_qa", "d5-current", "2026-12-07T12:00:01Z",
             extra={"d5_pass": 2}, params=[full_geo])
+        self.live_scope = copy.deepcopy(self.final["qa_manifests"][0]["dcgeo_scope_equivalence"]["scopes"])
         self.progress = [
             {"lane": "d5", "step": "d5_align", "stage": "bcin_resi[pass=1]",
              "rc": 0, "status": "done", "at": "2026-12-07T11:00:02Z"},
@@ -116,7 +118,8 @@ class D5LedgerProvenanceTests(unittest.TestCase):
         return {"run": 1, "exec_id": exec_id, "input_token": token, "started_at": at,
                 "finished_at": at, "meta": {"family": family, "mode": mode,
                                            "particle": "kaon", **(extra or {})},
-                "params": params or [], "params_written": written or [],
+                "params": [{**row, "role": row.get("role", "fit_input")} for row in (params or [])],
+                "params_written": [{**row, "role": row.get("role", "written")} for row in (written or [])],
                 "outputs": [{"name": pdf.name, "path": str(pdf),
                              "sha": qa_session.file_sha256(pdf)}]}
 
@@ -137,7 +140,9 @@ class D5LedgerProvenanceTests(unittest.TestCase):
 
     def derive(self):
         self.save()
-        return provenance.derive(1, self.snapshot, folder=self.folder, subject_builder=self.builder)
+        from common.lib import dcgeo_scope
+        with patch.object(dcgeo_scope, "snapshot", return_value=copy.deepcopy(self.live_scope)):
+            return provenance.derive(1, self.snapshot, folder=self.folder, subject_builder=self.builder)
 
     def record(self, group=None):
         proof = self.derive()
@@ -181,15 +186,105 @@ class D5LedgerProvenanceTests(unittest.TestCase):
             self.assertIn(text, row["Hodo"])
             self.assertFalse(row["較正状態"].startswith("較正完了"))
 
-    def test_historical_resi_failure_requires_later_successful_d5(self):
-        self.resi["meta"]["fit_rc"] = 1
-        self.progress[0].update(rc=1, status="stopped")
+    def test_not_converged_resi_requires_later_successful_d5(self):
+        self.resi["meta"]["fit_rc"] = 2
+        self.final["qa_manifests"][0].pop("dcgeo_scope_equivalence")
+        self.ds["approval"]["subject"] = self.final
+        self.ds["approval"]["subject_sha"] = approval.subject_sha(self.final)
+        self.resi["params"][0] = {**self.resi["params"][0], "sha": "1" * 16}
+        self.progress[0].update(rc=2, status="done")
         proof = self.derive()
         self.assertIsNotNone(proof)
-        self.assertEqual(1, proof["bcin_resi_fit_rc"])
-        self.assertEqual(1, self.resi["meta"]["fit_rc"])
+        self.assertEqual(2, proof["bcin_resi_fit_rc"])
+        self.assertEqual(2, self.resi["meta"]["fit_rc"])
         self.progress.pop()
         self.assertIsNone(self.derive())
+
+    def test_exact_written_d5_raw_is_stable_across_tpc_scope_proof_presence(self):
+        proof = self.final["qa_manifests"][0]["dcgeo_scope_equivalence"]
+        self.resi["params"][0] = {**self.resi["params"][0], "sha": "1" * 16}
+        self.resi["params_written"][0] = {
+            **self.resi["params_written"][0], "sha": proof["approved_raw_sha"]}
+        self.assertIsNotNone(self.derive())
+
+        self.final["qa_manifests"][0].pop("dcgeo_scope_equivalence")
+        self.ds["approval"]["subject"] = self.final
+        self.ds["approval"]["subject_sha"] = approval.subject_sha(self.final)
+        self.assertIsNotNone(self.derive())
+
+    def test_resi_output_offscope_raw_change_requires_both_bcl_scopes(self):
+        proof = self.final["qa_manifests"][0]["dcgeo_scope_equivalence"]
+        self.resi["params"][0] = {
+            **self.resi["params"][0], "sha": proof["approved_raw_sha"]}
+        self.resi["params_written"][0] = {
+            **self.resi["params_written"][0], "sha": "2" * 16}
+        self.assertIsNotNone(self.derive())
+
+        self.live_scope["BcOut"]["sha256"] = "f" * 64
+        self.assertIsNone(self.derive())
+        self.live_scope["BcOut"]["sha256"] = proof["scopes"]["BcOut"]["sha256"]
+
+        self.resi["params"][0] = {**self.resi["params"][0], "sha": "3" * 16}
+        self.assertIsNone(self.derive())
+
+    def test_present_invalid_written_pins_never_fall_back_to_input(self):
+        proof = self.final["qa_manifests"][0]["dcgeo_scope_equivalence"]
+        self.resi["params"][0] = {
+            **self.resi["params"][0], "sha": proof["approved_raw_sha"]}
+        for rows in (
+            [{**self.resi["params_written"][0], "sha": "invalid"}],
+            [self.resi["params_written"][0], self.resi["params_written"][0]],
+            [{**self.resi["params_written"][0], "name": "wrong-name"}],
+        ):
+            with self.subTest(rows=rows):
+                self.resi["params_written"] = rows
+                self.assertIsNone(self.derive())
+
+    def test_absent_written_field_keeps_legacy_exact_pin_path(self):
+        proof = self.final["qa_manifests"][0]["dcgeo_scope_equivalence"]
+        self.resi["params"][0] = {
+            **self.resi["params"][0], "sha": proof["approved_raw_sha"]}
+        self.resi.pop("params_written")
+        self.assertIsNotNone(self.derive())
+
+    def test_resi_progress_accepts_both_known_stage_names_only(self):
+        self.resi["meta"]["fit_rc"] = 2
+        self.progress[0].update(rc=2, status="running", stage="resi[pass=3]")
+        self.assertIsNotNone(self.derive())
+
+        self.progress[0]["stage"] = "resi_fit[pass=3]"
+        self.assertIsNone(self.derive())
+
+        self.progress[0].update(stage="resi[pass=3]", status="stopped")
+        self.assertIsNone(self.derive())
+
+        self.progress[0].update(stage="resi[pass=3]", status="running")
+        self.resi["meta"]["bcin"] = False
+        self.assertIsNone(self.derive())
+        self.resi["meta"]["bcin"] = True
+
+        self.progress[0]["at"] = "2026-12-07T12:00:01Z"
+        self.assertIsNone(self.derive())
+
+
+    def test_retained_failed_resi_requires_identical_pins_and_later_approved_d5(self):
+        self.resi["meta"]["fit_rc"] = 1
+        self.progress[0].update(rc=1, status="stopped")
+        self.assertIsNotNone(self.derive())
+
+        self.resi["params_written"][0] = {**self.resi["params_written"][0], "sha": "2" * 16}
+        self.assertIsNone(self.derive())
+
+        self.resi["params_written"][0] = copy.deepcopy(self.resi["params"][0])
+        self.ds["approval"]["via"] = "automatic"
+        self.assertIsNone(self.derive())
+
+    def test_failed_or_check_resi_fit_is_rejected_without_retained_failure_join(self):
+        for rc in (1, 3, 4):
+            with self.subTest(rc=rc):
+                self.resi["meta"]["fit_rc"] = rc
+                self.progress[0].update(rc=rc, status="done")
+                self.assertIsNone(self.derive())
 
     def test_changed_initial_parameters_plan_or_particle_refuse(self):
         for change in [

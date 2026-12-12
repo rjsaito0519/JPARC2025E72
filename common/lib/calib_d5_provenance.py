@@ -164,7 +164,7 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
         _require(resi.get("run") == run and meta.get("family") == "dc"
                  and meta.get("mode") == "resi" and meta.get("bcin") is True
                  and meta.get("particle") == final["particle"]
-                 and meta.get("fit_rc") in (0, 1))
+                 and meta.get("fit_rc") in (0, 1, 2))
         _require(resi.get("input_token") == current["decodes"][0]["token"]
                  == resi_row.get("input_token"))
         declared = (meta.get("dcgeo_scope") or {}).get("chambers", {}).get("BcIn")
@@ -192,16 +192,63 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
         else:
             approved_geo_sha = str(geo["sha"])
             embedded_sha = ""
-        def pinned_geo_sha(manifest):
-            pins = [row.get("sha") for row in manifest.get("params") or []
-                    if row.get("name") == geo["name"]]
-            if len(pins) != 1:
-                return False
-            pin = str(pins[0] or "")
-            if len(pin) not in (16, 64):
+        def manifest_geo_pin(manifest, field):
+            entries = [row for row in manifest.get(field) or []
+                       if isinstance(row, dict) and row.get("name") == geo["name"]]
+            if len(entries) != 1:
+                return None
+            entry = entries[0]
+            pin = str(entry.get("sha") or "")
+            expected_role = "fit_input" if field == "params" else "written"
+            if (entry.get("path") != geo["path"] or entry.get("role") != expected_role
+                    or len(pin) not in (16, 64)
+                    or not re.fullmatch(r"[0-9a-f]+", pin)):
+                return None
+            return pin
+
+        def approved_geo_pin(pin):
+            if not pin:
                 return False
             return embedded_sha.startswith(pin) if embedded_sha else pin == approved_geo_sha
-        _require(pinned_geo_sha(resi) and pinned_geo_sha(pos))
+
+        def pinned_geo_sha(manifest):
+            return approved_geo_pin(manifest_geo_pin(manifest, "params"))
+
+        resi_input = manifest_geo_pin(resi, "params")
+        resi_output = manifest_geo_pin(resi, "params_written")
+        if proof:
+            # Scope equivalence is permitted only for the D5 ROOT whose embedded
+            # geometry and token were independently pinned above. Both BLC scope
+            # snapshots must also agree between the resi output and D5 approval.
+            proof_scopes = proof.get("scopes") or {}
+            declared_scopes = (meta.get("dcgeo_scope") or {}).get("chambers") or {}
+            from . import dcgeo_scope
+            current_scopes = dcgeo_scope.snapshot(geo["path"])
+            scoped_successor = (
+                proof.get("input_token") == pos.get("input_token")
+                and set(proof_scopes) == {"BcIn", "BcOut"}
+                and proof_scopes == declared_scopes
+                and proof_scopes == {key: current_scopes[key] for key in ("BcIn", "BcOut")}
+            )
+            input_matches = bool(resi_input)
+            output_matches = (approved_geo_pin(resi_output)
+                              or bool(approved_geo_pin(resi_input)
+                                      and scoped_successor and resi_output))
+        else:
+            input_matches = bool(resi_input)
+            output_matches = approved_geo_pin(resi_output)
+
+        retained_failed_fit = meta.get("fit_rc") == 1
+        if retained_failed_fit:
+            # A failed resi is traceable only when the writer recorded the same
+            # well-formed input and output pin, proving that the parameter stayed put.
+            _require("params_written" in resi and resi_input and resi_output
+                     and resi_input == resi_output)
+        if "params_written" not in resi:
+            # Only genuinely old manifests without the field may use exact input
+            # pinning as their output evidence; malformed/present fields fail closed.
+            output_matches = (meta.get("fit_rc") == 0 and approved_geo_pin(resi_input))
+        _require(input_matches and output_matches and pinned_geo_sha(pos))
         # A final layer book was generated with the same D5 input and geometry.
         # It is provenance evidence, not an extra independently human-approved QA.
         layers = []
@@ -221,9 +268,11 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
         progress = [json.loads(line) for line in pp.read_text().splitlines() if line.strip()]
         records = [row for row in progress if row.get("lane") == "d5"
                    and row.get("step") == "d5_align"]
+        allowed_join_statuses = ("stopped",) if retained_failed_fit else ("running", "done")
         joins = [row for row in records
-                 if re.fullmatch(r"bcin_resi\[pass=\d+\]", str(row.get("stage")))
+                 if re.fullmatch(r"(?:bcin_resi|resi)\[pass=\d+\]", str(row.get("stage")))
                  and row.get("rc") == meta["fit_rc"]
+                 and row.get("status") in allowed_join_statuses
                  and _time(resi["finished_at"]) <= _time(row["at"]) < _time(pos["finished_at"])]
         successes = [row for row in records
                      if row.get("stage") == f"pos[pass={pos['meta']['d5_pass']}]"
