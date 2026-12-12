@@ -1,0 +1,18 @@
+import unittest
+
+from common.lib.google_sheets_ledger import HEADERS
+from common.lib.run_ledger_style import rules_for
+
+
+class RunLedgerStyleTests(unittest.TestCase):
+    def test_reference_version_mismatch_is_highlighted(self):
+        formulas = [
+            value.get("userEnteredValue", "")
+            for rule in rules_for(1, HEADERS)
+            for value in rule.get("booleanRule", {}).get("condition", {}).get("values", [])
+        ]
+        self.assertTrue(any("参照値の版不一致・要確認" in formula for formula in formulas))
+
+
+if __name__ == "__main__":
+    unittest.main()
