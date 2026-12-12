@@ -7,7 +7,7 @@ GROUP_COLUMNS = ('Hodoグループ',)
 PALETTE = {
     'red': (252, 220, 220), 'blue': (219, 234, 254), 'yellow': (255, 239, 190),
     'green': (215, 239, 216), 'gray': (238, 238, 238),
-    'no_data': (217, 217, 217), 'quality_review': (220, 225, 235),
+    'no_data': (217, 217, 217), 'quality_review': (244, 212, 220),
     'physics': (230, 221, 248), 'calibration': (206, 239, 236), 'white': (255, 255, 255),
 }
 
