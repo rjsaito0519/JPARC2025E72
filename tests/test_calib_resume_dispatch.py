@@ -252,40 +252,66 @@ class CalibResumeDispatchTests(unittest.TestCase):
             parent_path = root / "calib_session.yml"
             lane_path.parent.mkdir(parents=True)
             for parent_auto in (True, False):
-                lane_steps = ["dc_t0", "dc_drift"]
-                lane_text = (
-                    "run: 1\n"
-                    "calib_particle: kaon\n"
-                    f"auto: {str(not parent_auto).lower()}\n"
-                    "steps: [dc_t0, dc_drift]\n"
-                    "force: false\n"
-                    "local: true\n"
-                    "max_iter: 10\n"
-                )
-                parent_text = (
-                    "run: 1\n"
-                    "calib_particle: kaon\n"
-                    f"auto: {str(parent_auto).lower()}\n"
-                    "steps: [hodo_hdprm, dc_t0, d5_pass]\n"
-                    "force: false\n"
-                    "local: true\n"
-                    "max_iter: 10\n"
-                )
-                lane_path.write_text(lane_text)
-                parent_path.write_text(parent_text)
-                _, lane_cfg = dispatch.load_config(lane_path)
-                _, parent_cfg = dispatch.load_config(parent_path)
-                with self.subTest(parent_auto=parent_auto):
-                    with (
-                        patch.object(dispatch, "lane_session_path", return_value=lane_path),
-                        patch.object(dispatch.cs, "session_path", return_value=parent_path),
-                    ):
-                        resumed = dispatch.cfg_for_lane_resume(parent_cfg, "bcout")
-                self.assertEqual(resumed["auto"], parent_auto)
-                self.assertEqual(resumed["steps"], lane_steps)
-                for key in ("force", "kaon", "local", "max_iter"):
-                    self.assertEqual(resumed[key], lane_cfg[key])
-                self.assertEqual(dispatch.plan_of(resumed), dispatch.plan_of(lane_cfg))
+                for parent_local in (True, False):
+                    for lane_local in (True, False):
+                        lane_steps = ["dc_t0", "dc_drift"]
+                        lane_text = (
+                            "run: 1\n"
+                            "calib_particle: kaon\n"
+                            f"auto: {str(not parent_auto).lower()}\n"
+                            "steps: [dc_t0, dc_drift]\n"
+                            "force: false\n"
+                            f"local: {str(lane_local).lower()}\n"
+                            "max_iter: 10\n"
+                        )
+                        parent_text = (
+                            "run: 1\n"
+                            "calib_particle: kaon\n"
+                            f"auto: {str(parent_auto).lower()}\n"
+                            "steps: [hodo_hdprm, dc_t0, d5_pass]\n"
+                            "force: false\n"
+                            f"local: {str(parent_local).lower()}\n"
+                            "max_iter: 10\n"
+                        )
+                        lane_path.write_text(lane_text)
+                        parent_path.write_text(parent_text)
+                        _, lane_cfg = dispatch.load_config(lane_path)
+                        _, parent_cfg = dispatch.load_config(parent_path)
+                        with self.subTest(
+                            parent_auto=parent_auto,
+                            parent_local=parent_local,
+                            lane_local=lane_local,
+                        ):
+                            with (
+                                patch.object(dispatch, "lane_session_path", return_value=lane_path),
+                                patch.object(dispatch.cs, "session_path", return_value=parent_path),
+                            ):
+                                resumed = dispatch.cfg_for_lane_resume(parent_cfg, "bcout")
+                        self.assertEqual(resumed["auto"], parent_auto)
+                        self.assertEqual(resumed["local"], parent_local)
+                        self.assertEqual(resumed["steps"], lane_steps)
+                        for key in ("force", "kaon", "max_iter"):
+                            self.assertEqual(resumed[key], lane_cfg[key])
+                        command = dispatch.step_cmd(
+                            "hodo_hdphc", {"hdphc_round": 1}, resumed, False,
+                        )
+                        self.assertEqual(command.endswith("--local"), parent_local)
+                        expected_plan = dispatch.plan_of(lane_cfg)
+                        expected_plan["local"] = parent_local
+                        self.assertEqual(dispatch.plan_of(resumed), expected_plan)
+
+    def test_resume_plan_allows_local_transport_change(self):
+        saved_cfg = dict(self.cfg, local=False)
+        current_cfg = dict(self.cfg, local=True)
+        state = {"plan": dispatch.plan_of(saved_cfg)}
+        dispatch.require_resume_plan(current_cfg, state)
+
+    def test_resume_plan_still_rejects_changed_calibration_steps(self):
+        saved_cfg = dict(self.cfg, local=False)
+        current_cfg = dict(self.cfg, local=True, steps=["hodo_t0"])
+        state = {"plan": dispatch.plan_of(saved_cfg)}
+        with self.assertRaises(SystemExit):
+            dispatch.require_resume_plan(current_cfg, state)
 
     def test_lane_worker_resume_uses_resume_command_and_saved_session(self):
         with tempfile.TemporaryDirectory() as directory:

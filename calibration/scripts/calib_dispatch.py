@@ -958,8 +958,12 @@ def require_resume_plan(cfg, st):
             f"run{cfg['run']:05d}: state has no plan fingerprint; "
             f"use start (not resume)"
         )
-    if isinstance(saved, dict) and "local" not in saved:
-        saved = {**saved, "local": False}
+    saved = dict(saved)
+    if "local" not in saved:
+        saved["local"] = False
+    # Local versus LSF is an operational transport choice. A native resume
+    # may change it without changing the saved calibration work plan.
+    saved["local"] = bool(current.get("local"))
     if plans_match(saved, current):
         return
     bits = []
@@ -971,8 +975,6 @@ def require_resume_plan(cfg, st):
         )
     if saved.get("force") != current.get("force"):
         bits.append(f"force {saved.get('force')!r} -> {current.get('force')!r}")
-    if saved.get("local") != current.get("local"):
-        bits.append(f"local {saved.get('local')!r} -> {current.get('local')!r}")
     if saved.get("max_iter") != current.get("max_iter"):
         bits.append(f"max_iter {saved.get('max_iter')!r} -> {current.get('max_iter')!r}")
     saved_steps = [e.get("name") for e in (saved.get("steps") or [])]
@@ -2898,12 +2900,12 @@ def lane_session_path(run, lane):
 
 #_____________________________________________________________________________
 def cfg_for_lane_resume(cfg, lane):
-    """Use the lane plan while inheriting the current session's auto mode.
+    """Use the lane plan while inheriting current operational session modes.
 
     Lane steps and physics settings must match the saved worker plan. The
-    session-level auto mode is operational and is intentionally not part of
-    that plan fingerprint, so a resumed worker must use the current parent
-    session's value rather than a stale value copied into lane/session.yml.
+    session-level auto and local modes are operational and intentionally do
+    not constrain that plan, so a resumed worker uses the current parent
+    session's values rather than stale copies in lane/session.yml.
     """
     lane = str(lane or "").strip()
     if not lane:
@@ -2917,6 +2919,7 @@ def cfg_for_lane_resume(cfg, lane):
     if parent_path.is_file():
         _, parent_cfg = load_config(parent_path)
     lane_cfg["auto"] = bool(parent_cfg.get("auto", lane_cfg.get("auto", False)))
+    lane_cfg["local"] = bool(parent_cfg.get("local", lane_cfg.get("local", False)))
     return lane_cfg
 
 
