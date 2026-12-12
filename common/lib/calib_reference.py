@@ -141,6 +141,7 @@ def _configuration_paths(document):
             "DCGEO": f"DCGeomParam_run{source:05d}_{suffix}",
         }.items()
     }
+    target_user = Path(config.PARAM_DIR) / "USER" / config.SUB_DIR / f"UserParam_run{run:05d}"
     source_matrix = Path(config.PARAM_DIR) / "TM" / config.SUB_DIR / f"D5TransferMatrix_run{source:05d}"
     target_matrix = source_matrix.with_name(f"D5TransferMatrix_run{run:05d}")
     required.update(path.resolve() for path in (*expected.values(), source_matrix, target_matrix))
@@ -155,9 +156,9 @@ def _configuration_paths(document):
         if lane == "d5" and params.get("D5MTX", Path("/missing")).resolve() != target_matrix.resolve():
             raise ValueError("reference D5 configuration changed")
         required.update([runlist.resolve(), conf.resolve()])
-        if "USER" not in params:
-            raise ValueError("reference configuration lacks UserParam")
-        required.add(params["USER"].resolve())
+        if params.get("USER", Path("/missing")).resolve() != target_user.resolve():
+            raise ValueError("reference configuration does not preserve the target UserParam")
+        required.add(target_user.resolve())
     return required
 
 
@@ -183,6 +184,9 @@ def prepare(run):
         artifacts = [_artifact(parameter) for parameter in expected.values()]
         source_matrix = Path(config.PARAM_DIR) / "TM" / config.SUB_DIR / f"D5TransferMatrix_run{source:05d}"
         target_matrix = source_matrix.with_name(f"D5TransferMatrix_run{run:05d}")
+        target_user = Path(config.PARAM_DIR) / "USER" / config.SUB_DIR / f"UserParam_run{run:05d}"
+        if not target_user.is_file():
+            raise ValueError(f"target UserParam is missing: {target_user}")
         # Never silently replace an existing independently tuned matrix.
         matrix_bytes = source_matrix.read_bytes()
         if target_matrix.exists() and target_matrix.read_bytes() != matrix_bytes:
@@ -206,6 +210,8 @@ def prepare(run):
                 raise ValueError(f"{lane} fell back to non-reference parameters")
             if lane == "d5" and parameters.get("D5MTX", Path("/missing")).resolve() != target_matrix.resolve():
                 raise ValueError("D5 conf does not use the verified target matrix")
+            if parameters.get("USER", Path("/missing")).resolve() != target_user.resolve():
+                raise ValueError(f"{lane} conf does not preserve the target UserParam")
             artifacts.extend([_artifact(runlist), _artifact(conf)])
             artifacts.extend(_artifact(parameters[key]) for key in ("USER",) if key in parameters)
         if target_matrix.read_bytes() != matrix_bytes:

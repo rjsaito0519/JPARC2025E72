@@ -671,11 +671,7 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
 
     def resolve_param_rel_path(p_key, suffix_head):
         p_info = PARAM_DEFS[p_key]
-        run_for_file = (
-            run_num
-            if p_key == "D5MTX:" or (mode_key in ("bcin", "bcout") and p_key == "USER:")
-            else param_run
-        )
+        run_for_file = run_num if p_key in ("D5MTX:", "USER:") else param_run
         filename = f"{p_info['prefix']}{run_for_file:05d}"
         if p_key not in NOSUFFIX_KEYS:
             filename += f"_{suffix_head}"

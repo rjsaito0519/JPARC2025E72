@@ -82,6 +82,14 @@ class CalibrationReferenceTests(unittest.TestCase):
         self.assertEqual(self.source_paths[3].read_bytes(), target.read_bytes())
         self.assertFalse(list((config.OUTPUT_DIR/"calib/run02209/lanes").glob("*")))
 
+    def test_reference_requires_target_userparam_for_every_lane(self):
+        def wrong_user(flag, run, suffix, **opts):
+            conf = self.create(flag, run, suffix, **opts)
+            conf.write_text(conf.read_text().replace(str(self.user), "/unapproved/source/UserParam"))
+        with self.assertRaisesRegex(ValueError, "target UserParam"):
+            self.prepare(wrong_user)
+        self.assertEqual("planned", json.loads(ref.record_path(2209).read_text())["status"])
+
     def test_unapproved_source_cannot_generate_reference_configs(self):
         path = config.OUTPUT_DIR/"calib/run02208/lanes/bcin/calib_dispatch_state.json"
         state = json.loads(path.read_text())
