@@ -120,6 +120,14 @@ def steps_for_args(a, *, hdphc_iter, max_iter):
         steps = add_hodo_group_config(
             steps, getattr(a, "hodo_group_config", None),
         )
+        patience = int(getattr(a, "hdphc_patience", 3))
+        steps = [
+            {"hodo": {"hdphc_patience": patience}}
+            if step == "hodo" else
+            {"hodo": {**(step.get("hodo") or {}), "hdphc_patience": patience}}
+            if isinstance(step, dict) and "hodo" in step else step
+            for step in steps
+        ]
     if a.list_entry is not None and a.auto:
         steps = [
             {"hodo": {"hdphc_iter": hdphc_iter}} if step == "hodo" else step

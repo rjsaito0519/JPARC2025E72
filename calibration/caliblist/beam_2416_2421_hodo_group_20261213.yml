@@ -14,12 +14,13 @@ DEFAULT:
   bcout: true
   bcin: true
   d5: true
-  local: true
+  local: false
   force: false
   auto: false
   dry_run: false
   max_iter: 10
   hdphc_iter: 10
+  hdphc_patience: 2
 RUN:
   2416:
   2417:

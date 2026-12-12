@@ -159,10 +159,13 @@ def normalize_run_opts(raw: dict[str, Any]) -> dict[str, Any]:
     particle = opts.get("calib_particle", opts.get("particle", "pion"))
     max_iter = int(opts.get("max_iter", 10))
     hdphc_iter = int(opts.get("hdphc_iter", 10))
+    hdphc_patience = int(opts.get("hdphc_patience", 3))
     if max_iter < 1 or max_iter > 100:
         raise ValueError(f"max_iter must be in [1, 100], got {max_iter}")
     if hdphc_iter < 1:
         raise ValueError(f"hdphc_iter must be >= 1, got {hdphc_iter}")
+    if hdphc_patience < 1 or hdphc_patience > 100:
+        raise ValueError(f"hdphc_patience must be in [1, 100], got {hdphc_patience}")
     out = {
         "calib_particle": particle,
         "hodo": hodo,
@@ -177,6 +180,7 @@ def normalize_run_opts(raw: dict[str, Any]) -> dict[str, Any]:
         ),
         "max_iter": max_iter,
         "hdphc_iter": hdphc_iter,
+        "hdphc_patience": hdphc_patience,
         "write_table": _as_bool(opts.get("write_table"), default=False),
     }
     if opts.get("hodo_group_config") is not None:
