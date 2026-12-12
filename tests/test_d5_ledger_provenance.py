@@ -372,6 +372,41 @@ class D5LedgerProvenanceTests(unittest.TestCase):
         self.assertIn("実行中", row["較正状態"])
         self.assertFalse(row["較正状態"].startswith("較正完了"))
 
+    def test_active_coordinator_old_bcin_warning_is_only_a_duplicate_heading(self):
+        self.coordinator()
+        self.snapshot["parent"].update(status="running", process_complete=False, rc=1)
+        self.snapshot["lanes"]["hodo"] = {
+            "status": "running", "approval": "未承認", "missing": [], "label": "実行中"}
+        original = copy.deepcopy(self.snapshot)
+        row = run_ledger.sheet_row(self.record())
+        self.assertIn("実行中", row["較正状態"])
+        self.assertNotIn("承認対象差分", row["較正状態"])
+        self.assertFalse(row["較正状態"].startswith("較正完了"))
+        self.assertEqual(original, self.snapshot)
+        # The native approval check and its raw evidence are unchanged.
+        self.assertEqual(["qa_input:dc:reso:bcin"], self.snapshot["parent"]["missing"])
+        self.assertEqual("未承認", self.snapshot["parent"]["approval"])
+
+    def test_active_coordinator_other_warnings_and_changed_pins_remain(self):
+        self.coordinator()
+        self.snapshot["parent"].update(status="running", process_complete=False)
+        original = copy.deepcopy(self.snapshot)
+        for mutation in (
+            lambda: self.snapshot["parent"]["missing"].append("qa_sealed:hodo:t0"),
+            lambda: self.snapshot["parent"]["parameters"][0].update(sha="changed"),
+            lambda: self.snapshot["parent"].update(unverified=[0]),
+            lambda: self.snapshot["parent"].update(error="worker failed"),
+            lambda: self.snapshot["parent"].update(parameters=[]),
+            lambda: self.snapshot["lanes"]["hodo"].update(missing=["decode:Hodo"]),
+        ):
+            self.snapshot = copy.deepcopy(original)
+            self.snapshot["lanes"]["hodo"] = {
+                "status": "running", "approval": "未承認", "missing": [], "label": "実行中"}
+            mutation()
+            with self.subTest(mutation=mutation):
+                view = provenance.display_view(self.snapshot, self.derive())
+                self.assertIn("承認対象差分", view["label"])
+
     def test_nonhuman_initial_approval_and_unverified_d5_refuse(self):
         self.bs["approval"]["via"] = "auto"
         self.assertIsNone(self.derive())

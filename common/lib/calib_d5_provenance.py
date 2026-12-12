@@ -328,6 +328,22 @@ def display_view(snapshot, evidence):
     row["missing"] = []
     states = list(view["lanes"].values())
     parent = view.get("parent") or {}
+    # An active coordinator may repeat the old BcIn QA mismatch after D5
+    # has been approved. Suppress only that duplicate heading, with exact
+    # current DC parameter pins; preserve all raw approval/missing fields.
+    pins = evidence.get("parameters") or []
+    observed = {p.get("key"): p for p in parent.get("parameters") or []}
+    parent_bcin_duplicate = (
+        parent.get("status") in ("running", "pending", "queued")
+        and parent.get("approval") == "未承認"
+        and parent.get("missing") == ["qa_input:dc:reso:bcin"]
+        and not parent.get("error") and not parent.get("unverified")
+        and {p.get("key") for p in pins} == {"DCTDC", "DCDRFT", "DCGEO"}
+        and all(not observed.get(p["key"], {}).get("missing")
+                and p.get("path") and p.get("sha")
+                and all(observed.get(p["key"], {}).get(k) == p[k]
+                        for k in ("path", "sha")) for p in pins)
+    )
     if parent.get("status") in ("running", "pending", "queued", "held", "stopped", "failed", "error", "unknown"):
         states.append(parent)
     complete_scope = {"bcin", "bcout", "d5"} <= set(view["lanes"])
@@ -349,7 +365,8 @@ def display_view(snapshot, evidence):
             labels.append("保留/停止あり")
         if any(s.get("status") in ("awaiting_final_approval", "finished") for s in states):
             labels.append("処理完了・最終確認待ち")
-        if any(s is not row and ("要確認" in s.get("approval", "") or s.get("missing")
+        if any(s is not row and ("要確認" in s.get("approval", "")
+                                or (s.get("missing") and not (s is parent and parent_bcin_duplicate))
                                 or s.get("unverified") or s.get("error")
                                 or s.get("status") == "unknown") for s in states):
             labels.append("承認対象差分あり")
