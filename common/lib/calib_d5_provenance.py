@@ -98,6 +98,15 @@ def _unchanged_initial_scope(saved, current):
     _require(a == b)
 
 
+def _successor_subject_sha(subject, approved_geo_sha):
+    """Stable identity for BcIn under the verified D5 BLC scope."""
+    value = copy.deepcopy(subject)
+    rows = [row for row in value.get("params", []) if row.get("key") == "DCGEO"]
+    _require(len(rows) == 1)
+    rows[0]["sha"] = approved_geo_sha
+    return calib_approval.subject_sha(value)
+
+
 def _sealed(manifest, run, particle):
     _require(manifest.get("outputs")
              and all(row.get("sha") for row in manifest["outputs"]))
@@ -138,7 +147,7 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                  and calib_approval.subject_sha(final) == d5["version"])
         _require(current == builder(run, bs) and final == builder(run, ds))
         _require(calib_approval.subject_sha(da["subject"]) == da["subject_sha"]
-                 == calib_approval.subject_sha(final))
+                 and calib_approval.approval_subject_matches(da, final))
         _require(not final.get("missing") and not final.get("unverified")
                  and not final.get("open_channel_flags") and final.get("families") == ["d5"])
         _require(current.get("particle") == final.get("particle")
@@ -158,8 +167,6 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                  and meta.get("fit_rc") in (0, 1))
         _require(resi.get("input_token") == current["decodes"][0]["token"]
                  == resi_row.get("input_token"))
-        _require(any(row.get("name") == geo["name"] and row.get("sha") == geo["sha"]
-                     for row in resi.get("params_written") or []))
         declared = (meta.get("dcgeo_scope") or {}).get("chambers", {}).get("BcIn")
         scope = _param(current, "DCGEO")["scope"]
         _require(declared == {"row_count": scope["row_count"], "sha256": scope["sha256"]})
@@ -176,8 +183,25 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                  and pos["meta"].get("particle") == final["particle"]
                  and pos.get("input_token") == final_rows[0]["input_token"])
         _require(approved_at < _time(resi["finished_at"]) <= _time(pos["finished_at"]) < final_at)
-        _require(any(row.get("name") == geo["name"] and row.get("sha") == geo["sha"]
-                     for row in pos.get("params") or []))
+        proof = final_rows[0].get("dcgeo_scope_equivalence") or {}
+        if proof:
+            approved_geo_sha = str(proof.get("approved_raw_sha") or "")
+            embedded_sha = str(proof.get("approved_raw_sha256") or "")
+            _require(proof.get("schema") == 1 and len(approved_geo_sha) in (16, 64)
+                     and len(embedded_sha) == 64 and embedded_sha.startswith(approved_geo_sha))
+        else:
+            approved_geo_sha = str(geo["sha"])
+            embedded_sha = ""
+        def pinned_geo_sha(manifest):
+            pins = [row.get("sha") for row in manifest.get("params") or []
+                    if row.get("name") == geo["name"]]
+            if len(pins) != 1:
+                return False
+            pin = str(pins[0] or "")
+            if len(pin) not in (16, 64):
+                return False
+            return embedded_sha.startswith(pin) if embedded_sha else pin == approved_geo_sha
+        _require(pinned_geo_sha(resi) and pinned_geo_sha(pos))
         # A final layer book was generated with the same D5 input and geometry.
         # It is provenance evidence, not an extra independently human-approved QA.
         layers = []
@@ -190,8 +214,7 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                     and man.get("input_token") == pos["input_token"]
                     and _time(pos["finished_at"]) <= _time(man["started_at"])
                     <= _time(man["finished_at"]) < final_at
-                    and any(row.get("name") == geo["name"] and row.get("sha") == geo["sha"]
-                            for row in man.get("params") or [])):
+                    and pinned_geo_sha(man)):
                 _sealed(man, run, final["particle"])
                 layers.append(man)
         _require(len(layers) == 1)
@@ -229,10 +252,12 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
             "initial_bcin_approval_sha": ba["subject_sha"], "initial_bcin_approved_at": ba["at"],
             "d5_approval_sha": da["subject_sha"], "d5_approved_at": da["at"],
             "current_bcin_subject_sha": bcin["version"],
+            "current_bcin_successor_scope_sha": _successor_subject_sha(current, approved_geo_sha),
             "current_bcin_decode_token": resi["input_token"],
             "bcin_resi_exec_id": resi["exec_id"], "bcin_resi_fit_rc": meta["fit_rc"],
             "d5_pos_exec_id": pos["exec_id"], "d5_layer_exec_id": layers[0]["exec_id"],
-            "parameters": [_param(current, "DCTDC"), _param(current, "DCDRFT"), geo],
+            "parameters": [_param(current, "DCTDC"), _param(current, "DCDRFT"),
+                           {**geo, "sha": approved_geo_sha}],
             "independent_current_bcin_approval": False, "manifest_pins": manifest_pins,
         }
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

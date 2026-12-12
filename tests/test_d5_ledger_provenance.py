@@ -1,5 +1,6 @@
 """D5 downstream ledger provenance; all artifacts live in temporary fixtures."""
 import copy
+import hashlib
 import json
 import socket
 import subprocess
@@ -63,7 +64,13 @@ class D5LedgerProvenanceTests(unittest.TestCase):
             "params": [full_geo], "missing": [], "unverified": [], "open_channel_flags": [],
             "qa_manifests": [{"family": "d5", "mode": "pos_review",
                               "manifest": "pos.json", "input_token": "d5-current",
-                              "required": True, "final": True, "checks_ok": True}],
+                              "required": True, "final": True, "checks_ok": True,
+                              "dcgeo_scope_equivalence": {
+                                  "schema": 1, "input_token": "d5-current",
+                                  "approved_raw_sha": geo_sha,
+                                  "approved_raw_sha256": hashlib.sha256(self.geo.read_bytes()).hexdigest(),
+                                  "scopes": {"BcIn": {"row_count": 16, "sha256": "a" * 64},
+                                             "BcOut": {"row_count": 16, "sha256": "b" * 64}}}}],
         }
         self.bs = {"status": "approved", "rc": 0, "kind": "bcin",
                    "approval": {"subject": self.old, "subject_sha": approval.subject_sha(self.old),

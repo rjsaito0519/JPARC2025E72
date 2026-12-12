@@ -9,11 +9,11 @@ _CHAMBER_PREFIX = {"BcIn": "BLC1", "BcOut": "BLC2"}
 
 
 #_____________________________________________________________________________
-def snapshot(path) -> dict[str, dict[str, object]]:
-    """Return stable row fingerprints for both chambers in a DCGEO file."""
+def snapshot_text(text: str) -> dict[str, dict[str, object]]:
+    """Return stable row fingerprints for both chambers in DCGEO text."""
     rows = {"BcIn": [], "BcOut": []}
     ids = {"BcIn": set(), "BcOut": set()}
-    for line_number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, line in enumerate(text.splitlines(), 1):
         content = line.split("#", 1)[0].strip()
         if not content:
             continue
@@ -34,13 +34,30 @@ def snapshot(path) -> dict[str, dict[str, object]]:
     result = {}
     for chamber, chamber_rows in rows.items():
         if not chamber_rows:
-            raise ValueError(f"no {chamber} rows found in DCGEO: {path}")
+            raise ValueError(f"no {chamber} rows found in DCGEO text")
         canonical = "\n".join(chamber_rows) + "\n"
         result[chamber] = {
             "row_count": len(chamber_rows),
             "sha256": hashlib.sha256(canonical.encode()).hexdigest(),
         }
     return result
+
+
+#_____________________________________________________________________________
+def snapshot(path) -> dict[str, dict[str, object]]:
+    """Return stable row fingerprints for both chambers in a DCGEO file."""
+    return snapshot_text(Path(path).read_text(encoding="utf-8"))
+
+
+#_____________________________________________________________________________
+def embedded_root_text(path) -> str:
+    """Read only the embedded param/DCGEO TMacro from a ROOT file."""
+    import uproot
+    from uproot.source.file import MemmapSource
+
+    with uproot.open(path, handler=MemmapSource) as root_file:
+        macro = root_file["param/DCGEO"]
+        return "\n".join(str(line) for line in macro.member("fLines")) + "\n"
 
 
 #_____________________________________________________________________________

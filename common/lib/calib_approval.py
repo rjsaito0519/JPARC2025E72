@@ -4,6 +4,8 @@ Process complete → awaiting_final_approval (not auto-approved).
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -443,6 +445,42 @@ def _latest_qa_manifests(
 
 
 #_____________________________________________________________________________
+def _d5_pos_review_geo_proof(data, current_geo, d5_decode):
+    """Prove that a D5 review uses the approved ROOT geometry in D5 scope."""
+    from . import dcgeo_scope
+
+    token = data.get("input_token")
+    path = Path((d5_decode or {}).get("path") or "")
+    if not token or not path.is_file() or qa_session.input_token(path) != token:
+        return None
+    try:
+        before = qa_session.input_token(path)
+        text = dcgeo_scope.embedded_root_text(path)
+        after = qa_session.input_token(path)
+        embedded_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if before != after or before != token:
+            return None
+        snapshots = _param_snapshots_from_manifest(data)
+        pinned = snapshots.get(current_geo.get("name"))
+        pinned_sha = str((pinned or {}).get("sha") or "")
+        if (len(pinned_sha) not in (16, 64)
+                or not re.fullmatch(r"[0-9a-f]+", pinned_sha)
+                or not embedded_sha.startswith(pinned_sha)):
+            return None
+        embedded = dcgeo_scope.snapshot_text(text)
+        current = dcgeo_scope.snapshot(current_geo["path"])
+        scopes = {key: embedded[key] for key in ("BcIn", "BcOut")}
+        if any(current[key] != scopes[key] for key in scopes):
+            return None
+        return {
+            "schema": 1, "input_token": token, "approved_raw_sha": pinned_sha,
+            "approved_raw_sha256": embedded_sha, "scopes": scopes,
+        }
+    except (OSError, ValueError, KeyError, TypeError, ImportError):
+        return None
+
+
+#_____________________________________________________________________________
 def _qa_correspondence_missing(
     run: int,
     particle: str,
@@ -524,6 +562,22 @@ def _qa_correspondence_missing(
             row["checks_ok"] = False
             continue
         param_bad = False
+        d5_geo_proof = None
+        d5_geo_exact = False
+        if family == "d5" and mode == "pos_review":
+            current_geo = next((p for p in params if p.get("key") == "DCGEO"), None)
+            geo_snap = next((v for k, v in snaps.items() if k.startswith("DCGeomParam_")), None)
+            d5_geo_exact = bool(current_geo and geo_snap
+                                and current_geo.get("sha") == geo_snap.get("sha"))
+            if not d5_geo_exact:
+                d5_decode = decode_by_key.get("D5")
+                if current_geo is not None:
+                    d5_geo_proof = _d5_pos_review_geo_proof(data, current_geo, d5_decode)
+                if d5_geo_proof is None:
+                    missing.append(f"qa_param:{label}:DCGEO_scope")
+                    row["checks_ok"] = False
+                    continue
+                row["dcgeo_scope_equivalence"] = d5_geo_proof
         for name, snap in snaps.items():
             cur = param_by_name.get(name)
             if (
@@ -555,6 +609,13 @@ def _qa_correspondence_missing(
                     "row_count": scope["row_count"],
                     "sha256": scope["sha256"],
                 }:
+                    missing.append(f"qa_param:{label}:{name}")
+                    param_bad = True
+                    break
+                continue
+            if (family == "d5" and mode == "pos_review"
+                    and name.startswith("DCGeomParam_") and d5_geo_proof is not None):
+                if snap.get("sha") != d5_geo_proof["approved_raw_sha"]:
                     missing.append(f"qa_param:{label}:{name}")
                     param_bad = True
                     break
@@ -820,6 +881,101 @@ def _legacy_bcin_scope_comparison(subject: dict[str, Any]) -> dict[str, Any]:
 
 
 #_____________________________________________________________________________
+def _d5_scope_equivalent_subjects(saved, current):
+    """Normalize only signed, token-bound D5 BLC scope equivalence evidence."""
+    if (set(saved.get("families") or []) != {"d5"}
+            or set(current.get("families") or []) != {"d5"}):
+        return False
+
+    def final_row(subject):
+        rows = [row for row in subject.get("qa_manifests") or []
+                if isinstance(row, dict) and row.get("family") == "d5"
+                and row.get("mode") == "pos_review" and row.get("required") is True
+                and row.get("final") is True and row.get("checks_ok") is True]
+        return rows[0] if len(rows) == 1 else None
+
+    old_row, new_row = final_row(saved), final_row(current)
+    if old_row is None or new_row is None:
+        return False
+    old_proof = old_row.get("dcgeo_scope_equivalence")
+    new_proof = new_row.get("dcgeo_scope_equivalence")
+    proof = new_proof or old_proof
+    if not isinstance(proof, dict) or proof.get("schema") != 1:
+        return False
+    approved_sha = str(proof.get("approved_raw_sha") or "")
+    full_sha = str(proof.get("approved_raw_sha256") or "")
+    token = str(proof.get("input_token") or "")
+    scopes = proof.get("scopes")
+    if (len(approved_sha) not in (16, 64)
+            or not re.fullmatch(r"[0-9a-f]+", approved_sha)
+            or not re.fullmatch(r"[0-9a-f]{64}", full_sha)
+            or not full_sha.startswith(approved_sha) or not token
+            or not isinstance(scopes, dict) or set(scopes) != {"BcIn", "BcOut"}):
+        return False
+    for scope in scopes.values():
+        if (not isinstance(scope, dict) or type(scope.get("row_count")) is not int
+                or scope["row_count"] < 1
+                or not re.fullmatch(r"[0-9a-f]{64}", str(scope.get("sha256") or ""))):
+            return False
+    if old_proof is not None and new_proof is not None:
+        invariant = ("schema", "input_token", "approved_raw_sha", "approved_raw_sha256", "scopes")
+        if any(old_proof.get(key) != new_proof.get(key) for key in invariant):
+            return False
+    elif old_proof is None:
+        # Legacy approvals predate embedded-scope evidence. They can only use a
+        # proof recomputed from the current token-bound ROOT and original raw pin.
+        pass
+    else:
+        # A signed proof remains sufficient when the live file returns exactly
+        # to its QA-pinned bytes; no new proof is needed for exact equality.
+        current_geo = [row for row in current.get("params") or []
+                       if isinstance(row, dict) and row.get("key") == "DCGEO"]
+        if len(current_geo) != 1 or current_geo[0].get("sha") != approved_sha:
+            return False
+
+    def root_token_matches(subject, row):
+        decode = [item for item in subject.get("decodes") or []
+                  if isinstance(item, dict) and item.get("key") == "D5"]
+        return (len(decode) == 1 and decode[0].get("token") == token
+                and row.get("input_token") == token)
+
+    if not root_token_matches(saved, old_row) or not root_token_matches(current, new_row):
+        return False
+
+    def normalize(subject, row, *, require_saved_pin):
+        value = copy.deepcopy(subject)
+        params = value.get("params") or []
+        matches = [item for item in params
+                   if isinstance(item, dict) and item.get("key") == "DCGEO"]
+        if len(matches) != 1:
+            return None
+        if require_saved_pin and matches[0].get("sha") != approved_sha:
+            return None
+        if row.get("dcgeo_scope_equivalence") is None and matches[0].get("sha") != approved_sha:
+            return None
+        matches[0]["sha"] = approved_sha
+        found = False
+        for item in value.get("qa_manifests") or []:
+            if (isinstance(item, dict) and item.get("family") == "d5"
+                    and item.get("mode") == "pos_review"):
+                for collection in (item.get("param_shas") or [], item.get("params_written") or []):
+                    for pin in collection:
+                        if isinstance(pin, dict) and str(pin.get("name", "")).startswith("DCGeomParam_"):
+                            if pin.get("sha") != approved_sha:
+                                return None
+                            found = True
+                item.pop("dcgeo_scope_equivalence", None)
+        if not found:
+            return None
+        return value
+
+    old = normalize(saved, old_row, require_saved_pin=(old_proof is None))
+    new = normalize(current, new_row, require_saved_pin=False)
+    return (old is not None and new is not None
+            and _approval_comparison_subject(old) == _approval_comparison_subject(new))
+
+
+#_____________________________________________________________________________
 def approval_subject_matches(
     approval: dict[str, Any], current_subject: dict[str, Any],
 ) -> bool:
@@ -832,7 +988,8 @@ def approval_subject_matches(
     saved = approval.get("subject")
     if not isinstance(saved, dict) or subject_sha(saved) != pinned:
         return False
-    return _approval_comparison_subject(saved) == _approval_comparison_subject(current_subject)
+    return (_approval_comparison_subject(saved) == _approval_comparison_subject(current_subject)
+            or _d5_scope_equivalent_subjects(saved, current_subject))
 
 
 #_____________________________________________________________________________

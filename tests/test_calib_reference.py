@@ -16,6 +16,7 @@ class CalibrationReferenceTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.subject = {"particle": "kaon", "families": ["dc", "d5"],
+                        "params": [{"key": "DCGEO", "sha": "a" * 64}],
                         "missing": [], "unverified": [], "open_channel_flags": []}
         patcher = patch.object(calib_approval, "build_subject", side_effect=lambda *a: copy.deepcopy(self.subject))
         patcher.start()
@@ -27,7 +28,14 @@ class CalibrationReferenceTests(unittest.TestCase):
                           "TM": "D5TransferMatrix_run02208"}.items():
             path = config.PARAM_DIR / key / config.SUB_DIR / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(("source-"+key).encode())
+            if key == "DCGEO":
+                path.write_text(
+                    "4001 BLC1a-U1 0 0 0 0 0 0 0 0 0 0 0\n"
+                    "4002 BLC2a-U1 0 0 0 0 0 0 0 0 0 0 0\n"
+                    "4003 HypTPC-U1 0 0 0 0 0 0 0 0 0 0 0\n"
+                )
+            else:
+                path.write_bytes(("source-"+key).encode())
             self.source_paths.append(path)
         self.user = config.PARAM_DIR / "USER" / config.SUB_DIR / "UserParam_run02209"
         self.user.parent.mkdir(parents=True)
@@ -160,6 +168,33 @@ class CalibrationReferenceTests(unittest.TestCase):
         fixture.Path(conf["path"]).write_text("changed")
         entries = ref.snapshot_lanes(2209, ref.record_path(2209).parent)
         self.assertTrue(all("要確認" in s["approval"] for s in entries.values()))
+
+    def test_off_scope_dcgeo_change_preserves_approval_pins_and_prepared_snapshot(self):
+        record, _ = self.prepare()
+        old_pins = dict(record["source_subjects"])
+        geometry = self.source_paths[2]
+        text = geometry.read_text()
+        geometry.write_text(text.replace("4003 HypTPC-U1 0", "4003 HypTPC-U1 -0.654"))
+        self.assertEqual(old_pins, ref.source_subjects(self.doc))
+        text = geometry.read_text()
+        geometry.write_text(text.replace("4003 HypTPC-U1 -0.654", "4003 HypTPC-U1 -1.308"))
+        self.assertEqual(old_pins, ref.source_subjects(self.doc))
+        old_artifacts = copy.deepcopy(record["artifacts"])
+        record, _ = self.prepare()
+        self.assertEqual(old_pins, record["source_subjects"])
+        self.assertEqual(old_artifacts, record["reconciliation_history"][-1]["artifacts"])
+        self.assertTrue(any(row.get("dcgeo_scope") for row in record["artifacts"]))
+        states = ref.snapshot_lanes(2209, ref.record_path(2209).parent)
+        self.assertTrue(all(row["approval"] == "照合済み" for row in states.values()))
+        self.assertTrue(all(row["process_complete"] for row in states.values()))
+
+    def test_relevant_dcgeo_change_invalidates_prepared_snapshot(self):
+        self.prepare()
+        geometry = self.source_paths[2]
+        text = geometry.read_text()
+        geometry.write_text(text.replace("4001 BLC1a-U1 0", "4001 BLC1a-U1 1"))
+        states = ref.snapshot_lanes(2209, ref.record_path(2209).parent)
+        self.assertTrue(all("要確認" in row["approval"] for row in states.values()))
 
     def test_corrupt_reference_does_not_crash_snapshot(self):
         ref.record_path(2209).write_text("{")

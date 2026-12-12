@@ -38,6 +38,8 @@ class ReferenceD5ChainTests(unittest.TestCase):
             "schema": 1, "kind": "bcin_initial_approval_then_d5_adjustment",
             "independent_current_bcin_approval": False,
             "current_bcin_subject_sha": calib_approval.subject_sha(build(2208, state)),
+            "current_bcin_successor_scope_sha": calib_approval.subject_sha(build(2208, state)),
+            "parameters": [{"key": "DCGEO", "sha": "a" * 64}],
             "initial_bcin_approval_sha": state["approval"]["subject_sha"],
             "d5_approval_sha": "verified-final-d5",
         }

@@ -1,5 +1,6 @@
 """Explicit reuse of approved DC/D5 parameters, with verifiable target configs."""
 from __future__ import annotations
+import copy
 import hashlib
 import json
 import math
@@ -63,7 +64,10 @@ def _bcin_d5_pin(source, subject):
     if (not proof or proof.get("schema") != 1
             or proof.get("kind") != "bcin_initial_approval_then_d5_adjustment"
             or proof.get("independent_current_bcin_approval") is not False
-            or proof.get("current_bcin_subject_sha") != calib_approval.subject_sha(subject)):
+            or proof.get("current_bcin_subject_sha") != calib_approval.subject_sha(subject)
+            or proof.get("current_bcin_successor_scope_sha")
+            != calib_d5_provenance._successor_subject_sha(
+                subject, proof.get("parameters", [{}])[-1].get("sha"))):
         return None
     encoded = json.dumps(proof, sort_keys=True, ensure_ascii=False).encode()
     return "d5-chain:" + hashlib.sha256(encoded).hexdigest()
@@ -101,7 +105,8 @@ def source_subjects(document):
         if not matches and successor is None:
             raise ValueError(f"run{source:05d} [{lane}] approval differs from current input")
         subject_pin = calib_approval.subject_sha(subject)
-        pin = successor or subject_pin
+        approval = state.get("approval") or {}
+        pin = successor or (str(approval.get("subject_sha")) if lane == "d5" else subject_pin)
         if (before != path.read_bytes()
                 or subject_pin != calib_approval.subject_sha(calib_approval.build_subject(source, state))):
             raise ValueError("reference source changed during verification")
@@ -111,9 +116,27 @@ def source_subjects(document):
     return pins
 
 
-def _artifact(path):
+def _artifact(path, *, dcgeo_scope=False):
     path = Path(path).resolve()
-    return {"path": str(path), "sha": qa_session.file_sha256(path)}
+    row = {"path": str(path), "sha": qa_session.file_sha256(path)}
+    if dcgeo_scope:
+        from . import dcgeo_scope as scope_helper
+        row["dcgeo_scope"] = {"schema": 1, "chambers": scope_helper.snapshot(path)}
+    return row
+
+
+def _artifact_matches(row):
+    path = Path(row["path"])
+    if qa_session.file_sha256(path) == row.get("sha"):
+        return True
+    expected = row.get("dcgeo_scope")
+    if not isinstance(expected, dict) or expected.get("schema") != 1:
+        return False
+    try:
+        from . import dcgeo_scope as scope_helper
+        return expected == {"schema": 1, "chambers": scope_helper.snapshot(path)}
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 def _conf_for_runlist(path, run):
@@ -172,6 +195,7 @@ def prepare(run):
         if list(target_lanes.glob("*/calib_dispatch_state.json")):
             raise ValueError("target has its own calibration lane; do not replace it")
         pins = source_subjects(document)
+        previous = copy.deepcopy(document)
         suffix = "K" if document["particle"] == "kaon" else "Pi"
         expected = {
             key: Path(config.PARAM_DIR) / key / config.SUB_DIR / name
@@ -181,7 +205,10 @@ def prepare(run):
                 "DCGEO": f"DCGeomParam_run{source:05d}_{suffix}",
             }.items()
         }
-        artifacts = [_artifact(parameter) for parameter in expected.values()]
+        artifacts = [
+            _artifact(parameter, dcgeo_scope=(key == "DCGEO"))
+            for key, parameter in expected.items()
+        ]
         source_matrix = Path(config.PARAM_DIR) / "TM" / config.SUB_DIR / f"D5TransferMatrix_run{source:05d}"
         target_matrix = source_matrix.with_name(f"D5TransferMatrix_run{run:05d}")
         target_user = Path(config.PARAM_DIR) / "USER" / config.SUB_DIR / f"UserParam_run{run:05d}"
@@ -222,9 +249,18 @@ def prepare(run):
             raise ValueError("reference inputs changed during configuration")
         if not _configuration_paths(document) <= {Path(row["path"]).resolve() for row in artifacts}:
             raise ValueError("reference configuration evidence is incomplete")
-        document.update(status="prepared", source_subjects=pins, artifacts=artifacts)
         from datetime import datetime, timezone
-        document["prepared_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prepared_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        history = list(document.get("reconciliation_history") or [])
+        if previous.get("status") == "prepared":
+            history.append({
+                "at": prepared_at, "reason": "scope-aware reference revalidation",
+                "prepared_at": previous.get("prepared_at"),
+                "source_subjects": previous.get("source_subjects"),
+                "artifacts": previous.get("artifacts"),
+            })
+        document.update(status="prepared", source_subjects=pins, artifacts=artifacts,
+                        prepared_at=prepared_at, reconciliation_history=history)
         write_json(path, document)
         return document
 
@@ -249,7 +285,7 @@ def snapshot_lanes(run, folder):
             if source_subjects(document) != document.get("source_subjects"):
                 raise ValueError("source approval changed")
             artifacts = document.get("artifacts")
-            if not artifacts or any(qa_session.file_sha256(Path(row["path"])) != row["sha"] for row in artifacts):
+            if not artifacts or any(not _artifact_matches(row) for row in artifacts):
                 raise ValueError("reference configuration or parameter changed")
             recorded_paths = {Path(row["path"]).resolve() for row in artifacts}
             if not _configuration_paths(document) <= recorded_paths:

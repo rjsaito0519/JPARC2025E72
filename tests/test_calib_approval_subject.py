@@ -437,6 +437,90 @@ class BuildSubjectTests(unittest.TestCase):
             {"subject_sha": pinned, "subject": tampered}, current,
         ))
 
+    def test_d5_approval_normalizes_only_proven_off_scope_geometry_change(self):
+        old_sha = "a1" * 8
+        geo_name = "DCGeomParam_run00001_K"
+        old = {
+            "families": ["d5"], "params": [{"key": "DCGEO", "name": geo_name,
+                "path": "/param/" + geo_name, "sha": old_sha}],
+            "qa_manifests": [{"family": "d5", "mode": "pos_review", "required": True,
+                "final": True, "checks_ok": True, "input_token": "d5-token",
+                "param_shas": [{"name": geo_name, "sha": old_sha}]}],
+            "decodes": [{"key": "D5", "token": "d5-token"}],
+        }
+        current = json.loads(json.dumps(old))
+        current["params"][0]["sha"] = "b2" * 8
+        current["qa_manifests"][0]["dcgeo_scope_equivalence"] = {
+            "schema": 1, "input_token": "d5-token", "approved_raw_sha": old_sha,
+            "approved_raw_sha256": old_sha * 4,
+            "scopes": {"BcIn": {"row_count": 16, "sha256": "c" * 64},
+                       "BcOut": {"row_count": 16, "sha256": "d" * 64}},
+        }
+        signed = {"subject": old, "subject_sha": calib_approval.subject_sha(old)}
+        self.assertTrue(calib_approval.approval_subject_matches(signed, current))
+        current["qa_manifests"][0]["param_shas"][0]["sha"] = "tampered"
+        self.assertFalse(calib_approval.approval_subject_matches(signed, current))
+
+    def test_signed_d5_scope_proof_survives_later_tpc_change_and_exact_return(self):
+        geo_name = "DCGeomParam_run00001_K"
+        approved = "a1" * 8
+        full = approved * 4
+        proof = {
+            "schema": 1, "input_token": "d5-token", "approved_raw_sha": approved,
+            "approved_raw_sha256": full,
+            "scopes": {"BcIn": {"row_count": 16, "sha256": "c" * 64},
+                       "BcOut": {"row_count": 16, "sha256": "d" * 64}},
+        }
+        qa = {"family": "d5", "mode": "pos_review", "required": True,
+              "final": True, "checks_ok": True, "input_token": "d5-token",
+              "param_shas": [{"name": geo_name, "sha": approved}],
+              "dcgeo_scope_equivalence": proof}
+        signed_subject = {"families": ["d5"],
+            "params": [{"key": "DCGEO", "name": geo_name, "path": "/geo", "sha": "b2" * 8}],
+            "decodes": [{"key": "D5", "token": "d5-token"}],
+            "qa_manifests": [qa]}
+        signed = {"subject": signed_subject,
+                  "subject_sha": calib_approval.subject_sha(signed_subject)}
+
+        later_tpc = json.loads(json.dumps(signed_subject))
+        later_tpc["params"][0]["sha"] = "c3" * 8
+        self.assertTrue(calib_approval.approval_subject_matches(signed, later_tpc))
+
+        returned = json.loads(json.dumps(signed_subject))
+        returned["params"][0]["sha"] = approved
+        returned["qa_manifests"][0].pop("dcgeo_scope_equivalence")
+        self.assertTrue(calib_approval.approval_subject_matches(signed, returned))
+
+        changed_blc = json.loads(json.dumps(later_tpc))
+        changed_blc["qa_manifests"][0]["dcgeo_scope_equivalence"]["scopes"]["BcIn"]["sha256"] = "e" * 64
+        self.assertFalse(calib_approval.approval_subject_matches(signed, changed_blc))
+
+    def test_d5_embedded_proof_accepts_only_exact_chamber_scopes_and_16char_pin(self):
+        from common.lib import dcgeo_scope
+        approved_text = (
+            "4001 BLC1a-U1 0 0 0 0 0 0 0 0 0 0 0\n"
+            "4002 BLC2a-U1 0 0 0 0 0 0 0 0 0 0 0\n"
+            "4003 HypTPC-U1 0 0 0 0 0 0 0 0 0 0 0\n"
+        )
+        root_file = self.root / "d5.root"
+        root_file.write_bytes(b"root placeholder")
+        geo = self.root / "DCGeomParam_run00001_K"
+        geo.write_text(approved_text.replace("4003 HypTPC-U1 0", "4003 HypTPC-U1 -0.654"))
+        pin = calib_approval.qa_session.sha256_hex(approved_text)
+        data = {"input_token": "d5-token", "params": [{"name": geo.name, "sha": pin}]}
+        with mock.patch.object(dcgeo_scope, "embedded_root_text", return_value=approved_text), \
+             mock.patch.object(calib_approval.qa_session, "input_token", return_value="d5-token"):
+            proof = calib_approval._d5_pos_review_geo_proof(
+                data, {"name": geo.name, "path": str(geo)}, {"path": str(root_file)},
+            )
+            self.assertIsNotNone(proof)
+            geo.write_text(geo.read_text().replace("4001 BLC1a-U1 0", "4001 BLC1a-U1 1"))
+            self.assertIsNone(calib_approval._d5_pos_review_geo_proof(
+                data, {"name": geo.name, "path": str(geo)}, {"path": str(root_file)},
+            ))
+        with self.assertRaisesRegex(ValueError, "no BcIn rows"):
+            dcgeo_scope.snapshot_text("# no rows\n")
+
     def test_hodo_group_scope_change_does_not_legacy_match(self):
         old = {
             "families": ["hodo"],
