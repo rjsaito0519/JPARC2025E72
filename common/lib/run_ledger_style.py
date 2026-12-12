@@ -37,7 +37,7 @@ def rules_for(sheet_id, headers, row_count=1000):
         cell = ('$' if header == '較正状態' else '')+column_name(column)+'2'
         for pattern, shade in [
             ('^(失敗|状態不整合)', 'red'),
-            ('^(実行中|待機中)', 'blue'),
+            ('^(実行中|待機中|処理完了・Hodo実行中)', 'blue'),
             ('^(参照値の版不一致・要確認|保留|停止|未完了|最終確認待ち|処理完了・|承認記録あり|承認対象差分あり|未確認|対象工程の処理完走)', 'yellow'),
             ('^(較正完了|対象範囲の承認済み|自動処理完了（承認不要）)', 'green'),
             ('^(未連携|工程別の記録あり)', 'gray'),
