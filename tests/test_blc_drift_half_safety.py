@@ -31,7 +31,7 @@ class DriftHalfSafetyTests(unittest.TestCase):
         if cls.build_dir is not None:
             (cls.build_dir / "integration_evidence.json").write_text(json.dumps(cls.evidence, indent=2))
 
-    def execute(self, scenario, chamber="bcout", debug=False, expected_run=None, expect_pdf=True):
+    def execute(self, scenario, chamber="bcout", debug=False, expected_run=None, expect_pdf=True, env_overrides=None):
         type(self).next_run += 1
         run = self.next_run
         number = 2 if chamber == "bcout" else 1
@@ -68,7 +68,12 @@ class DriftHalfSafetyTests(unittest.TestCase):
         expected_run = run if expected_run is None else int(expected_run)
         command = [str(self.binary), str(source), "K", "--expected-run", str(expected_run)]
         command += ["--debug"] if debug else []
-        result = subprocess.run(command, capture_output=True, text=True, timeout=40, cwd=self.output)
+        env = None
+        if env_overrides:
+            import os
+            env = os.environ.copy()
+            env.update({key: str(value) for key, value in env_overrides.items()})
+        result = subprocess.run(command, capture_output=True, text=True, timeout=40, cwd=self.output, env=env)
         log = self.output / f"run{run:05d}.log"
         log.write_text(result.stdout + result.stderr)
         pdf = self.output / "img" / f"run{run:05d}" / f"run{run:05d}_BLC{number}_DRIFT_K.pdf"
@@ -164,6 +169,18 @@ class DriftHalfSafetyTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), before)
                 self.assertIn("DCDRFT unchanged", result.stderr)
                 self.assertNotIn("DRIFT borrowed half:", result.stdout)
+
+    def test_update_and_mid_write_failures_preserve_original_root(self):
+        for hook in ({"BLC_DRIFT_TEST_FAIL_UPDATE": "1"},
+                     {"BLC_DRIFT_TEST_FAIL_WRITE_AFTER": "1"}):
+            with self.subTest(hook=hook):
+                result, _, target, before = self.execute("good", env_overrides=hook)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("original file preserved", result.stderr)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(list(target.parent.glob(target.name + ".tmp.*")), [])
+                with uproot.open(target) as root:
+                    self.assertEqual(str(root["other_chamber_sentinel"]), "preserve existing map")
 
     def test_debug_can_show_borrowed_map_without_updating_parameters(self):
         result, _, target, before = self.execute("low_empty", debug=True)

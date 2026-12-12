@@ -2,6 +2,11 @@
 #include <iostream>
 #include <cerrno>
 #include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <set>
+#include <string>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <fstream>
 #include <vector>
@@ -13,6 +18,7 @@
 
 // ROOT
 #include <TFile.h>
+#include <TKey.h>
 #include <TTree.h>
 #include <TTreeReader.h>
 #include <TTreeReaderValue.h>
@@ -308,29 +314,121 @@ Int_t analyze(TString path, TString particle, Int_t expected_run, Bool_t debug){
         std::cout << "[DEBUG] Skipping DCDRFT write: " << output_path << std::endl;
         return 0;
     }
-    TFile* fout = TFile::Open(output_path.Data(), "UPDATE");
+    namespace fs = std::filesystem;
+    const fs::path output_file(output_path.Data());
+    const bool had_existing = fs::exists(output_file);
+    const fs::path temp_file = output_file.string() + ".tmp." + std::to_string(getpid());
+    std::error_code fs_error;
+    if (fs::exists(temp_file)) {
+        std::cerr << "Error: DCDRFT temporary output already exists: " << temp_file << std::endl;
+        return 1;
+    }
+
+    std::set<std::string> original_keys;
+    if (had_existing) {
+        std::unique_ptr<TFile> original(TFile::Open(output_file.c_str(), "READ"));
+        if (!original || original->IsZombie()) {
+            std::cerr << "Error: existing DCDRFT output is unreadable; preserving it: " << output_path << std::endl;
+            return 1;
+        }
+        TIter next_key(original->GetListOfKeys());
+        while (auto* key = static_cast<TKey*>(next_key())) original_keys.insert(key->GetName());
+        original->Close();
+        fs::copy_file(output_file, temp_file, fs::copy_options::none, fs_error);
+        if (fs_error) {
+            const std::string copy_error = fs_error.message();
+            fs::remove(temp_file, fs_error);
+            std::cerr << "Error: cannot copy existing DCDRFT output: " << copy_error << std::endl;
+            return 1;
+        }
+    }
+#ifdef BLC_DRIFT_TESTING
+    if (had_existing && std::getenv("BLC_DRIFT_TEST_FAIL_UPDATE")) {
+        fs::remove(temp_file, fs_error);
+        std::cerr << "Error: injected DCDRFT UPDATE failure; original file preserved" << std::endl;
+        return 1;
+    }
+#endif
+
+    TFile* fout = TFile::Open(temp_file.c_str(), had_existing ? "UPDATE" : "RECREATE");
     if (!fout || fout->IsZombie()) {
         delete fout;
-        fout = TFile::Open(output_path.Data(), "RECREATE");
-    }
-    if (!fout || fout->IsZombie()) {
-        std::cerr << "Error: cannot open DCDRFT output: " << output_path << std::endl;
+        fs::remove(temp_file, fs_error);
+        std::cerr << "Error: cannot open DCDRFT temporary output in "
+                  << (had_existing ? "UPDATE" : "RECREATE") << " mode; original file preserved" << std::endl;
         return 1;
     }
     fout->cd();
-
+    bool write_ok = true;
     TDatime now;
     TString datetime = now.AsString();
-    TNamed("datetime", datetime.Data()).Write("", TObject::kOverwrite);
+    TNamed datetime_record("datetime", datetime.Data());
+    if (datetime_record.Write("", TObject::kOverwrite) <= 0) write_ok = false;
 
     TString ref_key = Form("reference_%s", in_or_out.Data());
-    TNamed(ref_key.Data(), path.Data()).Write("", TObject::kOverwrite);
+    TNamed input_record(ref_key.Data(), path.Data());
+    if (write_ok && input_record.Write("", TObject::kOverwrite) <= 0) write_ok = false;
 
+    std::size_t written_graphs = 0;
     for (auto* g : drift_graphs) {
-        if (!g) continue;
-        g->Write("", TObject::kOverwrite);
+        if (!write_ok || !g) { if (!g) write_ok = false; break; }
+        if (g->Write("", TObject::kOverwrite) <= 0) { write_ok = false; break; }
+        ++written_graphs;
+#ifdef BLC_DRIFT_TESTING
+        const char* fail_after = std::getenv("BLC_DRIFT_TEST_FAIL_WRITE_AFTER");
+        if (fail_after && std::strtoul(fail_after, nullptr, 10) == written_graphs) {
+            write_ok = false;
+            std::cerr << "Error: injected DCDRFT mid-write failure" << std::endl;
+            break;
+        }
+#endif
     }
+    fout->Flush();
+    if (fout->TestBit(TFile::kWriteError)) write_ok = false;
     fout->Close();
+    if (fout->TestBit(TFile::kWriteError)) write_ok = false;
+    delete fout;
+    if (!write_ok) {
+        fs::remove(temp_file, fs_error);
+        std::cerr << "Error: DCDRFT write/close failed; original file preserved" << std::endl;
+        return 1;
+    }
+
+    std::unique_ptr<TFile> verify(TFile::Open(temp_file.c_str(), "READ"));
+    if (!verify || verify->IsZombie()) {
+        verify.reset();
+        fs::remove(temp_file, fs_error);
+        std::cerr << "Error: DCDRFT temporary output cannot be reopened; original file preserved" << std::endl;
+        return 1;
+    }
+    bool verified = true;
+    for (const auto& key_name : original_keys) {
+        if (!verify->GetKey(key_name.c_str())) { verified = false; break; }
+    }
+    for (const auto* expected : drift_graphs) {
+        if (!verified || !expected) { verified = false; break; }
+        auto* observed = dynamic_cast<TGraph*>(verify->Get(expected->GetName()));
+        if (!observed || observed->GetN() != expected->GetN()) { verified = false; break; }
+        for (Int_t point = 0; point < expected->GetN(); ++point) {
+            double expected_x = 0., expected_y = 0., observed_x = 0., observed_y = 0.;
+            expected->GetPoint(point, expected_x, expected_y);
+            observed->GetPoint(point, observed_x, observed_y);
+            if (expected_x != observed_x || expected_y != observed_y) { verified = false; break; }
+        }
+    }
+    verify->Close();
+    verify.reset();
+    if (!verified) {
+        fs::remove(temp_file, fs_error);
+        std::cerr << "Error: DCDRFT readback verification failed; original file preserved" << std::endl;
+        return 1;
+    }
+    fs::rename(temp_file, output_file, fs_error);
+    if (fs_error) {
+        fs::remove(temp_file, fs_error);
+        std::cerr << "Error: cannot atomically replace DCDRFT output; original file preserved" << std::endl;
+        return 1;
+    }
     return 0;
 }
 
