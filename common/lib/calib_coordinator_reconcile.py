@@ -262,3 +262,146 @@ def reconcile(run, *, dead_pid, expected_parent_sha, reason, process_proof, dry_
                        lanes=normalized_lanes, coordinator_reconcile=proof, updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         write_json(parent_path, updated)
         return proof
+
+
+def refresh_live_parent(run, *, dry_run=False):
+    """Refresh a stale parent mirror only from fenced, live lane checkpoints.
+
+    This never starts/stops workers or changes lane data. A running lane must
+    have matching active authority, a fresh owner heartbeat, and a held native
+    generation lease before it can make the parent appear running.
+    """
+    from calibration.scripts import calib_dispatch as cd
+    from . import calib_approval
+
+    run = int(run)
+    if run < 1:
+        raise ValueError("run must be positive")
+    base = Path(config.OUTPUT_DIR)/"calib"/f"run{run:05d}"
+    parent_path = base/"calib_dispatch_state.json"
+    if not parent_path.is_file():
+        raise ValueError("Coordinator parent state is missing")
+
+    def configured_lanes(parent):
+        plan = parent.get("plan") or {}
+        if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
+            raise ValueError("Coordinator has no saved plan")
+        lanes = set()
+        for row in plan["steps"]:
+            if not isinstance(row, dict) or not row.get("name"):
+                raise ValueError("Invalid saved coordinator plan")
+            lane = calib_lanes.lane_of_step({row["name"]: row.get("opts") or {}})
+            if not lane:
+                raise ValueError("Saved coordinator plan contains an unknown lane")
+            lanes.add(lane)
+        if not lanes or set(parent.get("lanes") or {}) != lanes:
+            raise ValueError("Coordinator lane map does not match the saved plan")
+        return sorted(lanes)
+
+    _, initial = _record(parent_path)
+    lanes = configured_lanes(initial)
+    state_paths = {lane: base/"lanes"/lane/"calib_dispatch_state.json" for lane in lanes}
+    authority_paths = {lane: base/"lanes"/lane/"worker_authority.json" for lane in lanes}
+    with ExitStack() as locks:
+        locks.enter_context(_lock(parent_path))
+        for lane in lanes:
+            if state_paths[lane].is_file():
+                locks.enter_context(_lock(state_paths[lane]))
+            if authority_paths[lane].is_file():
+                locks.enter_context(_lock(authority_paths[lane]))
+        raw_parent, parent = _record(parent_path)
+        if _sha(raw_parent) != _sha(parent_path.read_bytes()):
+            raise ValueError("Coordinator changed while acquiring native locks")
+        if (parent.get("run") != run or parent.get("mode") != "lane_coordinator"
+                or parent.get("finished") or parent.get("stop_requested")
+                or parent.get("hold_requested") or parent.get("hold")
+                or parent.get("gate_waiter")
+                or parent.get("status") not in {"stopped", "running"}):
+            raise ValueError("Parent is not an unfinished, unheld coordinator eligible for refresh")
+        if configured_lanes(parent) != lanes:
+            raise ValueError("Saved plan changed while refreshing")
+
+        statuses = {}
+        live = {}
+        for lane in lanes:
+            state_path = state_paths[lane]
+            if not state_path.is_file():
+                old = str((parent.get("lanes") or {}).get(lane) or "")
+                folder = state_path.parent
+                artifacts = []
+                if folder.is_dir():
+                    artifacts = [item.name for item in folder.iterdir() if item.name not in
+                                 ("calib_dispatch_state.json.lock", "worker_authority.json.lock")]
+                if lane != calib_lanes.LANE_D5 or old not in {"pending", "stopped"} or artifacts:
+                    raise ValueError(f"Lane {lane} lacks a checkpoint and is not a proven unstarted D5")
+                statuses[lane] = "pending"
+                continue
+            try:
+                state = json.loads(state_path.read_text())
+            except (OSError, ValueError) as error:
+                raise ValueError(f"Unreadable lane state {lane}: {error}") from error
+            if not isinstance(state, dict) or state.get("run") != run:
+                raise ValueError(f"Invalid lane state for {lane}")
+            status = calib_approval.effective_status(state) or state.get("status")
+            status = str(status or "")
+            if status == "running":
+                context = state.get("worker_execution") or {}
+                authority = _record(authority_paths[lane])[1]
+                owner = authority.get("owner") or {}
+                if (context.get("run") != run or context.get("lane") != lane
+                        or context.get("execution_id") != authority.get("execution_id")
+                        or context.get("generation") != authority.get("generation")
+                        or authority.get("phase") != "active" or not owner):
+                    raise ValueError(f"Running lane {lane} lacks matching active execution authority")
+                inspected = calib_recovery.inspect_worker(run, lane)
+                if (inspected.get("authority_phase") != "active"
+                        or inspected.get("heartbeat_status") != "active"
+                        or inspected.get("owner") != owner
+                        or float(inspected.get("heartbeat_age_seconds", 1e99)) > 120.):
+                    raise ValueError(f"Running lane {lane} lacks a fresh matching heartbeat")
+                if (owner.get("host", "").split(".")[0] == socket.gethostname().split(".")[0]
+                        and calib_lanes.process_status(owner) != "alive"):
+                    raise ValueError(f"Local owner for running lane {lane} is not alive")
+                lease_path = base/"lanes"/lane/f"execution_{context['generation']}.lock"
+                if not lease_path.is_file():
+                    raise ValueError(f"Running lane {lane} has no generation lease")
+                with lease_path.open("r+") as lease:
+                    try:
+                        fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        fcntl.flock(lease.fileno(), fcntl.LOCK_UN)
+                        raise ValueError(f"Running lane {lane} does not hold its generation lease")
+                live[lane] = context.get("execution_id")
+            elif status not in {"approved", "awaiting_final_approval", "done", "stopped", "held", "failed", "pending"}:
+                raise ValueError(f"Lane {lane} has unsupported status {status!r}")
+            statuses[lane] = status
+
+        if not live:
+            raise ValueError("No fenced live lane found; parent refresh would be speculative")
+        result = {
+            "run": run, "dry_run": bool(dry_run), "old_status": parent.get("status"),
+            "old_lanes": parent.get("lanes"), "new_status": "running",
+            "new_lanes": statuses, "verified_live_executions": live,
+        }
+        if dry_run:
+            return result
+
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())+"_"+secrets.token_hex(4)
+        archive = base/"coordinator_parent_refresh_history"/stamp
+        archive.mkdir(parents=True, mode=0o700)
+        (archive/"calib_dispatch_state.json").write_bytes(raw_parent)
+        previous_reason = parent.get("reason")
+        parent.update(status="running", finished=False, lanes=statuses,
+                      updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                      last_parent_refresh={
+                          "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          "archive": str(archive), "verified_live_executions": live,
+                          "previous_status": result["old_status"],
+                          "previous_reason": previous_reason,
+                      })
+        parent.pop("reason", None)
+        cd.write_state(run, parent, lane="")
+        result.update(status="refreshed", archive=str(archive))
+        return result

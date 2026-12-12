@@ -59,7 +59,7 @@ def parse_args():
         "command",
         choices=(
             "status", "stop", "resume", "rewind", "recover", "refresh-qa", "hold",
-            "decide", "approve", "revoke", "reconcile",
+            "decide", "approve", "revoke", "reconcile", "refresh-parent",
         ),
     )
     p.add_argument("run", type=int, help="run number")
@@ -105,6 +105,17 @@ def main():
     a = parse_args()
     if a.run < 1:
         runner.fail("run must be >= 1")
+
+    if a.command == "refresh-parent":
+        from common.lib import calib_coordinator_reconcile
+        try:
+            result = calib_coordinator_reconcile.refresh_live_parent(
+                a.run, dry_run=a.dry_run,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            runner.fail(str(error))
+        runner.info(f"coordinator parent refresh: {result}")
+        return
 
     if a.command == "reconcile":
         from common.lib.calib_coordinator_reconcile import reconcile
