@@ -7,7 +7,7 @@ GROUP_COLUMNS = ('Hodoグループ',)
 PALETTE = {
     'red': (252, 220, 220), 'blue': (219, 234, 254), 'yellow': (255, 239, 190),
     'green': (215, 239, 216), 'gray': (238, 238, 238),
-    'no_data': (217, 217, 217),
+    'no_data': (217, 217, 217), 'quality_review': (252, 213, 180),
     'physics': (230, 221, 248), 'calibration': (206, 239, 236), 'white': (255, 255, 255),
 }
 
@@ -31,6 +31,19 @@ def rules_for(sheet_id, headers, row_count=1000):
     no_data = f'REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)データなし(\\s*;|$)")'
     unavailable = f'OR({no_data},REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)使用不可(\\s*;|$)"))'
     add(headers.index('run_key'), unavailable, 'no_data',
+        targets=[headers.index(header) for header in ('run_key', 'run番号', 'タイトル')])
+    # Data quality is independent of calibration approval. Explicit exclusions
+    # remain gray; unresolved acquisition warnings take priority over progress.
+    tag = lambda word: f'REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*){word}(\\s*;|$)")'
+    quality_pattern = ("(?i)(^|[^a-z])(event[ _-]*slip|busy|"
+                       "(tpc[ _-]*daq|daq|vme[0-9]*)[ _-]*(problem|error)|"
+                       "イベントスリップ|データ異常)([^a-z]|$)")
+    warnings = [f'REGEXMATCH(TO_TEXT({col}2),"{quality_pattern}")'
+                for col in ('$'+column_name(headers.index(name))
+                            for name in ('タグ', 'メモ', '元シートメモ', 'タイトル'))]
+    quality_review = (f'OR({tag("品質要確認")},'
+                      f'AND(NOT({tag("品質確認済み")}),OR({",".join(warnings)})))')
+    add(headers.index('run_key'), quality_review, 'quality_review',
         targets=[headers.index(header) for header in ('run_key', 'run番号', 'タイトル')])
     for header in STATUS_COLUMNS:
         column = headers.index(header)
