@@ -60,6 +60,10 @@ class DcChamberTests(unittest.TestCase):
         shutil.copy(REPO / "calibration/scripts/iterate_dc_reso.py", self.scripts)
         shutil.copy(REPO / "calibration/scripts/iterate_dc_chamber.py", self.scripts)
         shutil.copy(REPO / "common/lib/runner.py", lib)
+        # The fixture tests chamber sequencing, not ownership recovery; that guard has dedicated tests.
+        (lib / "calib_recovery.py").write_text(
+            "def assert_current(*args, **kwargs): return None\n"
+        )
         # Stub create_runlist used by calib_runlist
         create = self.scripts / "create_runlist.py"
         create.write_text(
