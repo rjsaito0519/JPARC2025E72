@@ -130,7 +130,9 @@ def steps_for_args(a, *, hdphc_iter, max_iter):
         ]
     if a.list_entry is not None and a.auto:
         steps = [
-            {"hodo": {"hdphc_iter": hdphc_iter}} if step == "hodo" else step
+            {"hodo": {"hdphc_iter": hdphc_iter}} if step == "hodo" else
+            {"hodo": {**(step.get("hodo") or {}), "hdphc_iter": hdphc_iter}}
+            if isinstance(step, dict) and "hodo" in step else step
             for step in steps
         ]
     return steps, target

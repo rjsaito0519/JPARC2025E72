@@ -30,6 +30,8 @@ class CalibCliHelpersTests(unittest.TestCase):
         ):
             shutil.copy(REPO / "calibration/scripts" / name, self.scripts)
         shutil.copy(REPO / "common/lib/decode_run.py", lib)
+        shutil.copy(REPO / "common/lib/local_key_preflight.py", lib)
+        shutil.copy(REPO / "common/lib/calib_recovery.py", lib)
         shutil.copy(REPO / "common/lib/beam_run_condition.py", lib)
         shutil.copy(REPO / "common/lib/calib_runlist.py", lib)
         shutil.copy(REPO / "common/lib/hodo_group.py", lib)
@@ -39,6 +41,8 @@ class CalibCliHelpersTests(unittest.TestCase):
             "def hodo_root(run):\n"
             "    return Path(config.DATA_DIR) / f'run{int(run):05d}_Hodo.root'\n"
         )
+        with (lib / "slack_notify.py").open("a") as stream:
+            stream.write("\ndef begin_lane_attempt(*a, **k): return True, 'isolated test'\n")
         (self.scripts / "create_runlist.py").write_text("raise SystemExit(0)\n")
         self.data = paths["data"]
         cfg = self.root / "calibration/config"
@@ -75,7 +79,7 @@ class CalibCliHelpersTests(unittest.TestCase):
 
     def test_list_cli_dry_and_all_yaml_options_reach_child(self):
         result = self.batch({"hodo": True, "local": False, "hdphc_iter": 2,
-                             "max_iter": 5, "beam_particle": "p", "charge": 1,
+                             "max_iter": 5, "hdphc_patience": 2, "beam_particle": "p", "charge": 1,
                              "momentum": 0.85}, "--dry", "--local")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         doc = yaml.safe_load((self.root / "out/calib/run00105/calib_session.yml").read_text())
@@ -86,6 +90,7 @@ class CalibCliHelpersTests(unittest.TestCase):
         self.assertEqual(doc["momentum_gev_c"], 0.85)
         phc = [step for step in doc["steps"] if isinstance(step, dict) and "hodo_hdphc" in step]
         self.assertEqual(len(phc), 2)
+        self.assertTrue(all(step["hodo_hdphc"]["hdphc_patience"] == 2 for step in phc))
         self.assertIn("dry-run", result.stdout)
 
     def test_list_does_not_restart_complete_run_unless_forced(self):
@@ -129,7 +134,7 @@ class CalibCliHelpersTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         doc = yaml.safe_load((self.root / "out/calib/run00105/calib_session.yml").read_text())
         self.assertTrue(doc["auto"])
-        self.assertEqual(doc["steps"], [{"hodo": {"hdphc_iter": 3}}])
+        self.assertEqual(doc["steps"], [{"hodo": {"hdphc_iter": 3, "hdphc_patience": 3}}])
         self.assertIn("--hdphc-iter 3", result.stdout)
         self.assertNotIn("--only", result.stdout)
 
