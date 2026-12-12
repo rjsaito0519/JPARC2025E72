@@ -1,5 +1,7 @@
 // c++
 #include <iostream>
+#include <cerrno>
+#include <cstdlib>
 #include <sys/stat.h>
 #include <fstream>
 #include <vector>
@@ -140,7 +142,7 @@ void print_drift_page(TCanvas* c, const TString& pdf_path)
 
 } // namespace
 
-Int_t analyze(TString path, TString particle, Bool_t debug){
+Int_t analyze(TString path, TString particle, Int_t expected_run, Bool_t debug){
     // +---------+
     // | setting |
     // +---------+
@@ -188,6 +190,12 @@ Int_t analyze(TString path, TString particle, Bool_t debug){
         return 1;
     }
     Int_t run_num = *run_number;
+    if (run_num != expected_run) {
+        std::cerr << "Error: requested run " << expected_run
+                  << " does not match input ROOT run_number " << run_num
+                  << "; no QA output or DCDRFT update was made." << std::endl;
+        return 1;
+    }
 
     // +--------------------------+
     // | prepare output root file |
@@ -329,8 +337,8 @@ Int_t analyze(TString path, TString particle, Bool_t debug){
 Int_t main(int argc, char** argv) {
 
     // -- check argments -----
-    if (argc < 3) {
-        std::cerr << "Usage: " << argv[0] << " <root file path> <particle> [--debug]" << std::endl;
+    if (argc < 5) {
+        std::cerr << "Usage: " << argv[0] << " <root file path> <particle> --expected-run <run> [--debug]" << std::endl;
         return 1;
     }
     TString path = argv[1];
@@ -340,16 +348,31 @@ Int_t main(int argc, char** argv) {
         return 1;
     }
 
+    Int_t expected_run = 0;
     Bool_t debug = kFALSE;
     for (Int_t i = 3; i < argc; ++i) {
-        if (TString(argv[i]) == "--debug") {
+        const TString option = argv[i];
+        if (option == "--debug") {
             debug = kTRUE;
+        } else if (option == "--expected-run" && i + 1 < argc) {
+            errno = 0;
+            char* end = nullptr;
+            long value = std::strtol(argv[++i], &end, 10);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 1 || value > 2147483647L) {
+                std::cerr << "Error: Invalid --expected-run value" << std::endl;
+                return 1;
+            }
+            expected_run = static_cast<Int_t>(value);
         } else {
-            std::cerr << "Error: Unknown option: " << argv[i] << std::endl;
-            std::cerr << "Usage: " << argv[0] << " <root file path> <particle> [--debug]" << std::endl;
+            std::cerr << "Error: Unknown or incomplete option: " << option << std::endl;
+            std::cerr << "Usage: " << argv[0] << " <root file path> <particle> --expected-run <run> [--debug]" << std::endl;
             return 1;
         }
     }
+    if (expected_run < 1) {
+        std::cerr << "Error: --expected-run is required" << std::endl;
+        return 1;
+    }
 
-    return analyze(path, particle, debug);
+    return analyze(path, particle, expected_run, debug);
 }

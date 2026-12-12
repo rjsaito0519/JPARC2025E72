@@ -173,7 +173,7 @@ def do_drift(run, suffix, args):
             else:
                 runner.backup_file(drift_path)
         runner.step(f"run{run:05d}: BLC_DRFT ({chamber(args)})" + (" QA-only" if fit_failed else ""))
-        command = f"{exe} {root} {suffix}"
+        command = f"{exe} {root} {suffix} --expected-run {run}"
         if args.debug or fit_failed:
             command += " --debug"
         try:

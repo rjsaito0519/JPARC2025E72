@@ -79,13 +79,14 @@ class QABeforeStopTests(unittest.TestCase):
              mock.patch.object(runner, "input_root", return_value=self.root), \
              mock.patch.object(run_dcprm, "_dc_session", return_value=self.session), \
              mock.patch.object(run_dcprm.calib_approval, "write_blocked", return_value=(True, "Hodo flag")), \
+             mock.patch.object(run_dcprm, "exclusive_param_lock", return_value=mock.MagicMock()), \
              mock.patch.object(runner, "step"), \
              mock.patch.object(runner, "sh", side_effect=lambda command, **_kw: commands.append(command)), \
              mock.patch.object(runner, "backup_file") as backup, \
              mock.patch.object(run_dcprm, "after_qa_slack", return_value=runner.EXIT_CHECK) as qa:
             result = run_dcprm.do_drift(2977, "K", self.args)
         self.assertEqual(result, runner.EXIT_CHECK)
-        self.assertEqual(commands, [f"/bin/BLC_DRFT {self.root} K --debug"])
+        self.assertEqual(commands, [f"/bin/BLC_DRFT {self.root} K --expected-run 2977 --debug"])
         backup.assert_not_called()
         qa.assert_called_once_with(2977, "drift", self.args, runner.EXIT_CHECK, session=self.session)
 

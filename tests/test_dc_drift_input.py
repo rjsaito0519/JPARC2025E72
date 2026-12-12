@@ -69,11 +69,12 @@ class DriftInvalidInputTests(unittest.TestCase):
              patch.object(run_dcprm, "exclusive_param_lock") as lock, \
              patch.object(run_dcprm.dc_qa_slack, "param_path", return_value=fixture.Path("/not-used")), \
              patch.object(run_dcprm.runner, "backup_file"), \
-             patch.object(run_dcprm.runner, "sh", side_effect=SystemExit(3)), \
+             patch.object(run_dcprm.runner, "sh", side_effect=SystemExit(3)) as execute, \
              patch("common.lib.calib_anomaly.remember_check_reason") as reason, \
              patch("common.lib.calib_anomaly.drift_graph_anomaly") as anomaly, \
              patch.object(run_dcprm, "after_qa_slack", return_value=3) as post:
             self.assertEqual(3, run_dcprm.do_drift(1, "K", args))
+        execute.assert_called_once_with("BLC_DRFT input.root K --expected-run 1")
         self.assertTrue(session["meta"]["qa_only"])
         self.assertTrue(session["meta"]["input_invalid"])
         self.assertIn("drift_input_invalid:", reason.call_args.args[1])

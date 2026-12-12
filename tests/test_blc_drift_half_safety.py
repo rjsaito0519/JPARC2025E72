@@ -31,7 +31,7 @@ class DriftHalfSafetyTests(unittest.TestCase):
         if cls.build_dir is not None:
             (cls.build_dir / "integration_evidence.json").write_text(json.dumps(cls.evidence, indent=2))
 
-    def execute(self, scenario, chamber="bcout", debug=False):
+    def execute(self, scenario, chamber="bcout", debug=False, expected_run=None, expect_pdf=True):
         type(self).next_run += 1
         run = self.next_run
         number = 2 if chamber == "bcout" else 1
@@ -65,16 +65,19 @@ class DriftHalfSafetyTests(unittest.TestCase):
         with uproot.recreate(target) as root:
             root["other_chamber_sentinel"] = "preserve existing map"
         before = target.read_bytes()
-        command = [str(self.binary), str(source), "K"] + (["--debug"] if debug else [])
+        expected_run = run if expected_run is None else int(expected_run)
+        command = [str(self.binary), str(source), "K", "--expected-run", str(expected_run)]
+        command += ["--debug"] if debug else []
         result = subprocess.run(command, capture_output=True, text=True, timeout=40, cwd=self.output)
         log = self.output / f"run{run:05d}.log"
         log.write_text(result.stdout + result.stderr)
         pdf = self.output / "img" / f"run{run:05d}" / f"run{run:05d}_BLC{number}_DRIFT_K.pdf"
-        type(self).evidence.append({"run": run, "scenario": scenario, "chamber": chamber,
+        type(self).evidence.append({"run": run, "expected_run": expected_run, "scenario": scenario, "chamber": chamber,
                                    "rc": result.returncode, "source": str(source),
                                    "target": str(target), "pdf": str(pdf), "log": str(log)})
-        self.assertTrue(pdf.is_file())
-        self.assertTrue(pdf.read_bytes().startswith(b"%PDF-"))
+        if expect_pdf:
+            self.assertTrue(pdf.is_file())
+            self.assertTrue(pdf.read_bytes().startswith(b"%PDF-"))
         return result, source, target, before
 
     def assert_expected_cdf(self, source, target, detector, plane, half, source_half=None):
@@ -119,6 +122,39 @@ class DriftHalfSafetyTests(unittest.TestCase):
         high = self.assert_expected_cdf(source, target, "BLC2b", 3, "hi", source_half="lo")
         np.testing.assert_array_equal(low, high)
         self.assertIn("wire 16-31 <- 0-15", result.stdout)
+
+    def test_requested_run_mismatch_stops_before_qa_and_preserves_both_run_params(self):
+        type(self).next_run += 1
+        requested_run = type(self).next_run
+        requested_target = self.output / "analyzer/param/DCDRFT/e72" / f"DCDriftParam_run{requested_run:05d}_K.root"
+        requested_target.parent.mkdir(parents=True, exist_ok=True)
+        with uproot.recreate(requested_target) as root:
+            root["requested_run_sentinel"] = "unchanged A"
+        requested_before = requested_target.read_bytes()
+
+        result, source, input_target, input_before = self.execute(
+            "good", expected_run=requested_run, expect_pdf=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"requested run {requested_run}", result.stderr)
+        self.assertIn("does not match input ROOT run_number", result.stderr)
+        self.assertEqual(input_target.read_bytes(), input_before)
+        self.assertEqual(requested_target.read_bytes(), requested_before)
+        run = int(source.stem.split("_")[0][3:])
+        pdf = self.output / "img" / f"run{run:05d}" / f"run{run:05d}_BLC2_DRIFT_K.pdf"
+        self.assertFalse(pdf.exists())
+
+    def test_matching_requested_run_writes_only_that_run(self):
+        requested_run = type(self).next_run + 1
+        other_target = self.output / "analyzer/param/DCDRFT/e72" / f"DCDriftParam_run{requested_run + 1:05d}_K.root"
+        other_target.parent.mkdir(parents=True, exist_ok=True)
+        with uproot.recreate(other_target) as root:
+            root["other_run_sentinel"] = "unchanged B"
+        other_before = other_target.read_bytes()
+        result, _, target, _ = self.execute("good", expected_run=requested_run)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.name, f"DCDriftParam_run{requested_run:05d}_K.root")
+        self.assertEqual(other_target.read_bytes(), other_before)
 
     def test_both_empty_or_nonempty_invalid_preserve_parameter_file(self):
         for scenario in ("both_empty", "nonempty_invalid"):
