@@ -69,7 +69,9 @@ def _bcin_d5_pin(source, subject):
             != calib_d5_provenance._successor_subject_sha(
                 subject, proof.get("parameters", [{}])[-1].get("sha"))):
         return None
-    encoded = json.dumps(proof, sort_keys=True, ensure_ascii=False).encode()
+    chain_identity = {key: value for key, value in proof.items()
+                      if key != "d5_dcgeo_scope_equivalence"}
+    encoded = json.dumps(chain_identity, sort_keys=True, ensure_ascii=False).encode()
     return "d5-chain:" + hashlib.sha256(encoded).hexdigest()
 
 

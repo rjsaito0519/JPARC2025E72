@@ -303,6 +303,46 @@ class D5LedgerProvenanceTests(unittest.TestCase):
             "updated_at": self.snapshot["parent"]["updated_at"],
             "plan": {"steps": [{"name": "d5_pass", "opts": {"pass": 2}}]}}))
 
+    def test_completed_coordinator_accepts_current_dcgeo_hash_with_verified_d5_scope(self):
+        self.coordinator()
+        proof = self.derive()
+        parent = self.snapshot["parent"]
+        current_geo = next(row for row in parent["parameters"] if row["key"] == "DCGEO")
+        current_geo["sha"] = qa_session.file_sha256(Path(current_geo["path"]))
+        proof["parameters"][-1]["sha"] = "f" * 16
+        with patch.object(run_ledger.calib_d5_provenance, "derive", return_value=proof), \
+             patch.object(run_ledger, "hodo_group_memberships", return_value={}), \
+             patch("common.lib.dcgeo_scope.snapshot",
+                   return_value=proof["d5_dcgeo_scope_equivalence"]["scopes"]):
+            ledger = run_ledger.build_ledger([], runs=[1],
+                snapshotter=lambda _run: copy.deepcopy(self.snapshot), now="2026-12-07T14:00:00Z")
+        result = ledger["runs"]["1"]
+        self.assertFalse(result["issues"])
+        self.assertEqual("", run_ledger.sheet_row(result)["要確認"])
+        self.assertIn("親は承認対象外", run_ledger.sheet_row(result)["承認照合"])
+
+    def test_completed_coordinator_does_not_hide_changed_scope_or_unknown_parent_missing(self):
+        self.coordinator()
+        proof = self.derive()
+        proof["parameters"][-1]["sha"] = "f" * 16
+        altered = copy.deepcopy(proof["d5_dcgeo_scope_equivalence"]["scopes"])
+        altered["BcIn"]["sha256"] = "e" * 64
+        with patch.object(run_ledger.calib_d5_provenance, "derive", return_value=proof), \
+             patch.object(run_ledger, "hodo_group_memberships", return_value={}), \
+             patch("common.lib.dcgeo_scope.snapshot", return_value=altered):
+            ledger = run_ledger.build_ledger([], runs=[1],
+                snapshotter=lambda _run: copy.deepcopy(self.snapshot), now="2026-12-07T14:00:00Z")
+        self.assertIn("parent: QA/対象の未確認あり", ledger["runs"]["1"]["issues"])
+
+        self.snapshot["parent"]["missing"].append("decode:D5")
+        with patch.object(run_ledger.calib_d5_provenance, "derive", return_value=proof), \
+             patch.object(run_ledger, "hodo_group_memberships", return_value={}), \
+             patch("common.lib.dcgeo_scope.snapshot",
+                   return_value=proof["d5_dcgeo_scope_equivalence"]["scopes"]):
+            ledger = run_ledger.build_ledger([], runs=[1],
+                snapshotter=lambda _run: copy.deepcopy(self.snapshot), now="2026-12-07T14:00:00Z")
+        self.assertIn("parent: QA/対象の未確認あり", ledger["runs"]["1"]["issues"])
+
     def test_completed_coordinator_duplicate_is_contextual_not_an_approval(self):
         self.coordinator()
         result = self.record()

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import yaml
 
-from . import calib_snapshot, config, calib_d5_provenance
+from . import calib_snapshot, config, calib_d5_provenance, qa_session
 from .calib_state_io import write_json
 
 MACHINE_HEADERS = ['run_key', 'run番号', '元情報', '開始', '終了', '所要時間', '粒子', '運動量(原文)', 'タイトル',
@@ -382,8 +382,26 @@ def _d5_coordinator_context(run, snapshot, evidence):
     observed = {row.get('key'): row for row in parent.get('parameters') or []}
     for pin in evidence['parameters']:
         row = observed.get(pin['key']) or {}
-        if (row.get('missing') or row.get('sha') != pin['sha']
-                or row.get('path') != pin['path']):
+        if row.get('missing') or row.get('path') != pin['path']:
+            return False
+        if row.get('sha') == pin['sha']:
+            continue
+        if pin.get('key') != 'DCGEO':
+            return False
+        proof = evidence.get('d5_dcgeo_scope_equivalence') or {}
+        full_sha = str(proof.get('approved_raw_sha256') or '')
+        scopes = proof.get('scopes')
+        if (proof.get('schema') != 1 or len(full_sha) != 64
+                or not scopes or set(scopes) != {'BcIn', 'BcOut'}):
+            return False
+        try:
+            path = Path(row['path'])
+            if qa_session.file_sha256(path) != row.get('sha'):
+                return False
+            from . import dcgeo_scope
+            if dcgeo_scope.snapshot(path) != scopes:
+                return False
+        except (OSError, ValueError, KeyError, TypeError):
             return False
     path = Path(config.OUTPUT_DIR) / 'calib' / f'run{int(run):05d}' / 'calib_dispatch_state.json'
     try:

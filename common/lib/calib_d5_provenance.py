@@ -258,6 +258,7 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
             "d5_pos_exec_id": pos["exec_id"], "d5_layer_exec_id": layers[0]["exec_id"],
             "parameters": [_param(current, "DCTDC"), _param(current, "DCDRFT"),
                            {**geo, "sha": approved_geo_sha}],
+            "d5_dcgeo_scope_equivalence": copy.deepcopy(proof) if proof else None,
             "independent_current_bcin_approval": False, "manifest_pins": manifest_pins,
         }
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
