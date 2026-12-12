@@ -30,6 +30,15 @@ def rules_for(sheet_id, headers, row_count=1000):
     tag_cell = '$'+column_name(headers.index('タグ'))+'2'
     no_data = f'REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)データなし(\\s*;|$)")'
     unavailable = f'OR({no_data},REGEXMATCH(TO_TEXT({tag_cell}),"(^|;\\s*)使用不可(\\s*;|$)"))'
+    # Source/human memos can explicitly identify unusable data without tags.
+    # "Not junk", seen in the source ledger, is not an exclusion.
+    non_exclusion = "(^|[^a-z])(not|no)[ _-]+(a[ _-]+)?(dummy|junk)([^a-z]|$)"
+    explicit_unusable = []
+    for name in ('タグ', 'メモ', '元シートメモ', 'タイトル'):
+        cell = '$'+column_name(headers.index(name))+'2'
+        cleaned = f'REGEXREPLACE(LOWER(TO_TEXT({cell})),"{non_exclusion}"," ")'
+        explicit_unusable.append(f'REGEXMATCH({cleaned},"(^|[^a-z])(dummy|junk)([^a-z]|$)")')
+    unavailable = f'OR({unavailable},{",".join(explicit_unusable)})'
     add(headers.index('run_key'), unavailable, 'no_data',
         targets=[headers.index(header) for header in ('run_key', 'run番号', 'タイトル')])
     # Data quality is independent of calibration approval. Explicit exclusions
