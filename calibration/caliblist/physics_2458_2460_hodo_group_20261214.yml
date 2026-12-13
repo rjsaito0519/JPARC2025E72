@@ -1,0 +1,28 @@
+# Physics Hodo group; manually confirmed TDC windows on representative run 2460.
+# 2441/2443 are user-confirmed exclusions; they are not calibration members.
+# 2442 remains Hodo-eligible; DC/D5 2440 reference is plan-only and those lanes are disabled.
+HODO_GROUP:
+  runs: [2458, 2459, 2460]
+  representative_run: 2460
+  calib_particle: kaon
+  hdphc_iter: 10
+DEFAULT:
+  calib_particle: kaon
+  beam_particle: kaon
+  momentum: 0.735
+  charge: -1
+  hodo: true
+  bcout: true
+  bcin: true
+  d5: true
+  local: false
+  force: false
+  auto: false
+  dry_run: false
+  max_iter: 10
+  hdphc_iter: 10
+  hdphc_patience: 2
+RUN:
+  2458:
+  2459:
+  2460:
