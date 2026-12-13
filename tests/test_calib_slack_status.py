@@ -336,4 +336,109 @@ class ParentStatusTests(unittest.TestCase):
         self.assertIn("参照値使用", text)
         self.assertNotIn("✅ 承認済み", text.splitlines()[0])
 
+    def test_parent_links_only_to_the_current_lane_message_and_caches_permalink(self):
+        hold = {"id": "live", "source": "step_gate", "step": "dc_drift",
+                "index": 1, "decision": None, "lane": "bcout"}
+        self.lane("bcout", status="held", step="dc_drift", index=1, rc=0, hold=hold)
+        key = "step_gate:1:dc_drift:bcout:live"
+        self.thread(failures={key: {"text": "run02977 [bcout] DC確認待ち", "ts": "101.2"}})
+        lane_path = self.directory / "lanes/bcout/calib_dispatch_state.json"
+        before = lane_path.read_bytes()
+        permalink = "https://example.com/current-control"
+
+        def api(method, token, payload, **kwargs):
+            if method == "chat.getPermalink":
+                self.assertEqual(payload, {"channel": "C1", "message_ts": "101.2"})
+                self.assertFalse(kwargs["as_json"])
+                return True, {"permalink": permalink}, "ok"
+            self.assertEqual(method, "chat.update")
+            return True, {}, "ok"
+
+        with mock.patch.object(slack_notify, "_api", side_effect=api) as call:
+            self.assertEqual(status.refresh_parent(2977), (True, "updated"))
+            payload = next(c.args[2] for c in call.call_args_list if c.args[0] == "chat.update")
+            rendered = json.dumps(payload, ensure_ascii=False)
+            self.assertIn(f"<{permalink}|確認・操作>", rendered)
+            self.assertIn("*BcOut / BLC2:*", rendered)
+            self.assertNotIn("*Hodo:*", rendered)
+            self.assertEqual(status.refresh_parent(2977), (True, "unchanged"))
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(lane_path.read_bytes(), before)
+        note = slack_notify.load_state(2977)["failures"][key]
+        self.assertEqual(note["current_permalink"], {
+            "channel_id": "C1", "message_ts": "101.2", "url": permalink,
+        })
+
+    def test_same_hold_id_with_new_message_timestamp_invalidates_permalink_cache(self):
+        hold = {"id": "same-hold", "source": "step_gate", "step": "dc_drift",
+                "index": 1, "decision": None, "lane": "bcout"}
+        self.lane("bcout", status="held", step="dc_drift", index=1, rc=0, hold=hold)
+        key = "step_gate:1:dc_drift:bcout:same-hold"
+        self.thread(channel_id="C2", failures={key: {
+            "text": "current confirmation", "ts": "202.4",
+            "current_permalink": {"channel_id": "C1", "message_ts": "202.4",
+                                  "url": "https://example.com/old-control"},
+        }})
+        _text, targets = status.summary_text(2977, include_review_targets=True)
+        with mock.patch.object(slack_notify, "_api", return_value=(
+                True, {"permalink": "https://example.com/current-control"}, "ok")) as api:
+            links = status._resolve_review_links(2977, targets, "C2", "test")
+        self.assertEqual(links["bcout"], "https://example.com/current-control")
+        self.assertEqual(api.call_args.args[2], {"channel": "C2", "message_ts": "202.4"})
+        self.assertFalse(api.call_args.kwargs["as_json"])
+
+    def test_final_approval_link_uses_only_current_subject_key(self):
+        lane = self.lane("hodo", status="awaiting_final_approval", step="hodo_t0", opts={})
+        current_sha = "a1b2c3d4" + "0" * 56
+        current_key = f"awaiting_final_approval:{current_sha[:8]}"
+        self.thread(failures={current_key: {"text": "current final review", "ts": "303.1"}})
+        with mock.patch.object(status.calib_approval, "build_subject", return_value={"version": "current"}), \
+             mock.patch.object(status.calib_approval, "subject_sha", return_value=current_sha) as sha, \
+             mock.patch.object(status.calib_approval, "subject_missing", return_value=False), \
+             mock.patch.object(status.calib_approval, "is_process_complete", return_value=True):
+            _text, targets = status.summary_text(2977, include_review_targets=True)
+        sha.assert_called_once()
+        self.assertEqual(targets["hodo"]["key"], current_key)
+
+        self.thread(failures={"awaiting_final_approval:deadbeef": {
+            "text": "stale final review", "ts": "303.0"}})
+        with mock.patch.object(status.calib_approval, "build_subject", return_value={"version": "current"}), \
+             mock.patch.object(status.calib_approval, "subject_sha", return_value=current_sha), \
+             mock.patch.object(status.calib_approval, "subject_missing", return_value=False), \
+             mock.patch.object(status.calib_approval, "is_process_complete", return_value=True):
+            _text, stale_targets = status.summary_text(2977, include_review_targets=True)
+        self.assertEqual(stale_targets, {})
+
+    def test_stale_or_nonwaiting_lane_has_no_direct_review_link(self):
+        hold = {"id": "new-hold", "source": "step_gate", "step": "dc_drift",
+                "index": 1, "decision": None, "lane": "bcout"}
+        self.lane("bcout", status="held", step="dc_drift", index=1, rc=0, hold=hold)
+        self.thread(failures={"step_gate:1:dc_drift:bcout:old-hold": {
+            "text": "old message", "ts": "404.1"}})
+        _text, targets = status.summary_text(2977, include_review_targets=True)
+        self.assertEqual(targets, {})
+        for lane_status in ("running", "stopped", "approved"):
+            self.lane("bcout", status=lane_status, step="dc_drift", index=1, rc=0, hold=hold)
+            _text, targets = status.summary_text(2977, include_review_targets=True)
+            self.assertEqual(targets, {})
+
+    def test_permalink_failure_backoff_and_cache_hit_avoid_repeated_network(self):
+        hold = {"id": "live", "source": "step_gate", "step": "hodo_t0",
+                "index": 0, "decision": None, "lane": "hodo"}
+        self.lane("hodo", status="held", step="hodo_t0", index=0, rc=0, hold=hold)
+        key = "step_gate:0:hodo_t0:hodo:live"
+        self.thread(failures={key: {"text": "current confirmation", "ts": "505.1"}})
+        _text, targets = status.summary_text(2977, include_review_targets=True)
+        with mock.patch.object(status.time, "time", side_effect=[100.0, 100.0, 101.0, 401.0, 401.0, 402.0]), \
+             mock.patch.object(slack_notify, "_api", side_effect=[
+                 (False, {}, "temporary failure"),
+                 (True, {"permalink": "https://example.com/retry-control"}, "ok"),
+             ]) as api:
+            self.assertEqual(status._resolve_review_links(2977, targets, "C1", "test"), {})
+            self.assertEqual(status._resolve_review_links(2977, targets, "C1", "test"), {})
+            self.assertEqual(status._resolve_review_links(2977, targets, "C1", "test"), {})
+            self.assertIn("hodo", status._resolve_review_links(2977, targets, "C1", "test"))
+            self.assertIn("hodo", status._resolve_review_links(2977, targets, "C1", "test"))
+        self.assertEqual(api.call_count, 2)
+
 if __name__ == '__main__': unittest.main()

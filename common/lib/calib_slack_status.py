@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 import threading
+import time
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -108,7 +110,137 @@ def progress_tail(directory):
 
 
 #_____________________________________________________________________________
-def summary_text(run):
+def _state_signature(state):
+    payload = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+#_____________________________________________________________________________
+def _is_live_review_note(note):
+    if not isinstance(note, dict) or not isinstance(note.get("ts"), str) or not note["ts"]:
+        return False
+    text = str(note.get("text") or "")
+    terminal = (
+        "【中止】", "【承認済み", "【停止・再開・置き換えにより無効】",
+        "【状態更新・再実行により無効】", "【状態を照合できず無効】",
+        "【置き換え済み", "【選択済み】",
+    )
+    return not any(marker in text for marker in terminal)
+
+
+#_____________________________________________________________________________
+def _held_review_key(run, lane, state):
+    if lane not in LANES or state.get("status") != "held":
+        return None
+    hold = state.get("hold") or {}
+    if hold.get("decision") is not None:
+        return None
+    reason = str(hold.get("reason") or "")
+    if "phc_range_proposal:" in reason:
+        from . import phc_range_gate
+        if phc_range_gate.pending_phc_ask(int(run)):
+            return phc_range_gate.ask_slack_key(int(run))
+        return None
+    source = hold.get("source")
+    if source not in ("step_gate", "exit_check"):
+        return None
+    step = str(hold.get("step") or state.get("step") or "")
+    index = hold.get("index", state.get("index"))
+    hold_id = str(hold.get("id") or "")
+    if not step or not isinstance(index, int) or not hold_id:
+        return None
+    return f"{source}:{index}:{step}:{lane}:{hold_id}"
+
+
+#_____________________________________________________________________________
+def _review_state_paths(run, lane):
+    directory = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}"
+    return directory / "calib_dispatch_state.json", directory / "lanes" / lane / "calib_dispatch_state.json"
+
+
+#_____________________________________________________________________________
+def _review_target_still_current(run, lane, target):
+    parent_path, lane_path = _review_state_paths(run, lane)
+    with locked_path(parent_path):
+        parent = read_object(parent_path)
+    with locked_path(lane_path):
+        state = read_object(lane_path)
+    return (_state_signature(parent) == target.get("parent_sha")
+            and _state_signature(state) == target.get("lane_sha"))
+
+
+#_____________________________________________________________________________
+def _resolve_review_links(run, targets, channel, token):
+    """Resolve only current review messages; cache private permalinks in runtime state."""
+    links = {}
+    path = slack_notify.state_path(int(run))
+    for lane, target in targets.items():
+        if not _review_target_still_current(run, lane, target):
+            continue
+        key, ts = target.get("key"), target.get("ts")
+        if not isinstance(key, str) or not isinstance(ts, str) or not ts:
+            continue
+        with locked_path(path):
+            state = slack_notify.load_state(int(run))
+            if state.get("channel_id") != channel:
+                continue
+            note = (state.get("failures") or {}).get(key)
+            if not _is_live_review_note(note) or note.get("ts") != ts:
+                continue
+            cached = note.get("current_permalink") or {}
+            if (cached.get("channel_id") == channel and cached.get("message_ts") == ts
+                    and isinstance(cached.get("url"), str) and cached["url"].startswith("https://")):
+                links[lane] = cached["url"]
+                continue
+            retry = note.get("permalink_retry") or {}
+            try:
+                retry_after = float(retry.get("retry_after") or 0)
+            except (TypeError, ValueError, OverflowError):
+                retry_after = 0
+            if (retry.get("channel_id") == channel and retry.get("message_ts") == ts
+                    and retry_after > time.time()):
+                continue
+
+        ok, body, _message = slack_notify._api(
+            "chat.getPermalink", token,
+            {"channel": channel, "message_ts": ts}, as_json=False,
+        )
+        url = body.get("permalink") if ok and isinstance(body, dict) else None
+        try:
+            parsed = urlsplit(url) if isinstance(url, str) else None
+        except ValueError:
+            parsed = None
+        valid_url = bool(parsed and parsed.scheme == "https" and parsed.netloc)
+        if not _review_target_still_current(run, lane, target):
+            continue
+        with locked_path(path):
+            state = slack_notify.load_state(int(run))
+            if state.get("channel_id") != channel:
+                continue
+            failures = state.get("failures") or {}
+            note = failures.get(key)
+            if not _is_live_review_note(note) or note.get("ts") != ts:
+                continue
+            if valid_url:
+                note["current_permalink"] = {
+                    "channel_id": channel, "message_ts": ts, "url": url,
+                }
+                note.pop("permalink_retry", None)
+                state["failures"] = failures
+                if slack_notify.save_state(int(run), state):
+                    links[lane] = url
+            else:
+                note["permalink_retry"] = {
+                    "channel_id": channel, "message_ts": ts,
+                    "retry_after": time.time() + 300.0,
+                }
+                state["failures"] = failures
+                slack_notify.save_state(int(run), state)
+    return links
+
+
+#_____________________________________________________________________________
+def summary_text(run, *, include_review_targets=False):
     directory = Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}"
     parent = read_object(directory / "calib_dispatch_state.json")
     states = {lane: read_object(directory / "lanes" / lane / "calib_dispatch_state.json") for lane in LANES}
@@ -129,6 +261,10 @@ def summary_text(run):
                                for state in states.values()))
     phases = []
     lines = []
+    review_targets = {}
+    slack_state = slack_notify.load_state(run)
+    failures = slack_state.get("failures") or {}
+    dispatch_rows = [("", parent)] + [(name, value) for name, value in states.items() if name in LANES]
     stamps = [str(parent["updated_at"])] if global_approved and parent.get("updated_at") else []
     latest = {}
     for row in progress_tail(directory):
@@ -144,18 +280,18 @@ def summary_text(run):
             label = (f"📎 参照値使用（run{source:05d}）" if source else "📎 参照値使用")
         else:
             phase, label = phase_of(state)
+        current_subject = None
+        current_subject_sha = None
         if phase == "awaiting":
             try:
-                subject = calib_approval.build_subject(run, state)
-                subject_sha = calib_approval.subject_sha(subject)
-                action = (slack_notify.load_state(run).get("failures") or {}).get(
-                    f"awaiting_final_approval:{subject_sha[:8]}",
-                )
+                current_subject = calib_approval.build_subject(run, state)
+                current_subject_sha = calib_approval.subject_sha(current_subject)
+                action = failures.get(f"awaiting_final_approval:{current_subject_sha[:8]}")
                 if "【中止】" in str((action or {}).get("text") or ""):
                     phase = "awaiting_cancelled"
                     label = "⏸ 処理完了・承認投稿を中止（再開相談待ち）"
             except (OSError, ValueError, TypeError, KeyError):
-                pass
+                current_subject = current_subject_sha = None
         if global_approved:
             phase, label = "approved", "✅ 承認済み"
         phases.append(phase)
@@ -183,6 +319,26 @@ def summary_text(run):
                 line += f"（直近: {detail}）"
             if row.get("at"):
                 stamps.append(str(row["at"]))
+        if not global_approved and lane in LANES:
+            action_key = None
+            if phase == "awaiting" and current_subject_sha and current_subject is not None:
+                try:
+                    if (calib_approval.is_process_complete(state)
+                            and not calib_approval.subject_missing(current_subject)):
+                        action_key = f"awaiting_final_approval:{current_subject_sha[:8]}"
+                except (OSError, ValueError, TypeError, KeyError):
+                    action_key = None
+            elif phase in ("waiting", "check"):
+                action_key = _held_review_key(run, lane, state)
+                if action_key and _action_status(run, action_key, parent, dispatch_rows) is not None:
+                    action_key = None
+            note = failures.get(action_key) if action_key else None
+            if _is_live_review_note(note):
+                review_targets[lane] = {
+                    "key": action_key, "ts": note["ts"],
+                    "lane_sha": _state_signature(state),
+                    "parent_sha": _state_signature(parent),
+                }
         if phase == "check":
             reason = str((state.get("hold") or {}).get("reason") or "")
             explanations = {"stale_input:": "入力の再decodeが必要", "qa_delivery_failed:": "QAの生成・送信を確認",
@@ -217,7 +373,7 @@ def summary_text(run):
     lines.insert(0, heading)
     if any(p in ("waiting", "check", "awaiting") for p in phases):
         action_notes = [
-            note for key, note in (slack_notify.load_state(run).get("failures") or {}).items()
+            note for key, note in failures.items()
             if key.startswith(("awaiting_final_approval:", "step_gate:", "exit_check:", "phc_range_ask"))
         ]
         terminal_markers = ("【中止】", "【承認済み", "【停止・再開・置き換えにより無効】",
@@ -235,11 +391,12 @@ def summary_text(run):
         except ValueError:
             pass
         lines.append(f"状態の最終更新: {stamp}")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    return (text, review_targets) if include_review_targets else text
 
 
 #_____________________________________________________________________________
-def summary_blocks(run, text):
+def summary_blocks(run, text, review_links=None):
     """Use Slack's layout blocks instead of a dense paragraph."""
     lines = text.splitlines()
     overall = lines[0].split(" — ", 1)[-1] if lines else "状態記録なし"
@@ -252,6 +409,9 @@ def summary_blocks(run, text):
             phase, _, stage = content.partition("｜")
             phase = phase.replace("処理完了・最終承認待ち", "最終承認待ち").replace("停止中（ユーザー操作）", "停止（ユーザー）")
             fields[name] = f"*{name}:* {phase}" + (f"｜{stage}" if stage else "")
+            lane = next((key for key, value in LABELS.items() if value == name), None)
+            if lane and review_links and lane in review_links:
+                fields[name] += f" · <{review_links[lane]}|確認・操作>"
             if reason:
                 context.append(f"{name}: {reason}")
         elif line.startswith("状態の最終更新:"):
@@ -273,8 +433,8 @@ def summary_blocks(run, text):
 
 
 #_____________________________________________________________________________
-def parent_layout(run, text):
-    blocks = summary_blocks(run, text)
+def parent_layout(run, text, review_links=None):
+    blocks = summary_blocks(run, text, review_links=review_links)
     heading, attachments, context = [], [], []
     for block in blocks:
         body = (block.get("text") or {}).get("text", "")
@@ -348,12 +508,10 @@ def refresh_review_colors(run, *, owner_check=None):
 
 #_____________________________________________________________________________
 def refresh_parent(run, *, config_path=None, owner_check=None):
-    """Update only the existing parent. Never create a thread or change calibration."""
+    """Update only the existing parent with links to current review controls."""
     path = slack_notify.state_path(run)
     with locked_path(path.with_name("slack_parent_status.json")):
-        text = summary_text(run)
-        layout = parent_layout(run, text)
-        signature = hashlib.sha256(json.dumps({"text": text, **layout}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        text, review_targets = summary_text(run, include_review_targets=True)
         cfg, status = slack_notify.load_slack_config(config_path)
         if status in ("missing", "disabled"):
             return True, f"slack skip: {status}"
@@ -365,6 +523,19 @@ def refresh_parent(run, *, config_path=None, owner_check=None):
             channel = state.get("channel_id")
             if not ts or channel != cfg["channel_id"]:
                 return True, "skip: no existing thread in current channel"
+        review_links = _resolve_review_links(run, review_targets, channel, cfg["token"])
+        review_links = {
+            lane: url for lane, url in review_links.items()
+            if lane in review_targets and _review_target_still_current(run, lane, review_targets[lane])
+        }
+        layout = parent_layout(run, text, review_links=review_links)
+        signature = hashlib.sha256(json.dumps(
+            {"text": text, **layout}, ensure_ascii=False, sort_keys=True,
+        ).encode()).hexdigest()
+        with locked_path(path):
+            state = slack_notify.load_state(run)
+            if state.get("thread_ts") != ts or state.get("channel_id") != channel:
+                return True, "thread changed during update; next cycle will refresh it"
             previous = state.get("header_status") or {}
             if (previous.get("signature"), previous.get("thread_ts"), previous.get("channel_id")) == (signature, ts, channel):
                 return True, "unchanged"
