@@ -414,7 +414,7 @@ class CalibCliHelpersTests(unittest.TestCase):
         self.assertEqual(state["index"], 0)
         self.assertEqual(state["opts"], {"pass": 1})
 
-    def test_ops_resume_refuses_to_skip_unverified_dc_ch_resi(self):
+    def write_stopped_dc_ch_resi_session(self, *, decision=None):
         run_dir = self.root / "out/calib/run00105"
         lane_dir = run_dir / "lanes/bcout"
         lane_dir.mkdir(parents=True)
@@ -435,7 +435,7 @@ class CalibCliHelpersTests(unittest.TestCase):
                 {"name": "dc_reso", "opts": {}},
             ],
         }
-        (lane_dir / "calib_dispatch_state.json").write_text(json.dumps({
+        state = {
             "run": 105, "status": "stopped", "finished": False,
             "step": "dc_ch_resi", "index": 2, "rc": 0,
             "steps": [
@@ -444,7 +444,32 @@ class CalibCliHelpersTests(unittest.TestCase):
                 {"index": 2, "step": "dc_ch_resi", "rc": 0},
             ],
             "plan": plan,
-        }))
+        }
+        if decision is not None:
+            state["hold"] = {
+                "decision": decision, "index": 2, "step": "dc_ch_resi",
+            }
+        (lane_dir / "calib_dispatch_state.json").write_text(json.dumps(state))
+        return run_dir
+
+    def test_ops_resume_without_continue_repeats_dc_ch_resi(self):
+        self.write_stopped_dc_ch_resi_session()
+
+        result = subprocess.run(
+            [sys.executable, str(self.scripts / "ops.py"), "resume", "105",
+             "--lane", "bcout", "--dry"],
+            capture_output=True, text=True, env=self.env, timeout=15,
+            cwd=str(self.root),
+        )
+        output = result.stderr + result.stdout
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("from_step=3/4", output)
+        self.assertIn(">>> calib_dispatch 3/4: dc_ch_resi", output)
+        self.assertIn("--only resi", output)
+        self.assertNotIn("dc_ch_resi resume evidence valid", output)
+
+    def test_ops_resume_refuses_to_skip_unverified_dc_ch_resi(self):
+        run_dir = self.write_stopped_dc_ch_resi_session(decision="continue")
         (run_dir / "progress.jsonl").write_text(json.dumps({
             "event": "substage", "lane": "bcout", "step": "dc_ch_resi",
             "stage": "resi[pass=1]", "rc": 0, "status": "done",
@@ -466,36 +491,7 @@ class CalibCliHelpersTests(unittest.TestCase):
         self.assertFalse((run_dir / "lanes/bcout/rewind_history").exists())
 
     def test_ops_resume_accepts_verified_dc_ch_resi_history(self):
-        run_dir = self.root / "out/calib/run00105"
-        lane_dir = run_dir / "lanes/bcout"
-        lane_dir.mkdir(parents=True)
-        session = (
-            "run: 105\ncalib_particle: kaon\nkaon: true\nforce: false\n"
-            "local: true\nmax_iter: 10\nsteps:\n  - dc_t0\n  - dc_drift\n"
-            "  - dc_ch_resi\n  - dc_reso\n"
-        )
-        (run_dir / "calib_session.yml").write_text(session)
-        (lane_dir / "session.yml").write_text(session)
-        plan = {
-            "calib_particle": "kaon", "force": False, "kaon": True,
-            "local": True, "max_iter": 10,
-            "steps": [
-                {"name": "dc_t0", "opts": {}},
-                {"name": "dc_drift", "opts": {}},
-                {"name": "dc_ch_resi", "opts": {}},
-                {"name": "dc_reso", "opts": {}},
-            ],
-        }
-        (lane_dir / "calib_dispatch_state.json").write_text(json.dumps({
-            "run": 105, "status": "stopped", "finished": False,
-            "step": "dc_ch_resi", "index": 2, "rc": 0,
-            "steps": [
-                {"index": 0, "step": "dc_t0", "rc": 0},
-                {"index": 1, "step": "dc_drift", "rc": 0},
-                {"index": 2, "step": "dc_ch_resi", "rc": 0},
-            ],
-            "plan": plan,
-        }))
+        run_dir = self.write_stopped_dc_ch_resi_session(decision="continue")
         progress = []
         for pass_number in range(1, 4):
             progress.append({
