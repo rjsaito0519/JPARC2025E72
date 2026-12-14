@@ -155,6 +155,49 @@ class SlackBotEnsureTests(unittest.TestCase):
         self.assertIn("bot_enabled", msg)
         spawn_tmux.assert_not_called()
 
+    def test_fresh_disconnected_heartbeat_refuses_duplicate(self):
+        self._write_hb(owner_token="active-instance", transport_status="disconnected")
+        with mock.patch.object(
+            self.sbe.local_notify_config, "load_slack_bot_config",
+            return_value=({"token": "x"}, "ok"),
+        ), mock.patch.object(self.sbe, "_spawn_bot_tmux") as spawn:
+            ok, message = self.sbe.ensure_slack_bot(required=True)
+        self.assertFalse(ok)
+        self.assertIn("disconnected", message)
+        self.assertIn("refusing a duplicate", message)
+        spawn.assert_not_called()
+
+    def test_startup_heartbeat_is_not_ready_until_connected(self):
+        acquired, message = self.sbe.acquire_instance_lock("startup-owner")
+        self.assertTrue(acquired, message)
+        self.addCleanup(self.sbe.release_instance_lock)
+        self.sbe.write_heartbeat(transport_status="starting")
+        self.assertFalse(self.sbe._wait_for_local_heartbeat(
+            owner_token="startup-owner", timeout_s=0.01,
+        ))
+
+    def test_readiness_checker_exception_publishes_unknown(self):
+        acquired, message = self.sbe.acquire_instance_lock("unknown-owner")
+        self.assertTrue(acquired, message)
+        self.addCleanup(self.sbe.release_instance_lock)
+        handler = mock.Mock()
+        handler.client.is_connected.side_effect = RuntimeError("not ready")
+        data = self.sbe.update_transport_status(handler)
+        self.assertEqual("unknown", data["transport_status"])
+        self.assertIn("transport_checked_at", data)
+
+    def test_connected_recovery_is_accepted_without_spawn(self):
+        self._write_hb(owner_token="active-instance", transport_status="connected",
+                       transport_checked_at=self.sbe._utc_now())
+        with mock.patch.object(
+            self.sbe.local_notify_config, "load_slack_bot_config",
+            return_value=({"token": "x"}, "ok"),
+        ), mock.patch.object(self.sbe, "_spawn_bot_tmux") as spawn:
+            ok, message = self.sbe.ensure_slack_bot()
+        self.assertTrue(ok)
+        self.assertIn("connected", message)
+        spawn.assert_not_called()
+
     def test_local_dead_pid_is_stale(self):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         data = {

@@ -453,6 +453,11 @@ def serve_owned_socket_mode(handler, status_stop, *, poll_s=0.25):
     try:
         slack_bot_ensure.assert_instance_owner()
         handler.connect()
+        # The SDK owns reconnects; this is a passive readiness observation only.
+        try:
+            slack_bot_ensure.update_transport_status(handler)
+        except slack_bot_ensure.OwnershipLostError:
+            pass
         while not ownership_lost.wait(float(poll_s)):
             try:
                 slack_bot_ensure.assert_instance_owner()
@@ -502,7 +507,9 @@ def main():
     ownership_lost = slack_bot_ensure.ownership_lost_event()
     try:
         app = build_app(bot_cfg)
-        slack_bot_ensure.start_heartbeat_loop()
+        slack_bot_ensure.start_heartbeat_loop(
+            readiness_checker=lambda: slack_bot_ensure.socket_transport_status(handler)
+        )
         from common.lib import calib_slack_status
         status_stop = calib_slack_status.start_status_loop(
             config_path=a.config, owner_check=slack_bot_ensure.assert_instance_owner,

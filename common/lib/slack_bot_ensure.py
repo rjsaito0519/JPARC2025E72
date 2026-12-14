@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import fcntl
 import json
+import math
 import os
 import socket
 import subprocess
@@ -26,6 +27,7 @@ TMUX_SESSION = "e72_calib_slack_bot"
 HEARTBEAT_TTL_S = 90.0
 HEARTBEAT_INTERVAL_S = 30.0
 ENSURE_WAIT_S = 12.0
+TRANSPORT_STATUSES = {"connected", "disconnected", "unknown", "starting"}
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BOT_SCRIPT = PROJECT_ROOT / "calibration" / "scripts" / "calib_slack_bot.py"
 
@@ -139,6 +141,8 @@ def write_heartbeat(
     tmux_session: str = TMUX_SESSION,
     started_at: Optional[str] = None,
     owner_token: Optional[str] = None,
+    transport_status: str = "unknown",
+    transport_checked_at: Optional[str] = None,
 ) -> dict[str, Any]:
     global _INSTANCE_HEARTBEAT_PUBLISHED
     if _INSTANCE_LOCK_FD is None or not _INSTANCE_OWNER_TOKEN:
@@ -159,6 +163,9 @@ def write_heartbeat(
             _INSTANCE_OWNER_TOKEN
             and prev.get("owner_token") == _INSTANCE_OWNER_TOKEN
         )
+        status = str(transport_status or "unknown")
+        if status not in TRANSPORT_STATUSES:
+            status = "unknown"
         payload = {
             "host": host or _hostname(),
             "pid": int(pid if pid is not None else os.getpid()),
@@ -169,6 +176,8 @@ def write_heartbeat(
                 or now
             ),
             "updated_at": now,
+            "transport_status": status,
+            "transport_checked_at": transport_checked_at or now,
         }
         if active_token:
             payload["owner_token"] = active_token
@@ -445,6 +454,19 @@ def _spawn_bot_popen(owner_token: str) -> tuple[bool, str]:
 
 
 #_____________________________________________________________________________
+def _transport_is_ready(
+    data: Optional[dict[str, Any]], *, now: Optional[datetime] = None,
+) -> bool:
+    """Require a recent transport observation, separately from process liveness."""
+    if not isinstance(data, dict) or data.get("transport_status") != "connected":
+        return False
+    checked = _parse_utc(str(data.get("transport_checked_at") or ""))
+    if checked is None:
+        return False
+    age = max(0.0, ((now or datetime.now(timezone.utc)) - checked).total_seconds())
+    return age <= HEARTBEAT_TTL_S
+
+
 def _wait_for_local_heartbeat(
     *, owner_token: str, timeout_s: float = ENSURE_WAIT_S,
 ) -> bool:
@@ -456,6 +478,7 @@ def _wait_for_local_heartbeat(
             heartbeat_is_fresh(data)
             and str((data or {}).get("host") or "") == host
             and str((data or {}).get("owner_token") or "") == owner_token
+            and _transport_is_ready(data)
         ):
             return True
         time.sleep(0.4)
@@ -517,9 +540,22 @@ def _existing_bot_status(
             "stop the legacy bot before starting the fenced version"
         )
     if heartbeat_is_fresh(data):
-        return True, (
-            f"slack bot already running on {data.get('host')} "
-            f"pid={data.get('pid')}"
+        transport = data.get("transport_status")
+        if transport is None:
+            return True, (
+                f"slack bot already running on {data.get('host')} "
+                f"pid={data.get('pid')}; legacy heartbeat, transport unverified"
+            )
+        if transport == "connected" and _transport_is_ready(data):
+            return True, (
+                f"slack bot already running on {data.get('host')} "
+                f"pid={data.get('pid')}; Socket Mode connected"
+            )
+        if transport == "connected":
+            transport = "unknown (missing or stale transport check)"
+        return False, (
+            f"Slack bot heartbeat is fresh but Socket Mode is {transport}; "
+            "retaining the owner/lock and refusing a duplicate start"
         )
     return None
 
@@ -582,16 +618,85 @@ def ensure_slack_bot(*, required: bool = False) -> tuple[bool, str]:
 
 
 #_____________________________________________________________________________
+def socket_transport_status(handler: Any) -> str:
+    """Inspect the builtin SDK connection locally; never send a health probe."""
+    try:
+        client = handler.client
+        connected = client.is_connected()
+        if connected is False:
+            return "disconnected"
+        if connected is not True:
+            return "unknown"
+        session = client.current_session
+        sock = session.sock if session is not None else None
+        if sock is None:
+            return "disconnected"
+        try:
+            fd = sock.fileno()
+            if type(fd) is not int:
+                return "unknown"
+            if fd < 0:
+                return "disconnected"
+            sock.getpeername()  # Local kernel metadata only; discard the address.
+        except OSError:
+            return "disconnected"
+        for name in ("current_session_runner", "current_app_monitor", "message_processor"):
+            alive = getattr(client, name).is_alive()
+            if alive is False:
+                return "disconnected"
+            if alive is not True:
+                return "unknown"
+        # Match the installed SDK's stale-pong threshold. A newly connected
+        # session may not have received its first pong yet.
+        last_pong = session.last_ping_pong_time
+        if last_pong is not None:
+            interval = session.ping_interval
+            if (type(last_pong) not in (int, float)
+                    or type(interval) not in (int, float)
+                    or not math.isfinite(last_pong) or not math.isfinite(interval)
+                    or interval <= 0):
+                return "unknown"
+            if max(0.0, time.time() - last_pong) > interval * 4:
+                return "disconnected"
+        return "connected"
+    except Exception:
+        return "unknown"
+
+
+def _observed_transport_status(checker) -> str:
+    """Do not turn a truthy unknown result into verified readiness."""
+    try:
+        result = checker()
+    except Exception:
+        return "unknown"
+    if result is True:
+        return "connected"
+    if result is False:
+        return "disconnected"
+    if isinstance(result, str) and result in TRANSPORT_STATUSES:
+        return result
+    return "unknown"
+
+
+def update_transport_status(handler: Any) -> dict[str, Any]:
+    """Publish passive Socket Mode readiness without probing Slack."""
+    return write_heartbeat(
+        transport_status=socket_transport_status(handler),
+        transport_checked_at=_utc_now(),
+    )
+
+#_____________________________________________________________________________
 def start_heartbeat_loop(
     *,
     interval_s: float = HEARTBEAT_INTERVAL_S,
     tmux_session: str = TMUX_SESSION,
+    readiness_checker=None,
 ) -> None:
     """Write heartbeat now and keep refreshing until process exit."""
     global _heartbeat_stop
     if _INSTANCE_LOCK_FD is None or not _INSTANCE_OWNER_TOKEN:
         raise RuntimeError("Slack bot must acquire the instance lock before heartbeat")
-    write_heartbeat(tmux_session=tmux_session)
+    write_heartbeat(tmux_session=tmux_session, transport_status="starting")
     if _heartbeat_stop is not None:
         return
     stop = threading.Event()
@@ -600,7 +705,14 @@ def start_heartbeat_loop(
     def _loop() -> None:
         while not stop.wait(float(interval_s)):
             try:
-                write_heartbeat(tmux_session=tmux_session)
+                status = "starting"
+                if readiness_checker is not None:
+                    status = _observed_transport_status(readiness_checker)
+                write_heartbeat(
+                    tmux_session=tmux_session,
+                    transport_status=status,
+                    transport_checked_at=_utc_now(),
+                )
             except OwnershipLostError as exc:
                 print(f"[Error] {exc}; stopping Slack bot", flush=True)
                 _mark_ownership_lost(str(exc))
