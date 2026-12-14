@@ -55,3 +55,12 @@ wiki/
 *_cxx_ACLiC_dict_rdict.pcm
 AutoDict_*
 *.pcm
+
+# Private operational records; never publish
+.work/
+
+/AGENTS.md
+
+/CLAUDE.md
+
+/CLAUDE.local.md
