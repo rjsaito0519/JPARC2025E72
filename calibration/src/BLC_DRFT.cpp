@@ -148,7 +148,7 @@ void print_drift_page(TCanvas* c, const TString& pdf_path)
 
 } // namespace
 
-Int_t analyze(TString path, TString particle, Int_t expected_run, Bool_t debug){
+Int_t analyze(TString path, TString particle, Int_t expected_run, TString expected_chamber, Bool_t debug){
     // +---------+
     // | setting |
     // +---------+
@@ -177,7 +177,24 @@ Int_t analyze(TString path, TString particle, Int_t expected_run, Bool_t debug){
 
     const char* treeName = nullptr;
     TString in_or_out = "";
-    if (f->Get("bcout")) {
+    if (expected_chamber == "bcin") {
+        if (!f->Get("bcin")) {
+            std::cerr << "Error: requested BcIn input tree 'bcin' is missing; no QA output or DCDRFT update was made.\n";
+            return 1;
+        }
+        treeName = "bcin";
+        in_or_out = "1";
+    }
+    else if (expected_chamber == "bcout") {
+        if (!f->Get("bcout")) {
+            std::cerr << "Error: requested BcOut input tree 'bcout' is missing; no QA output or DCDRFT update was made.\n";
+            return 1;
+        }
+        treeName = "bcout";
+        in_or_out = "2";
+    }
+    else if (f->Get("bcout")) {
+        // Preserve the historical direct-CLI preference when no chamber is specified.
         treeName = "bcout";
         in_or_out = "2";
     }
@@ -436,7 +453,7 @@ Int_t main(int argc, char** argv) {
 
     // -- check argments -----
     if (argc < 5) {
-        std::cerr << "Usage: " << argv[0] << " <root file path> <particle> --expected-run <run> [--debug]" << std::endl;
+        std::cerr << "Usage: " << argv[0] << " <root file path> <particle> --expected-run <run> [--expected-chamber bcin|bcout] [--debug]" << std::endl;
         return 1;
     }
     TString path = argv[1];
@@ -447,6 +464,7 @@ Int_t main(int argc, char** argv) {
     }
 
     Int_t expected_run = 0;
+    TString expected_chamber = "";
     Bool_t debug = kFALSE;
     for (Int_t i = 3; i < argc; ++i) {
         const TString option = argv[i];
@@ -461,9 +479,15 @@ Int_t main(int argc, char** argv) {
                 return 1;
             }
             expected_run = static_cast<Int_t>(value);
+        } else if (option == "--expected-chamber" && i + 1 < argc) {
+            expected_chamber = argv[++i];
+            if (expected_chamber != "bcin" && expected_chamber != "bcout") {
+                std::cerr << "Error: --expected-chamber must be bcin or bcout" << std::endl;
+                return 1;
+            }
         } else {
             std::cerr << "Error: Unknown or incomplete option: " << option << std::endl;
-            std::cerr << "Usage: " << argv[0] << " <root file path> <particle> --expected-run <run> [--debug]" << std::endl;
+            std::cerr << "Usage: " << argv[0] << " <root file path> <particle> --expected-run <run> [--expected-chamber bcin|bcout] [--debug]" << std::endl;
             return 1;
         }
     }
@@ -472,5 +496,5 @@ Int_t main(int argc, char** argv) {
         return 1;
     }
 
-    return analyze(path, particle, expected_run, debug);
+    return analyze(path, particle, expected_run, expected_chamber, debug);
 }

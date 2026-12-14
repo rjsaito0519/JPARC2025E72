@@ -4,14 +4,124 @@ import copy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 
 import yaml
-from . import calib_approval, calib_runlist, config, input_check, qa_session
+from . import calib_approval, calib_runlist, config, hodo_group, input_check, qa_session
 from .calib_state_io import write_json
 from .dcgeo_calibration_lock import lock_runs
 
 LANES = ("bcin", "bcout", "d5")
+
+
+def _hodo_group_source(run, particle):
+    """Resolve a member's approved Hodo representative and its adopted params."""
+    group = hodo_group.group_for_run(int(run))
+    if group is None:
+        return None
+    if group["calib_particle"] != particle:
+        raise ValueError(
+            f"run{int(run):05d} Hodo group particle {group['calib_particle']} "
+            f"does not match reference particle {particle}"
+        )
+
+    representative = int(group["representative_run"])
+    state_path = (Path(config.OUTPUT_DIR) / "calib" / f"run{representative:05d}"
+                  / "lanes" / "hodo" / "calib_dispatch_state.json")
+    state = json.loads(state_path.read_text())
+    approval = state.get("approval") or {}
+    if (state.get("status") != "approved" or not calib_approval.is_process_complete(state)
+            or approval.get("via") not in ("slack", "web", "cli") or not approval.get("at")):
+        raise ValueError(f"Hodo representative run{representative:05d} is not manually approved")
+    subject = calib_approval.build_subject(representative, state)
+    if (subject.get("unverified") or subject.get("open_channel_flags")
+            or calib_approval.subject_missing(subject)
+            or not calib_approval.approval_subject_matches(approval, subject)
+            or subject.get("hodo_group_scope") != hodo_group.approval_scope(group)):
+        raise ValueError(f"Hodo representative run{representative:05d} approval is not current for its group")
+
+    suffix = "K" if particle == "kaon" else "Pi"
+    parameters = {}
+    approved_params = {row.get("key"): row for row in subject.get("params", [])}
+    for key, directory, prefix in (
+        ("HDPRM", "HDPRM", "HodoParam"), ("HDPHC", "HDPHC", "HodoPHCParam"),
+    ):
+        path = (Path(config.PARAM_DIR) / directory / config.SUB_DIR
+                / f"{prefix}_run{representative:05d}_{suffix}").resolve()
+        evidence = approved_params.get(key) or {}
+        actual_sha = qa_session.file_sha256(path)
+        evidence_path = Path(evidence["path"]).resolve() if evidence.get("path") else None
+        if (evidence.get("missing") is not False or evidence_path != path
+                or evidence.get("sha") != actual_sha):
+            raise ValueError(f"Hodo representative run{representative:05d} {key} is not the approved adopted file")
+        parameters[key] = {"path": str(path), "sha": actual_sha}
+
+    config_path = Path(group["config_path"]).resolve()
+    config_sha = qa_session.file_sha256(config_path)
+    identity = {
+        "group": hodo_group.approval_scope(group),
+        "config_path": str(config_path),
+        "config_sha": config_sha,  # audit only; unrelated YAML edits do not invalidate this pin
+        "representative_approval_subject_sha": calib_approval.subject_sha(subject),
+        "parameters": parameters,
+    }
+    pin_basis = {key: identity[key] for key in (
+        "group", "representative_approval_subject_sha", "parameters",
+    )}
+    identity["pin"] = hashlib.sha256(
+        json.dumps(pin_basis, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    return identity
+
+
+def _same_hodo_group_pin(saved, current):
+    """Compare approved scope and parameter evidence, ignoring raw YAML bytes."""
+    if not isinstance(saved, dict) or not isinstance(current, dict):
+        return False
+    return all(saved.get(key) == current.get(key) for key in (
+        "group", "representative_approval_subject_sha", "parameters", "pin",
+    ))
+
+
+def _bind_hodo_group_conf(conf_path, group_source):
+    """Bind a generated DC/D5 conf to its member's approved Hodo representative."""
+    replacements = {
+        "HDPRM:": Path(group_source["parameters"]["HDPRM"]["path"]),
+        "HDPHC:": Path(group_source["parameters"]["HDPHC"]["path"]),
+    }
+    relative = {
+        key: str(path.relative_to(Path(config.ANALYZER_DIR).resolve()))
+        for key, path in replacements.items()
+    }
+    path = Path(conf_path)
+    lines = path.read_text().splitlines()
+    found = {key: 0 for key in replacements}
+    output = []
+    for line in lines:
+        fields = line.split()
+        key = fields[0] if fields else ""
+        if key in replacements:
+            found[key] += 1
+            if len(fields) < 2:
+                raise ValueError(f"generated conf has an incomplete {key} entry: {path}")
+            fields[1] = relative[key]
+            line = "\t".join(fields)
+        output.append(line)
+    if any(count != 1 for count in found.values()):
+        raise ValueError(f"generated conf must contain one HDPRM and HDPHC entry: {path}")
+
+    mode = path.stat().st_mode & 0o777
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("\n".join(output) + "\n")
+        os.chmod(temporary_name, mode)
+        os.replace(temporary_name, path)
+    finally:
+        if os.path.exists(temporary_name):
+            os.unlink(temporary_name)
 
 
 def record_path(run):
@@ -115,6 +225,9 @@ def source_subjects(document):
         if successor is not None and _bcin_d5_pin(source, subject) != successor:
             raise ValueError("D5 successor approval changed during verification")
         pins[lane] = pin
+    hodo_source = _hodo_group_source(document["run"], document["particle"])
+    if hodo_source is not None:
+        pins["hodo_group"] = hodo_source["pin"]
     return pins
 
 
@@ -169,13 +282,28 @@ def _configuration_paths(document):
     target_user = Path(config.PARAM_DIR) / "USER" / config.SUB_DIR / f"UserParam_run{run:05d}"
     source_matrix = Path(config.PARAM_DIR) / "TM" / config.SUB_DIR / f"D5TransferMatrix_run{source:05d}"
     target_matrix = source_matrix.with_name(f"D5TransferMatrix_run{run:05d}")
+    hodo_source = _hodo_group_source(run, document["particle"])
+    expected_hodo = {}
+    if hodo_source is not None:
+        if not _same_hodo_group_pin(document.get("hodo_group"), hodo_source):
+            raise ValueError("approved Hodo group scope or representative parameters changed")
+        expected_hodo = {key: Path(row["path"]).resolve()
+                         for key, row in hodo_source["parameters"].items()}
+        required.update(expected_hodo.values())
+    elif document.get("hodo_group") is not None:
+        raise ValueError("prepared reference Hodo group is no longer configured")
     required.update(path.resolve() for path in (*expected.values(), source_matrix, target_matrix))
     if source_matrix.read_bytes() != target_matrix.read_bytes():
         raise ValueError("reference transfer matrices differ")
     for lane in LANES:
         runlist = Path(config.ANALYZER_DIR) / "runmanager/runlist" / config.SUB_DIR / f"{lane}_run{run:05d}.yml"
         conf = _conf_for_runlist(runlist, run)
-        params = input_check.read_conf_params(conf, keys=("DCTDC", "DCDRFT", "DCGEO", "USER", "D5MTX"))
+        params = input_check.read_conf_params(
+            conf, keys=("DCTDC", "DCDRFT", "DCGEO", "USER", "D5MTX", "HDPRM", "HDPHC"),
+        )
+        if any(params.get(key, Path("/missing")).resolve() != value
+               for key, value in expected_hodo.items()):
+            raise ValueError("reference configuration does not use the approved Hodo group parameters")
         if any(params.get(key, Path("/missing")).resolve() != value.resolve() for key, value in expected.items()):
             raise ValueError("reference configuration does not use approved source parameters")
         if lane == "d5" and params.get("D5MTX", Path("/missing")).resolve() != target_matrix.resolve():
@@ -197,6 +325,7 @@ def prepare(run):
         if list(target_lanes.glob("*/calib_dispatch_state.json")):
             raise ValueError("target has its own calibration lane; do not replace it")
         pins = source_subjects(document)
+        hodo_source = _hodo_group_source(run, document["particle"])
         previous = copy.deepcopy(document)
         suffix = "K" if document["particle"] == "kaon" else "Pi"
         expected = {
@@ -225,6 +354,8 @@ def prepare(run):
             with target_matrix.open("xb") as stream:
                 stream.write(matrix_bytes)
         artifacts.extend([_artifact(source_matrix), _artifact(target_matrix)])
+        if hodo_source is not None:
+            artifacts.extend(_artifact(row["path"]) for row in hodo_source["parameters"].values())
         for lane in LANES:
             args = {"ref": source}
             if lane == "d5":
@@ -233,7 +364,15 @@ def prepare(run):
                 suffix if lane == "d5" else suffix+"_resi", **args)
             runlist = Path(config.ANALYZER_DIR) / "runmanager/runlist" / config.SUB_DIR / f"{lane}_run{run:05d}.yml"
             conf = _conf_for_runlist(runlist, run)
-            parameters = input_check.read_conf_params(conf, keys=("DCTDC", "DCDRFT", "DCGEO", "USER", "D5MTX"))
+            if hodo_source is not None:
+                _bind_hodo_group_conf(conf, hodo_source)
+            parameters = input_check.read_conf_params(
+                conf, keys=("DCTDC", "DCDRFT", "DCGEO", "USER", "D5MTX", "HDPRM", "HDPHC"),
+            )
+            if any(parameters.get(key, Path("/missing")).resolve()
+                   != Path(row["path"]).resolve()
+                   for key, row in (hodo_source["parameters"].items() if hodo_source else [])):
+                raise ValueError(f"{lane} conf does not use the approved Hodo group parameters")
             if any(parameters.get(key, Path("/missing")).resolve() != value.resolve()
                    for key, value in expected.items()):
                 raise ValueError(f"{lane} fell back to non-reference parameters")
@@ -249,6 +388,7 @@ def prepare(run):
             raise ValueError("source approval changed while preparing reference configs")
         if any(qa_session.file_sha256(Path(row["path"])) != row["sha"] for row in artifacts):
             raise ValueError("reference inputs changed during configuration")
+        document["hodo_group"] = hodo_source
         if not _configuration_paths(document) <= {Path(row["path"]).resolve() for row in artifacts}:
             raise ValueError("reference configuration evidence is incomplete")
         from datetime import datetime, timezone
@@ -262,7 +402,8 @@ def prepare(run):
                 "artifacts": previous.get("artifacts"),
             })
         document.update(status="prepared", source_subjects=pins, artifacts=artifacts,
-                        prepared_at=prepared_at, reconciliation_history=history)
+                        hodo_group=hodo_source, prepared_at=prepared_at,
+                        reconciliation_history=history)
         write_json(path, document)
         return document
 

@@ -74,12 +74,27 @@ class DriftInvalidInputTests(unittest.TestCase):
              patch("common.lib.calib_anomaly.drift_graph_anomaly") as anomaly, \
              patch.object(run_dcprm, "after_qa_slack", return_value=3) as post:
             self.assertEqual(3, run_dcprm.do_drift(1, "K", args))
-        execute.assert_called_once_with("BLC_DRFT input.root K --expected-run 1")
+        execute.assert_called_once_with("BLC_DRFT input.root K --expected-run 1 --expected-chamber bcout")
         self.assertTrue(session["meta"]["qa_only"])
         self.assertTrue(session["meta"]["input_invalid"])
         self.assertIn("drift_input_invalid:", reason.call_args.args[1])
         anomaly.assert_not_called()
         post.assert_called_once()
+
+    def test_bcin_drift_call_pins_the_requested_chamber(self):
+        args = SimpleNamespace(debug=False, force=False, bcin=True, kaon=True)
+        with patch.object(run_dcprm.runner, "require_bins", return_value=("BLC_DRFT",)), \
+             patch.object(run_dcprm.runner, "input_root", return_value="bcin.root"), \
+             patch.object(run_dcprm, "_dc_session", return_value={"meta": {}}), \
+             patch.object(run_dcprm.calib_approval, "write_blocked", return_value=(False, "")), \
+             patch.object(run_dcprm, "exclusive_param_lock"), \
+             patch.object(run_dcprm.dc_qa_slack, "param_path", return_value=fixture.Path("/not-used")), \
+             patch.object(run_dcprm.runner, "backup_file"), \
+             patch.object(run_dcprm.runner, "sh") as execute, \
+             patch("common.lib.calib_anomaly.drift_graph_anomaly", return_value=""), \
+             patch.object(run_dcprm, "after_qa_slack", return_value=0):
+            self.assertEqual(0, run_dcprm.do_drift(2, "K", args))
+        execute.assert_called_once_with("BLC_DRFT bcin.root K --expected-run 2 --expected-chamber bcin")
 
     def test_invalid_input_has_no_continue_action(self):
         reason = "drift_input_invalid: empty plane; DCDRFT not updated"

@@ -31,55 +31,68 @@ class DriftHalfSafetyTests(unittest.TestCase):
         if cls.build_dir is not None:
             (cls.build_dir / "integration_evidence.json").write_text(json.dumps(cls.evidence, indent=2))
 
-    def execute(self, scenario, chamber="bcout", debug=False, expected_run=None, expect_pdf=True, env_overrides=None):
+    def execute(self, scenario, chamber="bcout", debug=False, expected_run=None,
+                expected_chamber=None, include_other_chamber=False,
+                include_expected_chamber=True, expect_pdf=True, env_overrides=None):
         type(self).next_run += 1
-        run = self.next_run
-        number = 2 if chamber == "bcout" else 1
+        run = type(self).next_run
         source = self.inputs / f"run{run:05d}_{chamber}_{scenario}.root"
         edges = np.arange(-50., 451.)
         centers = (edges[:-1] + edges[1:]) / 2
         low = np.exp(-.5 * ((centers - 35.) / 10.) ** 2)
         high = np.exp(-.5 * ((centers - 85.) / 13.) ** 2)
         wire16 = 8 * np.exp(-.5 * ((centers - 15.) / 5.) ** 2)
+        actual_chambers = [chamber]
+        if include_other_chamber:
+            actual_chambers.append("bcin" if chamber == "bcout" else "bcout")
         with uproot.recreate(source) as root:
-            root.mktree(chamber, {"run_number": np.array([run], dtype=np.uint32)})
-            for side in ("a", "b"):
-                for plane in range(8):
-                    values = np.vstack([low * (1 + wire / 20) if wire < 16
-                                        else wire16 if wire == 16 else high for wire in range(32)])
-                    if side == "a" and plane == 2:
-                        if scenario in ("low_empty", "both_empty"):
-                            values[:16] = 0
-                        if scenario == "both_empty":
+            for actual in actual_chambers:
+                root.mktree(actual, {"run_number": np.array([run], dtype=np.uint32)})
+                number = 2 if actual == "bcout" else 1
+                for side in ("a", "b"):
+                    for plane in range(8):
+                        values = np.vstack([low * (1 + wire / 20) if wire < 16
+                                            else wire16 if wire == 16 else high for wire in range(32)])
+                        if actual == chamber and side == "a" and plane == 2:
+                            if scenario in ("low_empty", "both_empty"):
+                                values[:16] = 0
+                            if scenario == "both_empty":
+                                values[16:] = 0
+                            if scenario == "nonempty_invalid":
+                                values[:16] = 0
+                                values[:16, 20] = 100
+                        if actual == chamber and side == "b" and plane == 3 and scenario == "high_empty":
                             values[16:] = 0
-                        if scenario == "nonempty_invalid":
-                            values[:16] = 0
-                            values[:16, 20] = 100
-                    if side == "b" and plane == 3 and scenario == "high_empty":
-                        values[16:] = 0
-                    prefix = f"BLC{number}{side}_Hit_DriftTime"
-                    root[f"{prefix}_vs_HitPat_plane{plane}_K"] = (values, np.arange(33) - .5, edges)
-                    root[f"{prefix}_plane{plane}_K"] = (values.sum(axis=0), edges)
+                        prefix = f"BLC{number}{side}_Hit_DriftTime"
+                        root[f"{prefix}_vs_HitPat_plane{plane}_K"] = (values, np.arange(33) - .5, edges)
+                        root[f"{prefix}_plane{plane}_K"] = (values.sum(axis=0), edges)
         target = self.output / "analyzer/param/DCDRFT/e72" / f"DCDriftParam_run{run:05d}_K.root"
         target.parent.mkdir(parents=True, exist_ok=True)
         with uproot.recreate(target) as root:
             root["other_chamber_sentinel"] = "preserve existing map"
         before = target.read_bytes()
         expected_run = run if expected_run is None else int(expected_run)
+        expected_chamber = chamber if expected_chamber is None else expected_chamber
         command = [str(self.binary), str(source), "K", "--expected-run", str(expected_run)]
+        if include_expected_chamber:
+            command += ["--expected-chamber", expected_chamber]
         command += ["--debug"] if debug else []
         env = None
         if env_overrides:
             import os
             env = os.environ.copy()
             env.update({key: str(value) for key, value in env_overrides.items()})
-        result = subprocess.run(command, capture_output=True, text=True, timeout=40, cwd=self.output, env=env)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=40,
+                                 cwd=self.output, env=env)
         log = self.output / f"run{run:05d}.log"
         log.write_text(result.stdout + result.stderr)
+        number = 1 if expected_chamber == "bcin" else 2
         pdf = self.output / "img" / f"run{run:05d}" / f"run{run:05d}_BLC{number}_DRIFT_K.pdf"
-        type(self).evidence.append({"run": run, "expected_run": expected_run, "scenario": scenario, "chamber": chamber,
-                                   "rc": result.returncode, "source": str(source),
-                                   "target": str(target), "pdf": str(pdf), "log": str(log)})
+        type(self).evidence.append({"run": run, "expected_run": expected_run,
+                                   "expected_chamber": expected_chamber, "scenario": scenario,
+                                   "source_chamber": chamber, "rc": result.returncode,
+                                   "source": str(source), "target": str(target),
+                                   "pdf": str(pdf), "log": str(log)})
         if expect_pdf:
             self.assertTrue(pdf.is_file())
             self.assertTrue(pdf.read_bytes().startswith(b"%PDF-"))
@@ -127,6 +140,41 @@ class DriftHalfSafetyTests(unittest.TestCase):
         high = self.assert_expected_cdf(source, target, "BLC2b", 3, "hi", source_half="lo")
         np.testing.assert_array_equal(low, high)
         self.assertIn("wire 16-31 <- 0-15", result.stdout)
+
+    def test_expected_chamber_mismatch_stops_before_qa_and_preserves_param(self):
+        for source_chamber, requested_chamber in (("bcout", "bcin"), ("bcin", "bcout")):
+            with self.subTest(source=source_chamber, requested=requested_chamber):
+                result, source, target, before = self.execute(
+                    "good", chamber=source_chamber, expected_chamber=requested_chamber,
+                    expect_pdf=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("requested BcIn input tree" if requested_chamber == "bcin" else "requested BcOut input tree", result.stderr)
+                self.assertIn("is missing", result.stderr)
+                self.assertEqual(target.read_bytes(), before)
+                run = int(source.stem.split("_")[0][3:])
+                pdf = self.output / "img" / f"run{run:05d}" / f"run{run:05d}_BLC{1 if requested_chamber == 'bcin' else 2}_DRIFT_K.pdf"
+                self.assertFalse(pdf.exists())
+
+    def test_both_trees_use_only_the_requested_chamber(self):
+        result, source, target, _ = self.execute(
+            "good", chamber="bcout", expected_chamber="bcin", include_other_chamber=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_expected_cdf(source, target, "BLC1a", 2, "lo")
+        with uproot.open(target) as root:
+            self.assertIn("BLC1a_Hit_DriftFunction_plane2-w0-15;1", root.keys())
+            self.assertFalse(any(key.startswith("BLC2") for key in root.keys()))
+
+    def test_legacy_cli_without_expected_chamber_keeps_default_bcout_selection(self):
+        result, source, target, _ = self.execute(
+            "good", chamber="bcout", include_other_chamber=True,
+            include_expected_chamber=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_expected_cdf(source, target, "BLC2a", 2, "lo")
+        with uproot.open(target) as root:
+            self.assertFalse(any(key.startswith("BLC1") for key in root.keys()))
 
     def test_requested_run_mismatch_stops_before_qa_and_preserves_both_run_params(self):
         type(self).next_run += 1

@@ -86,7 +86,7 @@ class QABeforeStopTests(unittest.TestCase):
              mock.patch.object(run_dcprm, "after_qa_slack", return_value=runner.EXIT_CHECK) as qa:
             result = run_dcprm.do_drift(2977, "K", self.args)
         self.assertEqual(result, runner.EXIT_CHECK)
-        self.assertEqual(commands, [f"/bin/BLC_DRFT {self.root} K --expected-run 2977 --debug"])
+        self.assertEqual(commands, [f"/bin/BLC_DRFT {self.root} K --expected-run 2977 --expected-chamber bcout --debug"])
         backup.assert_not_called()
         qa.assert_called_once_with(2977, "drift", self.args, runner.EXIT_CHECK, session=self.session)
 

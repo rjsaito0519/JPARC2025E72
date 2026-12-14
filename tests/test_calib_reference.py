@@ -1,10 +1,15 @@
 """Short runs can reference approved calibrations without inventing a fit approval."""
+from contextlib import nullcontext
 import copy
+import hashlib
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
+import yaml
 import test_phc_adaptive as fixture
-from common.lib import calib_reference as ref, calib_approval, calib_snapshot, config, run_ledger
+from common.lib import calib_reference, calib_reference as ref, calib_approval, calib_snapshot, config, hodo_group, run_ledger
 from common.lib.calib_state_io import write_json
 
 
@@ -13,6 +18,9 @@ class CalibrationReferenceTests(unittest.TestCase):
         fixture.AdaptivePhcTests.setUp(self)
         self.analyzer = self.root / "analyzer"
         patcher = patch.object(config, "ANALYZER_DIR", self.analyzer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(ref.hodo_group, "group_for_run", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.subject = {"particle": "kaon", "families": ["dc", "d5"],
@@ -241,6 +249,189 @@ class CalibrationReferenceTests(unittest.TestCase):
         before = ref.record_path(2209).read_bytes()
         calib_snapshot.snapshot_run(2209)
         self.assertEqual(before, ref.record_path(2209).read_bytes())
+
+
+
+class HodoGroupReferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.analyzer = self.root / "analyzer"
+        self.output = self.root / "output"
+        self.params = self.analyzer / "param"
+        for name, value in (("ANALYZER_DIR", self.analyzer), ("OUTPUT_DIR", self.output),
+                            ("PARAM_DIR", self.params), ("SUB_DIR", "e72")):
+            self.enterContext(patch.object(config, name, value))
+
+    def approved_group_fixture(self):
+        config_dir = self.root / "calibration/caliblist"
+        config_dir.mkdir(parents=True)
+        group_path = config_dir / "member_group.yml"
+        group_path.write_text(
+            "DEFAULT:\n  note: ignored by Hodo scope\n"
+            "HODO_GROUP:\n  runs: [2428, 2430]\n  representative_run: 2430\n"
+            "  calib_particle: kaon\n  hdphc_iter: 10\n"
+        )
+        hdprm = self.params / "HDPRM/e72/HodoParam_run02430_K"
+        hdphc = self.params / "HDPHC/e72/HodoPHCParam_run02430_K"
+        hdprm.parent.mkdir(parents=True)
+        hdphc.parent.mkdir(parents=True)
+        hdprm.write_bytes(b"approved HDPRM")
+        hdphc.write_bytes(b"approved HDPHC")
+        lane_state = self.output / "calib/run02430/lanes/hodo/calib_dispatch_state.json"
+        lane_state.parent.mkdir(parents=True)
+        lane_state.write_text(json.dumps({
+            "status": "approved", "finished": True, "rc": 0,
+            "approval": {"via": "slack", "at": "2026-12-13T00:00:00Z", "subject_sha": "approved"},
+        }))
+
+        def build_subject(run, state):
+            group = hodo_group.load_group(group_path)
+            params = []
+            for key, path in (("HDPRM", hdprm), ("HDPHC", hdphc)):
+                params.append({"key": key, "missing": False, "path": str(path.resolve()),
+                               "sha": hashlib.sha256(path.read_bytes()).hexdigest()[:16]})
+            marker = hashlib.sha256(json.dumps({
+                "scope": hodo_group.approval_scope(group),
+                "params": [(row["key"], row["sha"]) for row in params],
+            }, sort_keys=True).encode()).hexdigest()
+            return {"params": params, "hodo_group_scope": hodo_group.approval_scope(group),
+                    "families": ["hodo"], "unverified": [], "open_channel_flags": [],
+                    "missing": [], "marker": marker}
+
+        self.enterContext(patch.object(hodo_group, "group_for_run",
+                                       side_effect=lambda run: hodo_group.load_group(group_path)))
+        self.enterContext(patch.object(calib_reference.calib_approval, "is_process_complete",
+                                       return_value=True))
+        self.enterContext(patch.object(calib_reference.calib_approval, "build_subject",
+                                       side_effect=build_subject))
+        self.enterContext(patch.object(calib_reference.calib_approval, "subject_missing",
+                                       return_value=[]))
+        self.enterContext(patch.object(calib_reference.calib_approval, "subject_sha",
+                                       side_effect=lambda subject: subject["marker"]))
+        self.enterContext(patch.object(calib_reference.calib_approval, "approval_subject_matches",
+                                       side_effect=lambda approval, subject:
+                                       approval.get("subject_sha") == subject.get("marker")))
+        # Pin the current approved parameters as the fixture's approval subject.
+        state = json.loads(lane_state.read_text())
+        state["approval"]["subject_sha"] = build_subject(2430, state)["marker"]
+        lane_state.write_text(json.dumps(state))
+        return group_path, hdprm, hdphc
+
+    def test_group_pin_ignores_comments_and_unrelated_default_but_guards_scope_and_params(self):
+        group_path, hdprm, hdphc = self.approved_group_fixture()
+        with patch.object(calib_reference.calib_approval, "subject_sha",
+                          side_effect=lambda subject: subject["marker"]):
+            first = calib_reference._hodo_group_source(2428, "kaon")
+            original = group_path.read_text()
+            group_path.write_text("# harmless comment\n" + original.replace(
+                "note: ignored by Hodo scope", "note: changed unrelated default"))
+            second = calib_reference._hodo_group_source(2428, "kaon")
+            self.assertEqual(first["pin"], second["pin"])
+            self.assertNotEqual(first["config_sha"], second["config_sha"])
+            with self.assertRaisesRegex(ValueError, "does not match reference particle"):
+                calib_reference._hodo_group_source(2428, "pion")
+
+            group_path.write_text(original.replace("runs: [2428, 2430]", "runs: [2428, 2430, 2431]"))
+            with self.assertRaisesRegex(ValueError, "approval is not current for its group"):
+                calib_reference._hodo_group_source(2428, "kaon")
+            group_path.write_text(original)
+
+            hdprm.write_bytes(b"changed HDPRM")
+            with self.assertRaisesRegex(ValueError, "approval is not current for its group"):
+                calib_reference._hodo_group_source(2428, "kaon")
+
+    def test_prepare_uses_hodo_representative_and_independent_dc_source(self):
+        group_path, hdprm, hdphc = self.approved_group_fixture()
+        target, source = 2428, 2427
+        record = calib_reference.record_path(target)
+        record.parent.mkdir(parents=True)
+        record.write_text(json.dumps({
+            "schema": 1, "run": target, "source_run": source,
+            "lanes": list(calib_reference.LANES), "particle": "kaon",
+            "momentum": 0.735, "status": "planned",
+        }))
+        for key, name in (
+            ("DCTDC", f"DCTdcParam_run{source:05d}_K"),
+            ("DCDRFT", f"DCDriftParam_run{source:05d}_K.root"),
+            ("DCGEO", f"DCGeomParam_run{source:05d}_K"),
+        ):
+            path = self.params / key / "e72" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                "1 BLC1a 0 0 0 0 0 0 0 0 0 0 0\n"
+                "2 BLC2a 0 0 0 0 0 0 0 0 0 0 0\n" if key == "DCGEO" else key
+            )
+        source_matrix = self.params / "TM/e72" / f"D5TransferMatrix_run{source:05d}"
+        target_matrix = self.params / "TM/e72" / f"D5TransferMatrix_run{target:05d}"
+        source_matrix.parent.mkdir(parents=True)
+        source_matrix.write_bytes(b"matrix from DC/D5 source")
+        target_user = self.params / "USER/e72" / f"UserParam_run{target:05d}"
+        target_user.parent.mkdir(parents=True)
+        target_user.write_bytes(b"target windows preserved")
+
+        scope = hodo_group.approval_scope(hodo_group.load_group(group_path))
+        group_source = {
+            "group": scope, "config_path": str(group_path.resolve()),
+            "config_sha": hashlib.sha256(group_path.read_bytes()).hexdigest(),
+            "representative_approval_subject_sha": "approved-hodo-subject",
+            "parameters": {
+                "HDPRM": {"path": str(hdprm.resolve()), "sha": hashlib.sha256(hdprm.read_bytes()).hexdigest()[:16]},
+                "HDPHC": {"path": str(hdphc.resolve()), "sha": hashlib.sha256(hdphc.read_bytes()).hexdigest()[:16]},
+            },
+        }
+        group_source["pin"] = hashlib.sha256(json.dumps({
+            key: group_source[key] for key in ("group", "representative_approval_subject_sha", "parameters")
+        }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        pins = {"bcin": "bcin-approved", "bcout": "bcout-approved", "d5": "d5-approved",
+                "hodo_group": group_source["pin"]}
+
+        def create_runlist(mode, run, suffix, **kwargs):
+            lane = mode.lstrip("-")
+            conf = self.analyzer / "param/conf/e72" / f"analyzer_run{run:05d}_{lane}_K.conf"
+            conf.parent.mkdir(parents=True, exist_ok=True)
+            conf.write_text(
+                "USER: param/USER/e72/UserParam_run02428\n"
+                "HDPRM: param/HDPRM/example/HodoParam_e72_example\n"
+                "HDPHC: param/HDPHC/example/HodoPHCParam_e72_example\n"
+                f"DCTDC: param/DCTDC/e72/DCTdcParam_run{source:05d}_K\n"
+                f"DCDRFT: param/DCDRFT/e72/DCDriftParam_run{source:05d}_K.root\n"
+                f"DCGEO: param/DCGEO/e72/DCGeomParam_run{source:05d}_K\n"
+                f"D5MTX: param/TM/e72/D5TransferMatrix_run{target:05d}\n"
+            )
+            runlist = self.analyzer / "runmanager/runlist/e72" / f"{lane}_run{run:05d}.yml"
+            runlist.parent.mkdir(parents=True, exist_ok=True)
+            runlist.write_text(yaml.safe_dump({
+                "WORKDIR": str(self.analyzer),
+                "RUN": {f"run{run:05d}_K_{lane}": {"conf": f"param/conf/e72/{conf.name}"}},
+            }))
+
+        with patch.object(calib_reference, "source_subjects", return_value=pins), \
+             patch.object(calib_reference, "_hodo_group_source", return_value=group_source), \
+             patch.object(calib_reference, "lock_runs", side_effect=lambda runs: nullcontext()), \
+             patch.object(calib_reference.calib_runlist, "run_create_runlist", side_effect=create_runlist):
+            prepared = calib_reference.prepare(target)
+            lanes = calib_reference.snapshot_lanes(target, record.parent)
+            group_path.write_text("# comment change\n" + group_path.read_text().replace(
+                "note: ignored by Hodo scope", "note: unrelated default changed"))
+            lanes_after_yaml_only_edit = calib_reference.snapshot_lanes(target, record.parent)
+
+        self.assertEqual(prepared["source_run"], 2427)
+        self.assertEqual(prepared["hodo_group"]["group"]["representative_run"], 2430)
+        self.assertTrue(all(row["process_complete"] for row in lanes.values()))
+        self.assertNotIn(str(group_path.resolve()), {row["path"] for row in prepared["artifacts"]})
+        self.assertTrue(all(row["process_complete"] for row in lanes_after_yaml_only_edit.values()))
+        self.assertEqual(target_matrix.read_bytes(), source_matrix.read_bytes())
+        for lane in calib_reference.LANES:
+            conf = self.analyzer / "param/conf/e72" / f"analyzer_run{target:05d}_{lane}_K.conf"
+            params = __import__("common.lib.input_check", fromlist=["read_conf_params"]).read_conf_params(
+                conf, keys=("HDPRM", "HDPHC", "DCGEO", "DCTDC", "DCDRFT", "USER", "D5MTX"),
+            )
+            self.assertEqual(params["HDPRM"].resolve(), hdprm.resolve())
+            self.assertEqual(params["HDPHC"].resolve(), hdphc.resolve())
+            self.assertEqual(params["DCGEO"].name, f"DCGeomParam_run{source:05d}_K")
+            self.assertEqual(params["USER"].resolve(), target_user.resolve())
 
 
 if __name__ == "__main__":
