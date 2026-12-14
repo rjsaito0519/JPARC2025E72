@@ -16,7 +16,7 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parent.parent.parent
 sys.path.append(str(project_root))
 
-from common.lib import calib_binary_pin, calib_runlist, config, hodo_group
+from common.lib import calib_binary_pin, calib_hodo_binding, calib_runlist, config, hodo_group
 from common.lib.param import backup_file
 
 SCRATCH_RUNLIST_DIR = "scratch"
@@ -649,6 +649,19 @@ def seed_run_parameter(target: Path, template: Path):
 
 def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
     """Setup one run for hodo/bcin/bcout/d5/d5g4. Returns (yml, link, infos)."""
+    try:
+        group_hodo_params = calib_hodo_binding.resolve_group_params(
+            run_num, mode["yml_prefix"], suffixes,
+        )
+        if group_hodo_params:
+            for suffix in suffixes:
+                conf = (config.PARAM_DIR / "conf" / config.SUB_DIR
+                        / f"analyzer_run{run_num:05d}_{mode['mode_label']}_{suffix.split('_')[0]}.conf")
+                if conf.exists():
+                    calib_hodo_binding.validate_conf_entries(conf)
+    except (OSError, TypeError, ValueError) as error:
+        print(colored(f"Error: Hodo group parameter binding failed: {error}", "red"))
+        sys.exit(1)
     pinned_bin = calib_binary_pin.pin_executable(mode["bin"])
     SUB_DIR = config.SUB_DIR
     param_run = ref if ref is not None else run_num
@@ -670,6 +683,8 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
     conf_dir = config.PARAM_DIR / "conf"
 
     def resolve_param_rel_path(p_key, suffix_head):
+        if p_key in group_hodo_params:
+            return group_hodo_params[p_key]
         p_info = PARAM_DEFS[p_key]
         run_for_file = run_num if p_key in ("D5MTX:", "USER:") else param_run
         filename = f"{p_info['prefix']}{run_for_file:05d}"
@@ -774,7 +789,14 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
                 example_base = "analyzer_e72_example2.conf"
             else:
                 example_base = "analyzer_e72_example3.conf"
-            shutil.copy(resolve_conf_template(conf_dir, example_base), conf_target_file)
+            template = resolve_conf_template(conf_dir, example_base)
+            if group_hodo_params:
+                try:
+                    calib_hodo_binding.validate_conf_entries(template)
+                except (OSError, ValueError) as error:
+                    print(colored(f"Error: Hodo group parameter binding failed: {error}", "red"))
+                    sys.exit(1)
+            shutil.copy(template, conf_target_file)
 
         buf = []
         has_d5mtx = False
