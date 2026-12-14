@@ -166,6 +166,16 @@ class DriftHalfSafetyTests(unittest.TestCase):
             self.assertIn("BLC1a_Hit_DriftFunction_plane2-w0-15;1", root.keys())
             self.assertFalse(any(key.startswith("BLC2") for key in root.keys()))
 
+    def test_both_trees_explicit_bcout_uses_only_requested_chamber(self):
+        result, source, target, _ = self.execute(
+            "good", chamber="bcin", expected_chamber="bcout", include_other_chamber=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_expected_cdf(source, target, "BLC2a", 2, "lo")
+        with uproot.open(target) as root:
+            self.assertIn("BLC2a_Hit_DriftFunction_plane2-w0-15;1", root.keys())
+            self.assertFalse(any(key.startswith("BLC1") for key in root.keys()))
+
     def test_legacy_cli_without_expected_chamber_keeps_default_bcout_selection(self):
         result, source, target, _ = self.execute(
             "good", chamber="bcout", include_other_chamber=True,
