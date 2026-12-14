@@ -17,9 +17,40 @@ LABELS = {
 
 #_____________________________________________________________________________
 def _tokens(folder):
+    # Delivery/worker liveness is not part of the calibration subject. Keep
+    # authority and execution state, QA manifests, and approval/channel journals.
+    ignored = {
+        'worker_heartbeat.json',
+        'slack_thread.json',
+        'slack_parent_status.json',
+        'slack_bot_ops.json',
+    }
     paths = sorted(path for path in folder.rglob('*')
-                   if path.is_file() and (path.suffix == '.json' or path.name in ('approval_journal.jsonl', 'channel_flags.jsonl')))
-    return [(str(path), path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for path in paths]
+                   if path.is_file() and path.name not in ignored
+                   and (path.suffix == '.json' or path.name in
+                        ('approval_journal.jsonl', 'channel_flags.jsonl')))
+    tokens = []
+    for path in paths:
+        raw = path.read_bytes()
+        if path.suffix == '.json':
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                # Keep malformed input in the consistency set. Its normal
+                # reader reports unknown/invalid rather than losing the path.
+                tokens.append((str(path), hashlib.sha256(raw).hexdigest()))
+                continue
+            if (path == folder/'calib_dispatch_state.json'
+                    and isinstance(value, dict)
+                    and value.get('mode') == 'lane_coordinator'
+                    and value.get('status') == 'running'):
+                # A live coordinator rewrites this poll timestamp every 0.5 s.
+                # All status, lane, plan, stop, approval and owner fields remain
+                # in the token; completion timestamps remain authoritative.
+                value.pop('updated_at', None)
+            raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+        tokens.append((str(path), hashlib.sha256(raw).hexdigest()))
+    return tokens
 
 
 #_____________________________________________________________________________
