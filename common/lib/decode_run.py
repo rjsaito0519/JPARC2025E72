@@ -246,6 +246,8 @@ def calibration_inputs(yml):
             entry_keys = set(input_check.D5_TRACKING_PARAM_KEYS)
         elif binary == "Hodoscope":
             entry_keys = set(input_check.HODOSCOPE_PARAM_KEYS)
+        elif binary in ("BcInTracking", "BcOutTracking"):
+            entry_keys = set(input_check.BC_TRACKING_PARAM_KEYS)
         else:
             entry_keys = keys
         for line in conf.read_text().splitlines():

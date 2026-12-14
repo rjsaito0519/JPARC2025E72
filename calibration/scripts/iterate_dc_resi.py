@@ -173,7 +173,9 @@ def run_fit_loop(
     if do_preflight:
         suffix = "K" if kaon else "Pi"
         root = chamber_root(run, bcin)
-        stale = input_check.stale_params(root, suffix) if root.exists() else []
+        stale = input_check.stale_params(
+            root, suffix, keys=input_check.BC_TRACKING_PARAM_KEYS,
+        ) if root.exists() else []
         if not root.exists() or stale:
             reason = "missing" if not root.exists() else ("stale vs " + "; ".join(stale))
             runner.info(f"preflight decode ({reason})")

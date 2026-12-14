@@ -22,6 +22,8 @@ CALIB_PARAM_KEYS = ("HDPRM", "HDPHC", "DCGEO", "DCTDC", "DCDRFT")
 HODOSCOPE_PARAM_KEYS = ("USER", "HDPRM", "HDPHC")
 # D5Tracking uses raw BHT/BAC windows for beam flags, not corrected Hodo times.
 D5_TRACKING_PARAM_KEYS = ("USER", "DCGEO", "DCTDC", "DCDRFT", "D5MTX")
+# BcIn/BcOutTracking load USER and DC managers; beam flags use raw TDC.
+BC_TRACKING_PARAM_KEYS = ("USER", "DCGEO", "DCTDC", "DCDRFT")
 RUNLIST_DIR = config.ANALYZER_DIR / "runmanager" / "runlist"
 _OTHER_SUFFIX = {"K": "Pi", "Pi": "K"}
 

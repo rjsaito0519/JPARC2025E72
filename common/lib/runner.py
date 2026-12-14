@@ -133,6 +133,8 @@ def input_root(run, tag, suffix, force):
         fail(f"{path} not found (create_runlist.py for {tag}, then decode)")
     if tag == "Hodo":
         return checked_root(path, suffix, force, keys=input_check.HODOSCOPE_PARAM_KEYS)
+    if tag in ("BcIn", "BcOut"):
+        return checked_root(path, suffix, force, keys=input_check.BC_TRACKING_PARAM_KEYS)
     return checked_root(path, suffix, force)
 
 
