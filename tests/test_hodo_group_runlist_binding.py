@@ -215,5 +215,152 @@ class HodoGroupRunlistBindingTests(unittest.TestCase):
         self.assertFalse((self.paths["ANALYZER_DIR"] / "runmanager/runlist/e72/d5_run00012.yml").exists())
 
 
+    def remove_representative_params(self):
+        for directory, prefix in (("HDPRM", "HodoParam"), ("HDPHC", "HodoPHCParam")):
+            (self.paths["PARAM_DIR"] / directory / f"e72/{prefix}_run00011_K").unlink()
+
+    def assert_bootstrap_ready_for_dc(self):
+        for mode in ("bcin", "bcout", "d5"):
+            self.assert_target_hodo(self.generate(mode))
+        self.assertFalse((self.paths["OUTPUT_DIR"] / "calib").exists())
+
+    def test_native_init_creates_canonical_files_before_first_dc_without_hodo_fit(self):
+        from calibration.scripts import calib as launcher
+        self.remove_representative_params()
+        root = self.paths["DATA_DIR"] / "run00011_Hodo.root"
+
+        def create_hodo(mode, run, suffix, **kwargs):
+            self.assertEqual((mode, run, suffix), ("--hodo", 11, "0"))
+            self.generate("hodo", "0", run=11)
+
+        def decode(*args, **kwargs):
+            root.write_text("window ROOT fixture")
+
+        with patch.object(launcher.hodo_btof_monitor, "hodo_root", return_value=root), \
+                patch.object(launcher.calib_runlist, "run_create_runlist", side_effect=create_hodo), \
+                patch.object(launcher.decode_run, "run_decode", side_effect=decode), \
+                patch.object(launcher.calib_runlist, "announce_tdc_window"), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            launcher.do_init(11)
+        self.assertEqual(stopped.exception.code, 0)
+        conf = self.paths["PARAM_DIR"] / "conf/e72/analyzer_run00011_hodo_0.conf"
+        self.assertEqual(self.params(conf)["HDPRM:"], "param/HDPRM/example/HodoParam_e72_example")
+        self.assertEqual(self.params(conf)["HDPHC:"], "param/HDPHC/e72/HodoPHCParam_run00011_0")
+        self.assert_bootstrap_ready_for_dc()
+
+    def test_native_init_existing_root_still_seeds_without_regenerating_root(self):
+        from calibration.scripts import calib as launcher
+        self.remove_representative_params()
+        root = self.paths["DATA_DIR"] / "run00011_Hodo.root"
+        root.write_text("existing window ROOT")
+        with patch.object(launcher.hodo_btof_monitor, "hodo_root", return_value=root), \
+                patch.object(launcher.calib_runlist, "run_create_runlist") as generate, \
+                patch.object(launcher.decode_run, "run_decode") as decode, \
+                patch.object(launcher.calib_runlist, "announce_tdc_window"), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            launcher.do_init(11)
+        generate.assert_not_called()
+        decode.assert_not_called()
+        self.assertEqual(root.read_text(), "existing window ROOT")
+        self.assert_bootstrap_ready_for_dc()
+
+    def test_native_list_prepares_representative_before_any_child_can_start_dc(self):
+        from calibration.scripts import calib as launcher
+        self.remove_representative_params()
+        entries = [(run, {"hodo": True, "bcin": True, "calib_particle": "kaon"})
+                   for run in (11, 12)]
+
+        def pool(*args, **kwargs):
+            self.assert_bootstrap_ready_for_dc()
+            return 0, {11: 0, 12: 0}
+
+        with patch.object(launcher.calib_list, "load_caliblist", return_value=entries), \
+                patch.object(launcher.hodo_group, "prepare_group_user_params", return_value=[]), \
+                patch.object(launcher.calib_runlist, "tdc_windows_ready", return_value=(True, None, "")), \
+                patch.object(launcher.calib_list, "run_caliblist_pool", side_effect=pool) as start, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            launcher.do_list(self.groups / "target.yml")
+        self.assertEqual(stopped.exception.code, 0)
+        start.assert_called_once()
+
+    def test_standalone_native_launch_existing_root_prepares_before_session_or_fork(self):
+        import sys
+        from calibration.scripts import calib as launcher
+        self.remove_representative_params()
+        root = self.paths["DATA_DIR"] / "run00011_Hodo.root"
+        root.write_text("existing window ROOT")
+
+        class BeforeSession(Exception):
+            pass
+
+        def session(*args, **kwargs):
+            self.assert_bootstrap_ready_for_dc()
+            raise BeforeSession()
+
+        with patch.object(sys, "argv", ["calib.py", "11", "--kaon", "--hodo", "--bcin"]), \
+                patch.object(launcher.cd, "read_state", return_value=None), \
+                patch.object(launcher.cd, "collect_lane_statuses", return_value={}), \
+                patch.object(launcher.cs, "ensure_session", side_effect=session), \
+                patch.object(launcher.hodo_btof_monitor, "hodo_root", return_value=root), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(BeforeSession):
+            launcher.main()
+        self.assertEqual(root.read_text(), "existing window ROOT")
+
+    def test_hodo_member_setup_prepares_representative_first_preserving_existing_values(self):
+        self.remove_representative_params()
+        existing = self.write_param("HDPRM", "e72/HodoParam_run00011_K", "preserved tuned HDPRM\n")
+        self.generate("hodo", "0", ref=11)
+        self.assertEqual(existing.read_text(), "preserved tuned HDPRM\n")
+        self.assertEqual(
+            (self.paths["PARAM_DIR"] / "HDPHC/e72/HodoPHCParam_run00011_K").read_bytes(),
+            (self.paths["PARAM_DIR"] / "HDPHC/example/HodoPHCParam_e72_example").read_bytes(),
+        )
+        self.assert_bootstrap_ready_for_dc()
+
+    def test_pion_group_bootstrap_seeds_pion_files_and_preserves_non_group_behavior(self):
+        self.write_group("target", [11, 12], 11, "pion")
+        self.generate("hodo", "0", run=11)
+        for directory, prefix in (("HDPRM", "HodoParam"), ("HDPHC", "HodoPHCParam")):
+            self.assertTrue((self.paths["PARAM_DIR"] / directory /
+                             f"e72/{prefix}_run00011_Pi").is_file())
+        conf = self.generate("hodo", "0", run=31)
+        self.assertEqual(self.params(conf)["HDPRM:"], "param/HDPRM/example/HodoParam_e72_example")
+        self.assertFalse((self.paths["PARAM_DIR"] / "HDPRM/e72/HodoParam_run00031_Pi").exists())
+
+
+    def test_dc_only_native_launch_keeps_missing_group_inputs_strict(self):
+        import sys
+        from calibration.scripts import calib as launcher
+        self.remove_representative_params()
+
+        class BeforeSession(Exception):
+            pass
+
+        def session(*args, **kwargs):
+            self.assertFalse((self.paths["PARAM_DIR"] / "HDPRM/e72/HodoParam_run00011_K").exists())
+            with self.assertRaises(SystemExit):
+                self.generate("bcin")
+            raise BeforeSession()
+
+        with patch.object(sys, "argv", ["calib.py", "11", "--kaon", "--bcin"]), \
+                patch.object(launcher.cd, "read_state", return_value=None), \
+                patch.object(launcher.cd, "collect_lane_statuses", return_value={}), \
+                patch.object(launcher.cs, "ensure_session", side_effect=session), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(BeforeSession):
+            launcher.main()
+
+    def test_native_dry_init_does_not_seed_missing_group_parameters(self):
+        from calibration.scripts import calib as launcher
+        self.remove_representative_params()
+        root = self.paths["DATA_DIR"] / "run00011_Hodo.root"
+        root.write_text("existing window ROOT")
+        with patch.object(launcher.hodo_btof_monitor, "hodo_root", return_value=root), \
+                patch.object(launcher.calib_runlist, "announce_tdc_window"), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            launcher.do_init(11, dry_run=True)
+        self.assertFalse((self.paths["PARAM_DIR"] / "HDPRM/e72/HodoParam_run00011_K").exists())
+        self.assertFalse((self.paths["PARAM_DIR"] / "HDPHC/e72/HodoPHCParam_run00011_K").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -169,8 +169,22 @@ def announce_chain(run, calib_particle, steps):
 
 
 #_____________________________________________________________________________
+def prepare_run_hodo_group_parameters(run):
+    """Prepare live group inputs before any native launcher starts its lanes."""
+    try:
+        group = hodo_group.group_for_run(run)
+        if group is not None:
+            from calibration.scripts.create_runlist import prepare_hodo_group_parameters
+            prepare_hodo_group_parameters(group)
+    except (OSError, TypeError, ValueError) as error:
+        runner.fail(f"Hodo group parameter preparation failed: {error}")
+
+
+#_____________________________________________________________________________
 def do_init(run, *, local=False, dry_run=False):
     """Ensure Hodo.root exists for window setting; do not start calib."""
+    if not dry_run:
+        prepare_run_hodo_group_parameters(run)
     root = hodo_btof_monitor.hodo_root(run)
     runner.info(f"calib --init run{run:05d} Hodo.root={root}")
     if root.is_file():
@@ -703,6 +717,8 @@ def do_list(path, *, cli_local=False, cli_dry=False, cli_force=False):
             runner.fail("HODO_GROUP members must use the same local/force/auto/dry_run options")
         if not cli_dry and not by_run[group["representative_run"]].get("dry_run"):
             try:
+                from calibration.scripts.create_runlist import prepare_hodo_group_parameters
+                prepare_hodo_group_parameters(group)
                 created_params = hodo_group.prepare_group_user_params(group)
             except (OSError, TypeError, ValueError) as error:
                 runner.fail(f"Hodo group UserParam preparation failed: {error}")
@@ -819,6 +835,9 @@ def main():
             steps, auto=a.auto, hdphc_iter=hdphc_iter, max_iter=max_iter,
         )
     )
+
+    if not a.dry_run and calib_lanes.LANE_HODO in want_lanes:
+        prepare_run_hodo_group_parameters(a.run)
 
     st = cd.read_state(a.run, lane="")
     lane_status = cd.collect_lane_statuses(a.run)

@@ -38,7 +38,7 @@ class CalibrationBinaryPinRunlistTests(unittest.TestCase):
                     create_runlist.calib_binary_pin,
                     "pin_executable",
                     return_value="/immutable/Hodoscope",
-                ) as pin:
+                ) as pin, mock.patch.object(create_runlist.hodo_group, "group_for_run", return_value=None):
                     runlist_path, _link, _infos = create_runlist.setup_calibration_run(
                         2309, create_runlist.MODES["hodo"], ["0"], None, None,
                     )

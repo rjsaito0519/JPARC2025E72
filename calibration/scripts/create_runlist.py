@@ -647,9 +647,35 @@ def seed_run_parameter(target: Path, template: Path):
                 os.unlink(temporary)
 
 
+
+def prepare_hodo_group_parameters(group):
+    """Seed missing live representative files before group decode/lane startup.
+
+    Hodo suffix 0 keeps its original conf bindings; these canonical particle
+    files provide the same initial values to concurrent DC lanes.
+    """
+    head = "K" if group["calib_particle"] == "kaon" else "Pi"
+    representative = int(group["representative_run"])
+    pending = []
+    for key in ("HDPRM:", "HDPHC:"):
+        info = PARAM_DEFS[key]
+        target = (config.PARAM_DIR / info["dir"] / config.SUB_DIR
+                  / f"{info['prefix']}{representative:05d}_{head}")
+        if not target.is_file():
+            template = resolve_param_template(info["dir"], info["tpl"], required=True)
+            pending.append((target, template))
+    for target, template in pending:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        seed_run_parameter(target, template)
+
+
 def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
     """Setup one run for hodo/bcin/bcout/d5/d5g4. Returns (yml, link, infos)."""
     try:
+        if mode["yml_prefix"] == "hodo":
+            group = hodo_group.group_for_run(run_num)
+            if group is not None:
+                prepare_hodo_group_parameters(group)
         group_hodo_params = calib_hodo_binding.resolve_group_params(
             run_num, mode["yml_prefix"], suffixes,
         )
