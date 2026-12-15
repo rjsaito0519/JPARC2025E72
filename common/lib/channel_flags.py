@@ -121,9 +121,14 @@ def open_needs_review(
 
 #_____________________________________________________________________________
 def write_blocked_by_flags(
-    run: int, mode: Optional[str] = None,
+    run: int, mode: Optional[str] = None, *,
+    exclude_modes: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
-    open_rows = open_needs_review(run, mode=mode)
+    excluded = set(exclude_modes)
+    open_rows = [
+        row for row in open_needs_review(run, mode=mode)
+        if str(row.get("mode") or "") not in excluded
+    ]
     if not open_rows:
         return False, ""
     sample = open_rows[0]

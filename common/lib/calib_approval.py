@@ -2225,27 +2225,45 @@ def dispatch_state_path(run: int) -> Path:
 
 
 #_____________________________________________________________________________
-def write_blocked(run: int, mode: str | None = None) -> tuple[bool, str]:
-    """True if param writes must be refused due to hold or open channel flags.
+def write_blocked(
+    run: int, mode: str | None = None, *,
+    exclude_modes: tuple[str, ...] = (), lane: str | None = None,
+) -> tuple[bool, str]:
+    """Refuse writes on run/target-lane holds or relevant channel reviews.
 
-    Blocks when status=held or hold_requested. Optional mode also blocks when
-    channel_flags has open needs_review for that mode (or any mode if mode is
-    None). Missing/unreadable state does not block. awaiting_final_approval /
-    approved do not block by themselves.
+    exclude_modes affects channel flags only, for explicitly unrelated stages.
+    It never bypasses a run or target-lane hold. Default callers still consider
+    every review mode. Missing/unreadable state does not block; final approval
+    states alone do not block either.
     """
-    path = dispatch_state_path(run)
-    if path.is_file():
+    from . import calib_lanes
+
+    parent = dispatch_state_path(run)
+    paths = [(None, parent)]
+    target_lane = lane if lane is not None else calib_lanes.active_lane()
+    if target_lane:
+        if target_lane not in calib_lanes.LANE_ORDER:
+            return True, f"unknown write lane ({target_lane})"
+        paths.append((target_lane, parent.parent / "lanes" / target_lane / parent.name))
+    for state_lane, path in paths:
+        if not path.is_file():
+            continue
         try:
             st = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             st = None
         if isinstance(st, dict):
+            scope = f"lane={state_lane} " if state_lane else ""
             if st.get("hold_requested") is True:
                 reason = st.get("hold_reason") or "hold_requested"
-                return True, f"hold_requested ({reason})"
+                return True, f"{scope}hold_requested ({reason})"
             if st.get("status") == "held":
                 hold = st.get("hold") if isinstance(st.get("hold"), dict) else {}
                 reason = hold.get("reason") or "held"
-                return True, f"status=held ({reason})"
+                return True, f"{scope}status=held ({reason})"
     from . import channel_flags
+    if exclude_modes:
+        return channel_flags.write_blocked_by_flags(
+            run, mode=mode, exclude_modes=exclude_modes,
+        )
     return channel_flags.write_blocked_by_flags(run, mode=mode)

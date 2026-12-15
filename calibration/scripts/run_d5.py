@@ -367,12 +367,22 @@ def write_summary(rows, s, tol):
     runner.info(f"summary: {path}")
 
 
+def position_write_blocked(run):
+    """DC/D5 writes do not consume independent Hodo parameter reviews."""
+    from common.lib import calib_approval
+
+    return calib_approval.write_blocked(
+        run, exclude_modes=("hdprm", "tof", "hdphc"), lane="d5",
+    )
+
+
+#_____________________________________________________________________________
 def write_ofs(run, r, s):
     """Apply residual ofs to DCGEO. Return False if a hold blocked the write."""
-    from common.lib import calib_approval
-    blocked, reason = calib_approval.write_blocked(run)
+    blocked, reason = position_write_blocked(run)
     if blocked:
         runner.warn(f"D5 ofs write blocked: {reason}")
+        calib_anomaly.remember_check_reason(run, f"write_blocked:d5_pos {reason}")
         return False
     runner.backup_file(dcgeo_path(run, s))
     opt = (f"--skip-xy --residual-offset BLC1a:{r['s']:.5f},{r['dy_a']:.5f} "
@@ -514,10 +524,10 @@ def do_pos(args, s):
     for run in written:
         r = rows[run]
         # Gate before PENDING so a blocked hold does not leave an orphan journal row.
-        from common.lib import calib_approval
-        blocked, reason = calib_approval.write_blocked(run)
+        blocked, reason = position_write_blocked(run)
         if blocked:
             runner.warn(f"D5 ofs write blocked: {reason}")
+            calib_anomaly.remember_check_reason(run, f"write_blocked:d5_pos {reason}")
             blocked_writes.append(run)
             continue
         geo = dcgeo_path(run, s)
