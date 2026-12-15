@@ -198,7 +198,11 @@ def _score_btof_impl(
             widths.append(det_width)
         total_n += seg_n
 
-    root.close()
+    try:
+        fixed_parameters = (_fixed_parameters_from_root(root, parameter_files)
+                            if scoring_version == 3 else None)
+    finally:
+        root.close()
     context = {"version": scoring_version, "particle": particle, "ftof": bool(ftof),
                "required_detectors": list(dets)}
     if input_selection:
@@ -207,7 +211,7 @@ def _score_btof_impl(
         primary = ["BHT", "CVC"] if ftof else ["BHT"]
         context.update(primary_detectors=primary, quality_policy=phc_quality.policy(quality_policy, version=scoring_version))
         if scoring_version == 3:
-            context["fixed_parameters"] = _fixed_parameters(path, parameter_files)
+            context["fixed_parameters"] = fixed_parameters
             from . import beam_selection
             selection = beam_selection.check(run, particle, path, parameter_files=parameter_files)
             if selection is not None:
@@ -378,25 +382,30 @@ def _unpack_schema_hash(parameter_files):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _fixed_parameters(path, parameter_files=None):
-    """Hash non-PHC inputs so ADC/T0/window changes cannot alter a running series."""
+def _fixed_parameters_from_root(root, parameter_files=None):
+    """Hash fixed inputs using an already open ROOT without taking ownership."""
     result = {}
-    with uproot.open(path) as root:
-        for name in ("HDPRM", "USER", "CMAP", "DIGIT", "UNPACK"):
-            key = "param/" + name
-            if key in root:
-                item = root[key]
-                content = "\n".join(str(line) for line in item.member("fLines")) if item.classname == "TMacro" else str(item)
-            elif (parameter_files or {}).get(name):
-                content = "\n".join(Path(parameter_files[name]).read_text().splitlines())
-            else:
-                result[name] = None
-                continue
-            if name == "UNPACK":
-                content = _stable_unpack_content(content)
-            result[name] = hashlib.sha256(content.encode()).hexdigest()
+    for name in ("HDPRM", "USER", "CMAP", "DIGIT", "UNPACK"):
+        key = "param/" + name
+        if key in root:
+            item = root[key]
+            content = "\n".join(str(line) for line in item.member("fLines")) if item.classname == "TMacro" else str(item)
+        elif (parameter_files or {}).get(name):
+            content = "\n".join(Path(parameter_files[name]).read_text().splitlines())
+        else:
+            result[name] = None
+            continue
+        if name == "UNPACK":
+            content = _stable_unpack_content(content)
+        result[name] = hashlib.sha256(content.encode()).hexdigest()
     result["UNPACK_SCHEMA"] = _unpack_schema_hash(parameter_files)
     return result
+
+
+def _fixed_parameters(path, parameter_files=None):
+    """Hash non-PHC inputs so ADC/T0/window changes cannot alter a running series."""
+    with uproot.open(path) as root:
+        return _fixed_parameters_from_root(root, parameter_files)
 
 
 def initial_candidate(run, *, particle_suffix="Pi", ftof=False, root_path=None, parameter_files=None):
