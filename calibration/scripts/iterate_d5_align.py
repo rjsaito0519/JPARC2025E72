@@ -435,33 +435,15 @@ def refine_bcin(a, runlist, pass_i):
 
 
 #_____________________________________________________________________________
-def main():
-    a = parse_args()
-    s = suffix_of(a.kaon)
+def _run_locked(a, s):
+    """Prepare mutable inputs and hold the run lock through the complete D5 chain."""
     mom = calib_runlist.resolve_d5_mom(a.run, a.mom)
-    if not MYRUN.is_file() and not a.dry_run:
-        runner.fail(f"myrun not found: {MYRUN}")
-    if not RUN_D5.is_file():
-        runner.fail(f"run_d5 not found: {RUN_D5}")
-    if not RUN_DCPRM.is_file():
-        runner.fail(f"run_dcprm not found: {RUN_DCPRM}")
-
-    p_norm, p_tag = d5_scratch_runlists(a.run, s)
-    runner.info(
-        f"iterate_d5_align run={a.run:05d} suffix={s} "
-        f"max_iter={a.max_iter} tol={a.tol} mom={mom}"
-        + (" dry-run" if a.dry_run else "")
-        + (" --local" if a.local else "")
-    )
-    runner.info("chain includes create_runlist --d5 and --bcin before loop")
-
-    prepare_runlists(a.run, a.kaon, mom, dry_run=a.dry_run)
+    prepare_runlists(a.run, a.kaon, mom, dry_run=False)
     bcin_runlist = resolve_bcin_runlist(
-        a.run, a.bcin_runlist, require_exists=not a.dry_run,
+        a.run, a.bcin_runlist, require_exists=True,
     )
 
-    if a.only_pass is not None and not a.dry_run:
-        # Fresh gated chain: pass 1 drops a leftover marker from a prior run.
+    if a.only_pass is not None:
         if a.only_pass == 1 and d5_converged_path(a.run).is_file():
             d5_converged_path(a.run).unlink()
         elif d5_already_converged(a.run, a.kaon):
@@ -470,27 +452,13 @@ def main():
             )
             sys.exit(runner.EXIT_SKIP)
 
-    if a.dry_run:
-        runner.step("iterate_d5_align dry-run")
-        print(f"[dry-run] {ref_cmd(a.run, a.kaon)}")
-        decode_run.run_decode(p_norm, dry_run=True, local=a.local)
-        decode_run.run_decode(p_tag, dry_run=True, local=a.local)
-        print(f"[dry-run] {pos_cmd(a.run, a.kaon, a.tol, a.force)}")
-        print("[dry-run] (pos exit 2: usual BLC1 tuning; pos exit 0: BLC1 consistency check)")
-        decode_run.run_decode(bcin_runlist, dry_run=True, local=a.local)
-        print(f"[dry-run] {resi_cmd(a.run, a.kaon, a.force)}")
-        print(f"[dry-run] repeat BLC1 resi → decode until converged (max {a.bcin_max_iter})")
-        decode_run.run_decode(bcin_runlist, dry_run=True, local=a.local)
-        print(f"[dry-run] … repeat until pos exit 0/1/3/4 or max-iter={a.max_iter}")
-        sys.exit(runner.EXIT_OK)
-
     from common.lib import calib_progress
 
     ok_driver = (runner.EXIT_OK, runner.EXIT_FAIL, runner.EXIT_NOT_CONVERGED,
                  runner.EXIT_CHECK, runner.EXIT_SKIP)
     last_rc = runner.EXIT_CHECK
 
-    def one_pass_unlocked(i, *, max_pass):
+    def one_pass(i, *, max_pass):
         nonlocal last_rc
         runner.step(f"iterate_d5_align pass {i}/{max_pass}")
 
@@ -549,14 +517,10 @@ def main():
             rc=rc_resi, status=status_resi,
         )
 
-    def one_pass(i, *, max_pass):
-        with lock_run(a.run):
-            return one_pass_unlocked(i, max_pass=max_pass)
-
     if a.only_pass is not None:
         one_pass(a.only_pass, max_pass=max(a.max_iter, a.only_pass))
         # NOT_CONVERGED path falls through after bcin_resi → EXIT_OK so
-        # dispatch can gate and Proceed to the next pass.
+        # dispatch can gate and proceed to the next pass.
         sys.exit(runner.EXIT_OK)
 
     if d5_converged_path(a.run).is_file():
@@ -569,6 +533,48 @@ def main():
     sys.exit(last_rc if last_rc in (runner.EXIT_OK, runner.EXIT_FAIL,
                                     runner.EXIT_CHECK, runner.EXIT_SKIP)
              else runner.EXIT_CHECK)
+
+
+def main():
+    a = parse_args()
+    s = suffix_of(a.kaon)
+    if not MYRUN.is_file() and not a.dry_run:
+        runner.fail(f"myrun not found: {MYRUN}")
+    if not RUN_D5.is_file():
+        runner.fail(f"run_d5 not found: {RUN_D5}")
+    if not RUN_DCPRM.is_file():
+        runner.fail(f"run_dcprm not found: {RUN_DCPRM}")
+
+    p_norm, p_tag = d5_scratch_runlists(a.run, s)
+    runner.info(
+        f"iterate_d5_align run={a.run:05d} suffix={s} "
+        f"max_iter={a.max_iter} tol={a.tol} mom={a.mom}"
+        + (" dry-run" if a.dry_run else "")
+        + (" --local" if a.local else "")
+    )
+    runner.info("chain includes create_runlist --d5 and --bcin before loop")
+
+    if a.dry_run:
+        mom = calib_runlist.resolve_d5_mom(a.run, a.mom)
+        prepare_runlists(a.run, a.kaon, mom, dry_run=True)
+        bcin_runlist = resolve_bcin_runlist(
+            a.run, a.bcin_runlist, require_exists=False,
+        )
+        runner.step("iterate_d5_align dry-run")
+        print(f"[dry-run] {ref_cmd(a.run, a.kaon)}")
+        decode_run.run_decode(p_norm, dry_run=True, local=a.local)
+        decode_run.run_decode(p_tag, dry_run=True, local=a.local)
+        print(f"[dry-run] {pos_cmd(a.run, a.kaon, a.tol, a.force)}")
+        print("[dry-run] (pos exit 2: usual BLC1 tuning; pos exit 0: BLC1 consistency check)")
+        decode_run.run_decode(bcin_runlist, dry_run=True, local=a.local)
+        print(f"[dry-run] {resi_cmd(a.run, a.kaon, a.force)}")
+        print(f"[dry-run] repeat BLC1 resi → decode until converged (max {a.bcin_max_iter})")
+        decode_run.run_decode(bcin_runlist, dry_run=True, local=a.local)
+        print(f"[dry-run] … repeat until pos exit 0/1/3/4 or max-iter={a.max_iter}")
+        sys.exit(runner.EXIT_OK)
+
+    with lock_run(a.run):
+        _run_locked(a, s)
 
 
 if __name__ == "__main__":

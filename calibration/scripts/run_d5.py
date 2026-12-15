@@ -31,6 +31,7 @@ The common x shift of BLC1 is degenerate with delta and is left unchanged.
 """
 
 import math
+from functools import wraps
 import re
 import shlex
 import sys
@@ -62,6 +63,15 @@ CONF_FILE_KEYS = ("UNPACK", "DIGIT", "CMAP", "USER", "HDPRM", "HDPHC", "DCGEO", 
                   "TPCPRM", "TPCPOS", "FLDMAP", "D5MTX")
 TAG = "bc1reso"
 POS_IMPROVE = 0.8  # a pos pass improves when its score shrinks below this fraction of the previous one
+
+
+def _serialized_runs(function):
+    """Keep direct helper calls under the same per-run lock as the CLI path."""
+    @wraps(function)
+    def wrapped(args, suffix):
+        with lock_runs(args.runs):
+            return function(args, suffix)
+    return wrapped
 
 
 def run_tag(run):
@@ -174,6 +184,7 @@ def make_runlists(runs, s):
     return p_norm, p_tag
 
 
+@_serialized_runs
 def do_ref(args, s):
     for run in args.runs:
         if not dcgeo_path(run, s).exists():
@@ -476,10 +487,17 @@ def check_pos_inputs(run, s, force):
     if not copy_matches(run, s):
         runner.fail(f"{ref_dcgeo_path(run, s)} does not match {dcgeo_path(run, s).name} "
                     f"(DCGEO changed after ref): run 'run_d5.py {run} ref' and decode again")
-    for root in (d5_root(run, s), d5_root(run, s, TAG)):
+    roots = (d5_root(run, s), d5_root(run, s, TAG))
+    for label, root in zip(("D5", "D5 reference"), roots):
+        try:
+            input_check.require_run_tree_identity(root, run, "d5")
+        except ValueError as error:
+            runner.fail(f"{label} input identity check failed before fit: {error}")
+    for root in roots:
         runner.checked_root(root, s, force, keys=input_check.D5_TRACKING_PARAM_KEYS)
 
 
+@_serialized_runs
 def do_pos(args, s):
     kaon = (s == "K")
     pos_sessions = {}

@@ -125,6 +125,72 @@ def stale_params(root_path, suffix, keys=CALIB_PARAM_KEYS, *, require_context=Fa
             if p.exists() and p.stat().st_mtime > t_root + 1.0]
 
 
+def _run_number_from_tree(tree, tree_name):
+    if tree.num_entries < 1:
+        raise ValueError(f"{tree_name} tree is empty")
+    if "run_number" not in tree.keys():
+        raise ValueError(f"{tree_name} tree has no run_number branch")
+    actual = tree["run_number"].array(entry_start=0, entry_stop=1, library="np")
+    if len(actual) != 1:
+        raise ValueError(f"{tree_name} tree has no readable run_number entry")
+    return int(actual[0])
+
+
+def _open_root(root_path):
+    import uproot
+    return uproot.open(root_path, handler=uproot.source.file.MemmapSource)
+
+
+def require_run_tree_identity(root_path, run, tree_name):
+    """Require a nonempty ROOT tree's first run_number to match the requested run."""
+    path = Path(root_path)
+    try:
+        with _open_root(path) as source:
+            if tree_name not in source:
+                raise ValueError(f"input has no {tree_name} tree")
+            actual_run = _run_number_from_tree(source[tree_name], tree_name)
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"cannot validate {path}: {type(error).__name__}: {error}") from error
+    if actual_run != int(run):
+        raise ValueError(
+            f"requested run {int(run)} does not match {tree_name} ROOT run_number {actual_run}"
+        )
+    return actual_run
+
+
+def require_run_chamber_identity(root_path, run, chamber):
+    """Reject a BLC fit input whose native chamber selection or run header is wrong."""
+    expected = str(chamber).lower()
+    if expected not in ("bcin", "bcout"):
+        raise ValueError(f"unsupported chamber {chamber!r}")
+    path = Path(root_path)
+    try:
+        with _open_root(path) as source:
+            has_bcin = "bcin" in source
+            has_bcout = "bcout" in source
+            if has_bcin and has_bcout:
+                raise ValueError("input contains both bcin and bcout trees; native selection is ambiguous")
+            selected = "bcout" if has_bcout else "bcin" if has_bcin else None
+            if selected is None:
+                raise ValueError("input contains neither bcin nor bcout tree")
+            if selected != expected:
+                raise ValueError(
+                    f"requested {expected}, but native selection would use {selected}"
+                )
+            actual_run = _run_number_from_tree(source[selected], selected)
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"cannot validate {path}: {type(error).__name__}: {error}") from error
+    if actual_run != int(run):
+        raise ValueError(
+            f"requested run {int(run)} does not match input ROOT run_number {actual_run}"
+        )
+    return actual_run
+
+
 def check_input(root_path, suffix, force=False, keys=CALIB_PARAM_KEYS):
     """Return True if root_path is fine to calibrate with.
 

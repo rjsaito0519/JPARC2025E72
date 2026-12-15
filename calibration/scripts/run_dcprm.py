@@ -19,11 +19,12 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from common.lib.param import exclusive_param_lock  # noqa: E402
-from common.lib.dcgeo_calibration_lock import lock_runs  # noqa: E402
+from common.lib.dcgeo_calibration_lock import lock_runs, serialized  # noqa: E402
 from common.lib import (  # noqa: E402
     calib_approval,
     calib_auto,
     config,
+    input_check,
     dc_qa_slack,
     qa_session,
     runner,
@@ -110,10 +111,15 @@ def after_qa_slack(run, mode, args, rc, session=None):
     return rc
 
 
+@serialized
 def fit_and_update(run, suffix, args, exe_name, ptype, mode):
     """One chamber: run exe_name on its decode, then update_param.py ptype for that chamber."""
     (exe,) = runner.require_bins(exe_name)
     root = runner.input_root(run, chamber(args), suffix, args.force)
+    try:
+        input_check.require_run_chamber_identity(root, run, chamber(args))
+    except ValueError as error:
+        runner.fail(f"BLC input identity check failed before fit: {error}")
     session = _dc_session(run, suffix, args, mode, root)
     runner.step(f"run{run:05d}: {exe_name} ({chamber(args)})")
     try:
@@ -174,10 +180,15 @@ def do_resi(run, suffix, args):
     return fit_and_update(run, suffix, args, "BLC_residual", "residual", "resi")
 
 
+@serialized
 def do_drift(run, suffix, args):
     """BLC_DRFT writes the DCDRFT ROOT param itself; back it up first."""
     (exe,) = runner.require_bins("BLC_DRFT")
     root = runner.input_root(run, chamber(args), suffix, args.force)
+    try:
+        input_check.require_run_chamber_identity(root, run, chamber(args))
+    except ValueError as error:
+        runner.fail(f"BLC input identity check failed before fit: {error}")
     session = _dc_session(run, suffix, args, "drift", root)
     blocked, reason = (False, "")
     if not args.debug:
@@ -220,10 +231,16 @@ def do_drift(run, suffix, args):
     return after_qa_slack(run, "drift", args, rc, session=session)
 
 
+@serialized
 def do_reso(run, suffix, args):
     (exe,) = runner.require_bins("BLC_pull")
     dets = ["BcIn", "BcOut"] if args.all else [chamber(args)]
     roots = [runner.input_root(run, d, suffix, args.force) for d in dets]
+    try:
+        for detector, root in zip(dets, roots):
+            input_check.require_run_chamber_identity(root, run, detector)
+    except ValueError as error:
+        runner.fail(f"BLC input identity check failed before fit: {error}")
     session = _dc_session(run, suffix, args, "reso", roots[0])
     rc = runner.EXIT_OK
     for d, root in zip(dets, roots):

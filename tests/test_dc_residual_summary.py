@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+import uproot
+
 from common.lib import dc_residual_summary as summary
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calibration/scripts"))
 import run_dcprm
@@ -58,11 +61,14 @@ class NativeQaSequenceTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
+        self._patch("common.lib.dcgeo_calibration_lock.config.OUTPUT_DIR", new=self.root / "results")
         self.args = SimpleNamespace(kaon=True, bcin=True, force=False, debug=False)
+        self.decode_root = self.root / "decode.root"
+        self.write_decode_root("bcin")
         self.order = []
         for target, options in [
             ("run_dcprm.runner.require_bins", {"return_value": (self.root/"fit",)}),
-            ("run_dcprm.runner.input_root", {"return_value": self.root/"decode.root"}),
+            ("run_dcprm.runner.input_root", {"return_value": self.decode_root}),
             ("run_dcprm._dc_session", {"return_value": {}}),
             ("run_dcprm.runner.step", {}),
             ("run_dcprm.runner.warn", {}),
@@ -75,6 +81,11 @@ class NativeQaSequenceTests(unittest.TestCase):
                                    side_effect=self._prepend)
         self.update = self._patch("run_dcprm.runner.update_param", side_effect=self._update)
         self.deliver = self._patch("run_dcprm.after_qa_slack", side_effect=self._deliver)
+
+    def write_decode_root(self, chamber):
+        with uproot.recreate(self.decode_root) as output:
+            tree = output.mktree(chamber, {"run_number": "uint32"})
+            tree.extend({"run_number": np.asarray([1], dtype=np.uint32)})
 
     def _patch(self, target, **options):
         item = patch(target, **options);result = item.start()
@@ -102,6 +113,7 @@ class NativeQaSequenceTests(unittest.TestCase):
 
     def test_bcout_uses_blc2_without_changing_fit_call(self):
         self.args.bcin = False
+        self.write_decode_root("bcout")
         self.assertEqual(run_dcprm.do_resi(1, "K", self.args), 0)
         self.assertEqual(self.prepend.call_args.kwargs["blc"], 2)
         self.assertIn(" K", self.native.call_args.args[0])
