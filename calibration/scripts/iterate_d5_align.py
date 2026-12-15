@@ -8,16 +8,19 @@ Usage: iterate_d5_align.py <run> [--kaon] [--max-iter N] [--tol T]
 Order:
   create_runlist --d5 RUN {Pi|K} --mom …
   create_runlist --bcin RUN {Pi|K}_resi   (for BcIn re-decode in the loop)
-  then: ref → D5×2 decode → pos → (exit 2) BcIn decode → resi/decode until converged → …
+  then: ref → D5×2 decode → pos → BcIn residual tuning → D5 re-evaluation
+  A converged D5 position still requires a BLC1 consistency check. Any BLC1
+  update requires another D5 pass before joint convergence is recorded.
 
 D5 scratch runlists are those written by run_d5.py ref under
 runmanager/runlist/scratch/d5/.
 """
+import json
 import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from common.lib import calib_runlist, config, decode_run, runner  # noqa: E402
+from common.lib import calib_runlist, config, decode_run, input_check, runner  # noqa: E402
 from common.lib.dcgeo_calibration_lock import lock_run  # noqa: E402
 import iterate_dc_resi  # noqa: E402
 
@@ -198,15 +201,156 @@ def d5_converged_path(run):
 
 
 #_____________________________________________________________________________
-def mark_d5_converged(run, pass_i):
-    path = d5_converged_path(run)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"pass={int(pass_i)}\n", encoding="utf-8")
+def convergence_snapshot(run, kaon=False):
+    """Bind joint convergence to BLC geometry and the three evaluated decodes."""
+    from common.lib import dcgeo_scope
+    import calib_convergence as conv
+    import run_d5
+
+    suffix = suffix_of(kaon)
+    roots = {
+        "d5": run_d5.d5_root(run, suffix),
+        "reference": run_d5.d5_root(run, suffix, TAG),
+        "bcin": run_d5.chamber_root(run, "BcIn", suffix),
+    }
+    return {
+        "particle": suffix,
+        "geometry": dcgeo_scope.snapshot(run_d5.dcgeo_path(run, suffix)),
+        "roots": {key: conv.input_token(path) for key, path in roots.items()},
+    }
 
 
 #_____________________________________________________________________________
-def d5_already_converged(run):
-    return d5_converged_path(run).is_file()
+def mark_d5_converged(run, pass_i, kaon=False):
+    path = d5_converged_path(run)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schema": 2, "pass": int(pass_i), "bcin_verified": True,
+               **convergence_snapshot(run, kaon)}
+    staged = path.with_suffix(".tmp")
+    staged.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    staged.replace(path)
+
+
+#_____________________________________________________________________________
+def d5_already_converged(run, kaon=False):
+    path = d5_converged_path(run)
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("schema") != 2 or payload.get("bcin_verified") is not True:
+            return False
+        current = convergence_snapshot(run, kaon)
+        if any(payload.get(key) != value for key, value in current.items()):
+            return False
+        import run_d5
+        suffix = suffix_of(kaon)
+        for root, keys in (
+            (run_d5.d5_root(run, suffix), input_check.D5_TRACKING_PARAM_KEYS),
+            (run_d5.chamber_root(run, "BcIn", suffix), input_check.BC_TRACKING_PARAM_KEYS),
+        ):
+            # DCGEO is checked by chamber hashes; unrelated geometry rows do not
+            # invalidate convergence.
+            if input_check.stale_params(root, suffix, keys=tuple(k for k in keys if k != "DCGEO")):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+#_____________________________________________________________________________
+def bcin_decode_needed(run, kaon):
+    """Reuse a BLC1 decode only when its chamber geometry and DC inputs match."""
+    from common.lib import dcgeo_scope
+    import run_d5
+
+    suffix = suffix_of(kaon)
+    root = run_d5.chamber_root(run, "BcIn", suffix)
+    try:
+        current = dcgeo_scope.snapshot(run_d5.dcgeo_path(run, suffix))["BcIn"]
+        embedded = dcgeo_scope.snapshot_text(dcgeo_scope.embedded_root_text(root))["BcIn"]
+        if embedded != current:
+            return True
+        return bool(input_check.stale_params(
+            root, suffix, keys=tuple(k for k in input_check.BC_TRACKING_PARAM_KEYS if k != "DCGEO"),
+        ))
+    except (OSError, ValueError, KeyError):
+        return True
+
+
+#_____________________________________________________________________________
+def bcin_input_token(run, kaon):
+    import calib_convergence as conv
+    import run_d5
+    try:
+        return conv.input_token(run_d5.chamber_root(run, "BcIn", suffix_of(kaon)))
+    except OSError:
+        return None
+
+
+#_____________________________________________________________________________
+def verify_bcin(a, runlist, pass_i):
+    """Check the usual residual tolerance without forced minimum write passes."""
+    return iterate_dc_resi.run_fit_loop(
+        a.run, "resi", True, a.kaon, a.force, a.bcin_max_iter,
+        runlist, False, do_preflight=False, local=a.local,
+        label=f"D5 pass {pass_i}: BLC1 consistency check",
+        dispatch_step="d5_align_verify",
+    )
+
+
+#_____________________________________________________________________________
+def finish_converged_pass(a, runlist, pass_i, max_pass):
+    """Confirm BLC1 at the D5 solution; require a fresh D5 pass after any Ofs write."""
+    from common.lib import calib_anomaly, calib_progress, dcgeo_scope
+    import run_d5
+
+    geometry = run_d5.dcgeo_path(a.run, suffix_of(a.kaon))
+    try:
+        before = dcgeo_scope.snapshot(geometry)
+        input_before = bcin_input_token(a.run, a.kaon)
+        if bcin_decode_needed(a.run, a.kaon):
+            decode_run.run_decode(runlist, local=a.local)
+        rc = verify_bcin(a, runlist, pass_i)
+        calib_progress.note_substage(
+            a.run, "d5_align", f"bcin_verify[pass={pass_i}]",
+            rc=rc, status="done" if rc == runner.EXIT_OK else "stopped",
+        )
+        if rc != runner.EXIT_OK:
+            calib_anomaly.remember_check_reason(
+                a.run, f"d5_bcin_verify_incomplete: BLC1 check exit={rc}",
+            )
+            stop_with(STOP_FAIL if rc == runner.EXIT_FAIL else STOP_CHECK)
+        after = dcgeo_scope.snapshot(geometry)
+        if after != before:
+            runner.info("BLC1 Ofs changed after D5 convergence; D5 must be decoded and checked again")
+            calib_progress.note_substage(
+                a.run, "d5_align", f"d5_recheck_required[pass={pass_i}]", status="running",
+            )
+            if pass_i >= max_pass:
+                calib_anomaly.remember_check_reason(
+                    a.run, "d5_bcin_recheck_required: last pass changed BLC1; repeat D5",
+                )
+                stop_with(STOP_CHECK)
+            return False
+        if bcin_input_token(a.run, a.kaon) != input_before:
+            # The layer book includes the BcIn input identity; refresh its QA
+            # provenance after re-decoding even when the final Ofs is unchanged.
+            if not run_d5.layer_qa(a.run, suffix_of(a.kaon)):
+                calib_anomaly.remember_check_reason(
+                    a.run, "qa_delivery_failed: D5 layer QA after BLC1 verification",
+                )
+                stop_with(STOP_CHECK)
+        mark_d5_converged(a.run, pass_i, a.kaon)
+        return True
+    except (OSError, ValueError, KeyError) as error:
+        calib_anomaly.remember_check_reason(
+            a.run, f"d5_bcin_verify_incomplete: {error}",
+        )
+        runner.warn(f"D5/BLC1 consistency proof failed: {error}")
+        stop_with(STOP_CHECK)
 
 
 #_____________________________________________________________________________
@@ -267,7 +411,7 @@ def main():
         # Fresh gated chain: pass 1 drops a leftover marker from a prior run.
         if a.only_pass == 1 and d5_converged_path(a.run).is_file():
             d5_converged_path(a.run).unlink()
-        elif d5_already_converged(a.run):
+        elif d5_already_converged(a.run, a.kaon):
             runner.info(
                 f"d5 already converged; skip pass {a.only_pass} (EXIT_SKIP)"
             )
@@ -279,7 +423,7 @@ def main():
         decode_run.run_decode(p_norm, dry_run=True, local=a.local)
         decode_run.run_decode(p_tag, dry_run=True, local=a.local)
         print(f"[dry-run] {pos_cmd(a.run, a.kaon, a.tol, a.force)}")
-        print("[dry-run] (if pos exit 2)")
+        print("[dry-run] (pos exit 2: usual BLC1 tuning; pos exit 0: BLC1 consistency check)")
         decode_run.run_decode(bcin_runlist, dry_run=True, local=a.local)
         print(f"[dry-run] {resi_cmd(a.run, a.kaon, a.force)}")
         print(f"[dry-run] repeat BLC1 resi → decode until converged (max {a.bcin_max_iter})")
@@ -311,11 +455,12 @@ def main():
         action = next_action(rc)
         runner.info(f"run_d5 pos exit={rc} → {action}")
         if action == STOP_OK:
-            calib_progress.note_substage(
-                a.run, "d5_align", f"pos[pass={i}]", rc=rc, status="done",
-            )
-            mark_d5_converged(a.run, i)
-            stop_with(action)
+            if finish_converged_pass(a, bcin_runlist, i, max_pass):
+                calib_progress.note_substage(
+                    a.run, "d5_align", f"pos[pass={i}]", rc=rc, status="done",
+                )
+                stop_with(action)
+            return
         if action != DO_NEXT:
             calib_progress.note_substage(
                 a.run, "d5_align", f"pos[pass={i}]", rc=rc, status="stopped",

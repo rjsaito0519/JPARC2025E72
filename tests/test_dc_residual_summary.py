@@ -1,0 +1,115 @@
+"""Residual median statistics and unchanged native QA/update sequencing."""
+from pathlib import Path
+import math
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from common.lib import dc_residual_summary as summary
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calibration/scripts"))
+import run_dcprm
+
+
+class MedianTests(unittest.TestCase):
+    def test_symmetric_histogram_is_zero(self):
+        self.assertEqual(summary.binned_median([1, 1], [-.01, 0, .01]), 0.0)
+
+    def test_interpolation_and_flow_ranks(self):
+        self.assertAlmostEqual(summary.binned_median([2, 2], [0, .01, .02]), .01)
+        self.assertAlmostEqual(summary.binned_median([2, 2], [0, .01, .02], 2, 0), .005)
+        self.assertAlmostEqual(summary.binned_median([2, 2], [0, .01, .02], 0, 2), .015)
+
+    def test_empty_and_outside_axis_are_not_reported_as_zero(self):
+        self.assertIsNone(summary.binned_median([0, 0], [-1, 0, 1]))
+        self.assertIsNone(summary.binned_median([1, 0], [-1, 0, 1], 3, 0))
+        self.assertIsNone(summary.binned_median([1, 0], [-1, 0, 1], 0, 3))
+
+    def test_invalid_histograms_are_rejected(self):
+        for values, edges in [([-1, 2], [0, 1, 2]), ([1, math.nan], [0, 1, 2]),
+                              ([1, 2], [0, 0, 2]), ([1], [0])]:
+            with self.subTest(values=values, edges=edges):
+                with self.assertRaises(ValueError):
+                    summary.binned_median(values, edges)
+
+    def test_threshold_is_five_micrometres(self):
+        self.assertEqual(summary.MEDIAN_TOLERANCE_UM, 5.0)
+
+
+class NativeQaSequenceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.args = SimpleNamespace(kaon=True, bcin=True, force=False, debug=False)
+        self.order = []
+        for target, options in [
+            ("run_dcprm.runner.require_bins", {"return_value": (self.root/"fit",)}),
+            ("run_dcprm.runner.input_root", {"return_value": self.root/"decode.root"}),
+            ("run_dcprm._dc_session", {"return_value": {}}),
+            ("run_dcprm.runner.step", {}),
+            ("run_dcprm.runner.warn", {}),
+            ("run_dcprm.dc_qa_slack.source_paths", {"return_value": [self.root/"native.pdf"]}),
+            ("common.lib.calib_anomaly.remember_check_reason", {}),
+        ]:
+            item = patch(target, **options);item.start();self.addCleanup(item.stop)
+        self.native = self._patch("run_dcprm.runner.sh", side_effect=self._native)
+        self.prepend = self._patch("common.lib.dc_residual_summary.prepend_summary",
+                                   side_effect=self._prepend)
+        self.update = self._patch("run_dcprm.runner.update_param", side_effect=self._update)
+        self.deliver = self._patch("run_dcprm.after_qa_slack", side_effect=self._deliver)
+
+    def _patch(self, target, **options):
+        item = patch(target, **options);result = item.start()
+        self.addCleanup(item.stop);return result
+
+    def _native(self, *args, **kwargs):
+        self.order.append("native");return 0, ""
+
+    def _prepend(self, *args, **kwargs):
+        self.order.append("overview");return {"median_tolerance_um": 5.0}
+
+    def _update(self, *args, **kwargs):
+        self.order.append("update");return 0
+
+    def _deliver(self, run, mode, args, rc, session=None):
+        self.order.append("deliver");return rc
+
+    def test_overview_precedes_update_and_delivery(self):
+        self.assertEqual(run_dcprm.do_resi(1, "K", self.args), 0)
+        self.assertEqual(self.order, ["native", "overview", "update", "deliver"])
+        self.prepend.assert_called_once_with(
+            self.root/"decode.root", self.root/"native.pdf",
+            run=1, blc=1, particle="K",
+        )
+
+    def test_bcout_uses_blc2_without_changing_fit_call(self):
+        self.args.bcin = False
+        self.assertEqual(run_dcprm.do_resi(1, "K", self.args), 0)
+        self.assertEqual(self.prepend.call_args.kwargs["blc"], 2)
+        self.assertIn(" K", self.native.call_args.args[0])
+
+    def test_overview_failure_preserves_available_qa_and_blocks_param_write(self):
+        self.prepend.side_effect = RuntimeError("overview failed")
+        self.assertEqual(run_dcprm.do_resi(1, "K", self.args), 3)
+        self.update.assert_not_called()
+        self.assertEqual(self.order, ["native", "deliver"])
+
+    def test_old_native_pdf_is_not_made_fresh_by_prepending_an_overview(self):
+        run_dcprm._dc_session.return_value = {"before": {"native.pdf": "old-digest"}}
+        with patch.object(run_dcprm.qa_session, "file_sha256", return_value="old-digest"):
+            self.assertEqual(run_dcprm.do_resi(1, "K", self.args), 3)
+        self.prepend.assert_not_called()
+        self.update.assert_not_called()
+        self.assertEqual(self.order, ["native", "deliver"])
+
+    def test_other_modes_keep_native_sequence(self):
+        self.assertEqual(run_dcprm.fit_and_update(
+            1, "K", self.args, "BLC_pull", "resolution", "reso"), 0)
+        self.prepend.assert_not_called()
+        self.assertEqual(self.order, ["native", "update", "deliver"])
+
+
+if __name__ == "__main__":
+    unittest.main()

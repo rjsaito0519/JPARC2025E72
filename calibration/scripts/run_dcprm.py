@@ -132,6 +132,28 @@ def fit_and_update(run, suffix, args, exe_name, ptype, mode):
                 command += " --fit-settings " + quote(str(settings))
                 qa_session.attach_params(session, [settings], role="fit_settings")
         runner.sh(command)
+        if mode == "resi":
+            from common.lib import dc_residual_summary, calib_anomaly
+            from subprocess import TimeoutExpired
+            try:
+                (pdf,) = dc_qa_slack.source_paths(
+                    run, mode, kaon=args.kaon, bcin=args.bcin,
+                )
+                previous = (session.get("before") or {}).get(pdf.name)
+                if previous is not None and qa_session.file_sha256(pdf) == previous:
+                    raise RuntimeError("native residual PDF was not regenerated")
+                summary = dc_residual_summary.prepend_summary(
+                    root, pdf, run=run, blc=1 if args.bcin else 2, particle=suffix,
+                )
+                session.setdefault("meta", {})["residual_median_tolerance_um"] = (
+                    summary["median_tolerance_um"]
+                )
+            except (OSError, RuntimeError, ValueError, KeyError, ImportError, TimeoutExpired) as error:
+                calib_anomaly.remember_check_reason(
+                    run, f"qa_delivery_failed: residual median overview: {error}",
+                )
+                runner.warn(f"residual median overview failed: {error}")
+                raise SystemExit(runner.EXIT_CHECK)
         rc = runner.update_param(run, suffix, ptype, chamber_flag(args), debug=args.debug)
     except SystemExit as error:
         rc = error.code if isinstance(error.code, int) else runner.EXIT_FAIL
