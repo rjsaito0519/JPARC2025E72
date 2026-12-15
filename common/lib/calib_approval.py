@@ -707,6 +707,13 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
                 missing.append(f"decode:{chamber}")
 
     if "d5" in families:
+        # Preserve past approvals and their subject hashes. A new final approval
+        # must prove the current solution met the mandatory median/DC/D5 checks.
+        if is_process_complete(st) and effective_status(st) != STATUS_APPROVED:
+            from . import d5_alignment_proof
+
+            if not d5_alignment_proof.valid(run_i, suffix):
+                missing.append("d5_alignment_proof: current schema-3 median/DC/D5 proof required")
         geo = _param_entry(run_i, "DCGEO", "DCGeomParam", suffix, key="DCGEO")
         existing_geo = next((row for row in params if row.get("key") == "DCGEO"), None)
         if existing_geo is not None and "scope" in existing_geo:
@@ -1760,6 +1767,12 @@ def channel_review_context(run: int, mode: str) -> dict[str, Any]:
 def continue_block_reason(run: int, hold: dict[str, Any]) -> str:
     """Require a completed fit and the matching sealed PDF delivery before Proceed."""
     reason = str(hold.get("reason") or "")
+    if "residual_median_outside:" in reason:
+        return "残差中央値が許容範囲±5 µmを超えています。手直し・再計算してから再確認してください。"
+    if "residual_median_unavailable:" in reason:
+        return "全ての面の残差中央値を確認できません。入力・統計を確認し、再計算してください。"
+    if "d5_bcin_verify_incomplete:" in reason or "d5_bcin_recheck_required:" in reason:
+        return "D5とBLC1の整合確認が未完了です。Refitで再計算・再確認してください。"
     if "drift_input_invalid:" in reason:
         return "driftの入力が空または無効なため、定数は更新していません。窓・入力補正を確認し、Refitでdecodeから再実行してください。"
     if "write_blocked:" in reason:

@@ -98,7 +98,9 @@ class D5FinalRepeatTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         populate_dispatch_lib(REPO, self.root)
-        shutil.copy2(REPO / "common/lib/calib_ops.py", self.root / "common/lib")
+        for name in ("calib_ops.py", "calib_recovery.py", "d5_alignment_proof.py",
+                     "dcgeo_scope.py", "dc_residual_summary.py"):
+            shutil.copy2(REPO / "common/lib" / name, self.root / "common/lib")
         shutil.copy2(REPO / "calibration/scripts/calib_slack_bot.py", self.root / "calibration/scripts")
         for name in ["local_notify_config.py", "phc_range_gate.py"]:
             (self.root / "common/lib" / name).write_text("")
@@ -248,6 +250,7 @@ assert d5path.read_bytes()==before and marker.exists()
         self.check(r"""
 class App:
     def __init__(self,**kw):self.handlers={}
+    def use(self,middleware):self.middleware=middleware
     def command(self,name):return lambda fn:fn
     def action(self,name):
         def deco(fn):self.handlers[name]=fn;return fn

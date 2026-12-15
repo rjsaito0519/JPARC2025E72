@@ -91,26 +91,37 @@ def _ask(question):
         return False
 
 
-def stale_params(root_path, suffix, keys=CALIB_PARAM_KEYS):
+def stale_params(root_path, suffix, keys=CALIB_PARAM_KEYS, *, require_context=False):
     """Non-interactive: list of 'KEY: path' strings for calib params newer than the decode.
 
     Empty list when the ROOT is missing, has no conf, or nothing is newer.
+    With require_context=True, missing ROOT/conf/required params raise ValueError
+    so a final proof cannot mistake unknown provenance for known fresh input.
     Does not check particle mismatch (callers that care use check_input).
     `suffix` is kept for API symmetry with check_input; unused for mtime comparison.
     """
     del suffix
     root_path = Path(root_path)
     if not root_path.exists():
+        if require_context:
+            raise ValueError("decoded ROOT is missing")
         return []
     real = root_path.resolve()
     context = _find_conf_context(real)
     if context is None:
+        if require_context:
+            raise ValueError("decoded ROOT has no known conf context")
         return []
     conf, workdir = context
     if not conf.exists():
+        if require_context:
+            raise ValueError("decoded ROOT conf is missing")
         return []
+    params = read_conf_params(conf, keys, workdir=workdir)
+    if require_context and (set(params) != set(keys) or any(not p.is_file() for p in params.values())):
+        raise ValueError("decoded ROOT required parameter context is incomplete")
     t_root = real.stat().st_mtime
-    return [f"{k}: {p}" for k, p in read_conf_params(conf, keys, workdir=workdir).items()
+    return [f"{k}: {p}" for k, p in params.items()
             if p.exists() and p.stat().st_mtime > t_root + 1.0]
 
 

@@ -33,6 +33,22 @@ class MedianTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     summary.binned_median(values, edges)
 
+    def test_final_check_requires_all_medians_within_five_um(self):
+        rows = [{"detector": f"BLC1{side}", "plane": plane, "name": str(plane), "median_um": 0.0}
+                for side in ("a", "b") for plane in range(8)]
+        rows[0]["median_um"] = 5.0
+        rows[1]["median_um"] = -5.0
+        self.assertEqual(summary.median_block_reason(rows, blc=1), "")
+        rows[0]["median_um"] = 5.001
+        self.assertIn("residual_median_outside:", summary.median_block_reason(rows, blc=1))
+        rows[0]["median_um"] = None
+        self.assertIn("residual_median_unavailable:", summary.median_block_reason(rows, blc=1))
+        self.assertIn("residual_median_unavailable:", summary.median_block_reason(rows[:-1], blc=1))
+
+    def test_median_boundary_roundoff_is_not_a_false_failure(self):
+        self.assertFalse(summary.outside_tolerance(5.0 + 1.e-12))
+        self.assertTrue(summary.outside_tolerance(5.001))
+
     def test_threshold_is_five_micrometres(self):
         self.assertEqual(summary.MEDIAN_TOLERANCE_UM, 5.0)
 

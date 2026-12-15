@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from common.lib import calib_runlist, config, decode_run, input_check, runner  # noqa: E402
+from common.lib import calib_runlist, config, dc_residual_summary, decode_run, input_check, runner  # noqa: E402
 from common.lib.dcgeo_calibration_lock import lock_run  # noqa: E402
 import iterate_dc_resi  # noqa: E402
 
@@ -202,7 +202,7 @@ def d5_converged_path(run):
 
 #_____________________________________________________________________________
 def convergence_snapshot(run, kaon=False):
-    """Bind joint convergence to BLC geometry and the three evaluated decodes."""
+    """Bind joint convergence to BLC geometry and all four evaluated decodes."""
     from common.lib import dcgeo_scope
     import calib_convergence as conv
     import run_d5
@@ -212,6 +212,7 @@ def convergence_snapshot(run, kaon=False):
         "d5": run_d5.d5_root(run, suffix),
         "reference": run_d5.d5_root(run, suffix, TAG),
         "bcin": run_d5.chamber_root(run, "BcIn", suffix),
+        "bcout": run_d5.chamber_root(run, "BcOut", suffix),
     }
     return {
         "particle": suffix,
@@ -224,7 +225,9 @@ def convergence_snapshot(run, kaon=False):
 def mark_d5_converged(run, pass_i, kaon=False):
     path = d5_converged_path(run)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema": 2, "pass": int(pass_i), "bcin_verified": True,
+    payload = {"schema": 3, "pass": int(pass_i), "bcin_verified": True,
+               "median_checked": True,
+               "median_tolerance_um": dc_residual_summary.MEDIAN_TOLERANCE_UM,
                **convergence_snapshot(run, kaon)}
     staged = path.with_suffix(".tmp")
     staged.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
@@ -233,29 +236,20 @@ def mark_d5_converged(run, pass_i, kaon=False):
 
 #_____________________________________________________________________________
 def d5_already_converged(run, kaon=False):
-    path = d5_converged_path(run)
-    if not path.is_file():
-        return False
+    from common.lib import d5_alignment_proof
+    import run_d5
+
+    suffix = suffix_of(kaon)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            return False
-        if payload.get("schema") != 2 or payload.get("bcin_verified") is not True:
-            return False
         current = convergence_snapshot(run, kaon)
-        if any(payload.get(key) != value for key, value in current.items()):
-            return False
-        import run_d5
-        suffix = suffix_of(kaon)
-        for root, keys in (
-            (run_d5.d5_root(run, suffix), input_check.D5_TRACKING_PARAM_KEYS),
-            (run_d5.chamber_root(run, "BcIn", suffix), input_check.BC_TRACKING_PARAM_KEYS),
-        ):
-            # DCGEO is checked by chamber hashes; unrelated geometry rows do not
-            # invalidate convergence.
-            if input_check.stale_params(root, suffix, keys=tuple(k for k in keys if k != "DCGEO")):
-                return False
-        return True
+        roots = {
+            "d5": run_d5.d5_root(run, suffix),
+            "bcin": run_d5.chamber_root(run, "BcIn", suffix),
+            "bcout": run_d5.chamber_root(run, "BcOut", suffix),
+        }
+        return d5_alignment_proof.valid(
+            run, suffix, marker_path=d5_converged_path(run), current=current, roots=roots,
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -275,6 +269,7 @@ def bcin_decode_needed(run, kaon):
             return True
         return bool(input_check.stale_params(
             root, suffix, keys=tuple(k for k in input_check.BC_TRACKING_PARAM_KEYS if k != "DCGEO"),
+            require_context=True,
         ))
     except (OSError, ValueError, KeyError):
         return True
@@ -302,6 +297,53 @@ def verify_bcin(a, runlist, pass_i):
 
 
 #_____________________________________________________________________________
+def final_residual_median_check(run, kaon):
+    """Apply the median requirement to the final mutually consistent DC/D5 solution."""
+    from common.lib import dcgeo_scope
+    import run_d5
+
+    suffix = suffix_of(kaon)
+    current = dcgeo_scope.snapshot(run_d5.dcgeo_path(run, suffix))
+    reasons = []
+    for chamber, blc in (("BcIn", 1), ("BcOut", 2)):
+        root = run_d5.chamber_root(run, chamber, suffix)
+        try:
+            if input_check.stale_params(
+                root, suffix, keys=tuple(k for k in input_check.BC_TRACKING_PARAM_KEYS if k != "DCGEO"),
+                require_context=True,
+            ):
+                reasons.append(f"residual_median_unavailable: {chamber} decode inputs changed")
+                continue
+            embedded = dcgeo_scope.snapshot_text(dcgeo_scope.embedded_root_text(root))
+            if embedded[chamber] != current[chamber]:
+                reasons.append(f"residual_median_unavailable: {chamber} decode geometry changed")
+                continue
+            rows = dc_residual_summary.read_medians(root, run=run, blc=blc, particle=suffix)
+            reason = dc_residual_summary.median_block_reason(rows, blc=blc)
+            if reason:
+                reasons.append(reason)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            reasons.append(f"residual_median_unavailable: {chamber} {type(error).__name__}")
+    return "; ".join(reasons)
+
+
+#_____________________________________________________________________________
+def require_d5_recheck(a, pass_i, max_pass):
+    from common.lib import calib_anomaly, calib_progress
+
+    runner.info("BLC1 Ofs changed; D5 must be decoded and checked again")
+    calib_progress.note_substage(
+        a.run, "d5_align", f"d5_recheck_required[pass={pass_i}]", status="running",
+    )
+    if pass_i >= max_pass:
+        calib_anomaly.remember_check_reason(
+            a.run, "write_blocked:d5_bcin_recheck_required: last pass changed BLC1; repeat D5",
+        )
+        stop_with(STOP_CHECK)
+    return False
+
+
+#_____________________________________________________________________________
 def finish_converged_pass(a, runlist, pass_i, max_pass):
     """Confirm BLC1 at the D5 solution; require a fresh D5 pass after any Ofs write."""
     from common.lib import calib_anomaly, calib_progress, dcgeo_scope
@@ -320,21 +362,13 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
         )
         if rc != runner.EXIT_OK:
             calib_anomaly.remember_check_reason(
-                a.run, f"d5_bcin_verify_incomplete: BLC1 check exit={rc}",
+                a.run, f"write_blocked:d5_bcin_verify_incomplete: BLC1 check exit={rc}; "
+                + calib_anomaly.read_check_reason(a.run),
             )
             stop_with(STOP_FAIL if rc == runner.EXIT_FAIL else STOP_CHECK)
         after = dcgeo_scope.snapshot(geometry)
         if after != before:
-            runner.info("BLC1 Ofs changed after D5 convergence; D5 must be decoded and checked again")
-            calib_progress.note_substage(
-                a.run, "d5_align", f"d5_recheck_required[pass={pass_i}]", status="running",
-            )
-            if pass_i >= max_pass:
-                calib_anomaly.remember_check_reason(
-                    a.run, "d5_bcin_recheck_required: last pass changed BLC1; repeat D5",
-                )
-                stop_with(STOP_CHECK)
-            return False
+            return require_d5_recheck(a, pass_i, max_pass)
         if bcin_input_token(a.run, a.kaon) != input_before:
             # The layer book includes the BcIn input identity; refresh its QA
             # provenance after re-decoding even when the final Ofs is unchanged.
@@ -343,11 +377,30 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
                     a.run, "qa_delivery_failed: D5 layer QA after BLC1 verification",
                 )
                 stop_with(STOP_CHECK)
+        median_reason = final_residual_median_check(a.run, a.kaon)
+        if ("residual_median_outside:" in median_reason and "BLC1" in median_reason
+                and "BLC2" not in median_reason and "residual_median_unavailable:" not in median_reason):
+            # Retain the established BLC1 fitting method and minimum tuning
+            # passes; a marginal median does not introduce a new Ofs estimator.
+            runner.info("BLC1 median exceeds 5 um; repeat ordinary BLC1 residual tuning")
+            rc = refine_bcin(a, runlist, pass_i)
+            if rc != runner.EXIT_OK:
+                calib_anomaly.remember_check_reason(
+                    a.run, "write_blocked:d5_bcin_verify_incomplete: BLC1 median retune "
+                    + f"exit={rc}; " + median_reason,
+                )
+                stop_with(STOP_FAIL if rc == runner.EXIT_FAIL else STOP_CHECK)
+            if dcgeo_scope.snapshot(geometry) != after:
+                return require_d5_recheck(a, pass_i, max_pass)
+        if median_reason:
+            calib_anomaly.remember_check_reason(a.run, "write_blocked:" + median_reason)
+            runner.warn(median_reason)
+            stop_with(STOP_CHECK)
         mark_d5_converged(a.run, pass_i, a.kaon)
         return True
     except (OSError, ValueError, KeyError) as error:
         calib_anomaly.remember_check_reason(
-            a.run, f"d5_bcin_verify_incomplete: {error}",
+            a.run, f"write_blocked:d5_bcin_verify_incomplete: {error}",
         )
         runner.warn(f"D5/BLC1 consistency proof failed: {error}")
         stop_with(STOP_CHECK)

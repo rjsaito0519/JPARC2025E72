@@ -76,6 +76,37 @@ def read_medians(root_path, *, run, blc, particle):
 
 
 #_____________________________________________________________________________
+def outside_tolerance(value):
+    """Treat only floating-point roundoff at the five-micrometre boundary as equal."""
+    return abs(float(value)) > MEDIAN_TOLERANCE_UM and not math.isclose(
+        abs(float(value)), MEDIAN_TOLERANCE_UM, rel_tol=0.0, abs_tol=1.e-9,
+    )
+
+
+#_____________________________________________________________________________
+def median_block_reason(records, *, blc):
+    """Require a measured median within tolerance for every plane of a chamber pair."""
+    expected = {(f"BLC{blc}{side}", plane) for side in ("a", "b") for plane in range(8)}
+    actual = {(row.get("detector"), row.get("plane")) for row in records}
+    if len(records) != 16 or actual != expected:
+        return f"residual_median_unavailable: BLC{blc} requires all 16 planes"
+    missing = []
+    outside = []
+    for row in records:
+        label = f"{row['detector']}/{row.get('name', row['plane'])}"
+        value = row.get("median_um")
+        if value is None or not math.isfinite(float(value)):
+            missing.append(label)
+        elif outside_tolerance(value):
+            outside.append(f"{label}={float(value):+.2f}um")
+    if missing:
+        return "residual_median_unavailable: " + ", ".join(missing)
+    if outside:
+        return "residual_median_outside: " + ", ".join(outside) + "; tolerance=+/-5um"
+    return ""
+
+
+#_____________________________________________________________________________
 def draw_summary(records, output_pdf, *, run, blc, particle):
     import matplotlib
     matplotlib.use("Agg")
@@ -92,7 +123,7 @@ def draw_summary(records, output_pdf, *, run, blc, particle):
         for limit in (-MEDIAN_TOLERANCE_UM, MEDIAN_TOLERANCE_UM):
             ax.axhline(limit, color="#c44e52", linestyle="--", linewidth=1.1)
         valid = [row for row in rows if row["median_um"] is not None]
-        outside = [row for row in valid if abs(row["median_um"]) > MEDIAN_TOLERANCE_UM]
+        outside = [row for row in valid if outside_tolerance(row["median_um"])]
         ax.scatter([r["plane"] for r in valid], [r["median_um"] for r in valid],
                    color="#3274a1", s=55, zorder=4, label="Median")
         ax.scatter([r["plane"] for r in outside], [r["median_um"] for r in outside],
