@@ -2776,8 +2776,6 @@ def run_steps(cfg, dry_run, start_index, steps_hist, label):
             hodo_phc_finished=bool(phc_progress and phc_progress["finished"]),
             force_hodo_phc_review=force_hodo_phc_review,
         ):
-            # Refuse the gate if Socket Mode bot cannot be ensured.
-            _ensure_slack_bot_for_gates(cfg, dry_run)
             hold = make_hold(
                 "step_gate",
                 f"step {name} OK; next-step gate",
@@ -2795,6 +2793,9 @@ def run_steps(cfg, dry_run, start_index, steps_hist, label):
                 step=name, index=i, rc=rc, status="held",
                 hold_source="step_gate",
             )
+            # Persist the completed step and manual hold before transport
+            # checks: a disconnected bot must never leave a dead worker running.
+            _ensure_slack_bot_for_gates(cfg, dry_run)
             if calib_approval.step_can_repeat_resi(name, opts):
                 mark_gate_waiter(cfg["run"], waiting=True)
             gate_opts = dict(opts)
