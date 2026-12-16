@@ -633,20 +633,29 @@ def _qa_correspondence_missing(
 
 #_____________________________________________________________________________
 def d5_alignment_review(run: int, st: dict[str, Any]) -> dict[str, Any]:
-    """Expose schema-4 manual QA metadata without authorizing a stale proof."""
+    """Expose manual QA and fixed-position metadata without authorizing a stale proof."""
     if "d5" not in plan_families(st):
         return {}
+    saved_approval = st.get("approval")
+    saved = saved_approval.get("subject") if isinstance(saved_approval, dict) else {}
+    if effective_status(st) == STATUS_APPROVED and isinstance(saved, dict):
+        reviewed = saved.get("d5_alignment_review")
+        if isinstance(reviewed, dict):
+            return copy.deepcopy(reviewed)
     marker = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}" / "d5_converged.txt"
     try:
         payload = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return {}
-    if not isinstance(payload, dict) or payload.get("schema") != 4:
+    if not isinstance(payload, dict) or payload.get("schema") not in (4, 5):
         return {}
-    return {key: payload.get(key) for key in (
+    keys = (
         "schema", "median_policy", "median_checked", "median_tolerance_um",
         "median_review_reason", "manual_review_required",
-    )}
+    )
+    if payload["schema"] == 5:
+        keys += ("position",)
+    return {key: payload.get(key) for key in keys}
 
 
 def d5_final_review_warning(run: int, st: dict[str, Any] | None = None) -> str:
@@ -756,7 +765,7 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
             from . import d5_alignment_proof
 
             if not d5_alignment_proof.valid(run_i, suffix):
-                missing.append("d5_alignment_proof: current schema-3/4 DC/D5 proof required")
+                missing.append("d5_alignment_proof: current schema-5 fixed-5um DC/D5 proof required")
         geo = _param_entry(run_i, "DCGEO", "DCGeomParam", suffix, key="DCGEO")
         existing_geo = next((row for row in params if row.get("key") == "DCGEO"), None)
         if existing_geo is not None and "scope" in existing_geo:

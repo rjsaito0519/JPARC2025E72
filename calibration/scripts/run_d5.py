@@ -20,8 +20,10 @@ Usage: run_d5.py <run...> {ref,pos} [--kaon] [--debug] [--force]
 One cycle:
   ref -> myrun D5 (normal, BLC2-referenced) -> pos -> myrun BcIn -> run_dcprm.py <run> resi --bcin
   -> ref -> ... until pos reports converged.
-Score: max(|dy_a|, |dy_b|) / max(--tol, 2 * statistical error) and |s| / --tol, the larger one.
-Converged: score < 1.
+Score: max(|dy_a|, |dy_b|, |s|) / --tol; default tolerance is 0.005 mm (5 um).
+Converged: all three measured corrections are within tolerance (inclusive).
+Errors never widen the tolerance. An out-of-tolerance dy within two statistical
+errors requires human review, with no position update.
 Settled: outside the criterion, and the score (below) did not shrink below POS_IMPROVE of
 the previous pass in the last 2 of 3 passes (history OUTPUT_DIR/calib/runXXXXX/d5_pos_<S>.txt,
 calib_convergence.py): nothing written, a person looks.
@@ -43,6 +45,7 @@ from common.lib.dcgeo_calibration_lock import lock_runs  # noqa: E402
 from common.lib import (  # noqa: E402
     calib_anomaly,
     config,
+    d5_alignment_proof,
     fit_validity,
     input_check,
     d5_qa_slack,
@@ -62,6 +65,9 @@ REF_DIR = SUMMARY_DIR / "ref"  # throw-away DCGEO copy and conf of the BLC2-refe
 CONF_FILE_KEYS = ("UNPACK", "DIGIT", "CMAP", "USER", "HDPRM", "HDPHC", "DCGEO", "DCTDC", "DCDRFT",
                   "TPCPRM", "TPCPOS", "FLDMAP", "D5MTX")
 TAG = "bc1reso"
+DEFAULT_TOL = d5_alignment_proof.POSITION_TOLERANCE_MM
+POSITION_POLICY = d5_alignment_proof.POSITION_POLICY
+POSITION_BOUNDARY_EPS_MM = 1.e-12
 POS_IMPROVE = 0.8  # a pos pass improves when its score shrinks below this fraction of the previous one
 
 
@@ -288,13 +294,17 @@ def measure(run, s):
 
 
 def pos_score(r, tol):
-    """Largest of |dy_a|, |dy_b|, |s| in units of their tolerances (< 1 when converged)."""
-    if not fit_validity.all_finite(
-        [r.get("dy_a"), r.get("dy_b"), r.get("dy_err"), r.get("s"), tol]
-    ):
+    """Largest correction divided by the hard tolerance; errors never widen it."""
+    values = [r.get("dy_a"), r.get("dy_b"), r.get("dy_err"), r.get("s"), tol]
+    values += [r[key] for key in ("dy_err_a", "dy_err_b") if key in r]
+    if not fit_validity.all_finite(values):
         return math.inf
-    tol_y = max(tol, 2.0 * r["dy_err"])
-    return max(abs(r["dy_a"]) / tol_y, abs(r["dy_b"]) / tol_y, abs(r["s"]) / tol)
+    tolerance = float(tol)
+    if tolerance <= 0 or any(float(v) < 0 for v in values[2:3] + values[5:]):
+        return math.inf
+    largest = max(abs(float(r[key])) for key in ("dy_a", "dy_b", "s"))
+    score = largest / tolerance
+    return 1.0 if score > 1.0 and largest <= tolerance + POSITION_BOUNDARY_EPS_MM else score
 
 
 def pos_hist_path(run, s):
@@ -312,39 +322,86 @@ def pos_apply_key(run, r, s):
     return conv.make_apply_key(inp, conv.corr_token(corr))
 
 
+def pos_previous_values(path, tol):
+    """Use only comparable hard-tolerance measurements for the settle history."""
+    values = []
+    if not path.exists():
+        return values
+    for line in path.read_text().splitlines():
+        fields = line.split("\t") if "\t" in line else line.split()
+        if len(fields) < 5 or fields[1] != "BLC1" or fields[3] == conv.PENDING:
+            continue
+        details = fields[4] if "\t" in line else " ".join(fields[4:])
+        tags = dict(part.split("=", 1) for part in details.split() if "=" in part)
+        if (tags.get("position_policy") != POSITION_POLICY
+                or tags.get("usable_measurement") != "1"):
+            continue
+        try:
+            if float(tags.get("tol_mm", "nan")) != float(tol):
+                continue
+            value = float(fields[2])
+            if not math.isfinite(value):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if fields[3] == conv.CONVERGED:
+            values = []
+        elif fields[3] in (conv.WRITTEN, conv.SETTLED, conv.SKIPPED):
+            values.append(value)
+    return values
+
+
+def pos_uncertain_components(r, tol):
+    """Out-of-range dy values which are not resolved from zero at two errors."""
+    unresolved = []
+    for side in ("a", "b"):
+        value = abs(float(r["dy_" + side]))
+        error = float(r.get("dy_err_" + side, r["dy_err"]))
+        if value > float(tol) + POSITION_BOUNDARY_EPS_MM and value <= 2.0 * error:
+            unresolved.append(f"dy_{side}={float(r['dy_' + side])*1e3:+.3g}um"
+                              f" err={error*1e3:.3g}um")
+    return unresolved
+
+
 def judge_pos(run, r, s, tol):
-    """Decide state; record CONVERGED/SETTLED immediately. WRITTEN is recorded after write_ofs."""
+    """Apply a hard point threshold; uncertain outliers remain CHECK, not success."""
     path = pos_hist_path(run, s)
-    if not fit_validity.all_finite(
-        [r.get("dy_a"), r.get("dy_b"), r.get("dy_err"), r.get("s"), tol]
-    ):
-        extra = f"dy_a={r.get('dy_a')} dy_b={r.get('dy_b')} err={r.get('dy_err')} s={r.get('s')}"
-        calib_anomaly.remember_check_reason(
-            run, f"d5 pos non-finite values ({s}): {extra}",
-        )
-        conv.record(
-            path, "BLC1", 1.0e9, conv.SETTLED,
-            f"non-finite d5 pos measurement; {extra}",
-        )
-        r["score"] = math.inf
-        r["hist_path"] = path
-        r["details_extra"] = extra
-        return conv.SETTLED
-    extra = f"dy_a={r['dy_a']:+.5f} dy_b={r['dy_b']:+.5f} err={r['dy_err']:.5f} s={r['s']:+.5f}"
     score = pos_score(r, tol)
-    state = conv.decide_at(path, "BLC1", score, score < 1.0,
-                           lambda prev, new: new > POS_IMPROVE * prev)
+    tolerance_tag = repr(float(tol)) if fit_validity.is_finite_number(tol) else repr(tol)
+    policy = f"position_policy={POSITION_POLICY} tol_mm={tolerance_tag}"
+    if not math.isfinite(score):
+        extra = (f"{policy} usable_measurement=0 "
+                 f"dy_a={r.get('dy_a')} dy_b={r.get('dy_b')} "
+                 f"err={r.get('dy_err')} s={r.get('s')}")
+        reason = f"d5 pos invalid measurement/tolerance ({s}): {extra}"
+        calib_anomaly.remember_check_reason(run, reason)
+        conv.record(path, "BLC1", 1.0e9, conv.SETTLED, extra)
+        r.update(score=math.inf, hist_path=path, details_extra=extra, check_reason=reason)
+        return conv.SETTLED
+    uncertain = pos_uncertain_components(r, tol)
+    extra = (f"{policy} usable_measurement={int(not uncertain)} "
+             f"dy_a={r['dy_a']:+.5f} dy_b={r['dy_b']:+.5f} "
+             f"err={r['dy_err']:.5f} s={r['s']:+.5f}")
     apply_key = pos_apply_key(run, r, s)
-    r["score"] = score
-    r["apply_key"] = apply_key
-    r["hist_path"] = path
-    r["details_extra"] = extra
+    r.update(score=score, apply_key=apply_key, hist_path=path, details_extra=extra)
+    if uncertain:
+        reason = (f"d5_pos_uncertain_outside_tolerance: {', '.join(uncertain)}; "
+                  f"tolerance={float(tol)*1e3:g}um; no position update")
+        r["check_reason"] = reason
+        calib_anomaly.remember_check_reason(run, reason)
+        conv.record(path, "BLC1", score, conv.SETTLED,
+                    conv.details_with_apply(apply_key, extra=extra))
+        return conv.SETTLED
+    state = conv.decide(score, score <= 1.0, pos_previous_values(path, tol),
+                        lambda prev, new: new > POS_IMPROVE * prev)
     if state == conv.WRITTEN:
-        st = conv.apply_status(path, "BLC1", apply_key, dcgeo_path(run, s))
-        if st == conv.APPLY_DONE:
+        # Keep old journals in idempotency checks: policy changes do not permit
+        # applying an already-reflected correction a second time.
+        status = conv.apply_status(path, "BLC1", apply_key, dcgeo_path(run, s))
+        if status == conv.APPLY_DONE:
             runner.warn(f"{run_tag(run)} pos: same decode+correction already applied; not writing again")
             state = conv.SKIPPED
-        elif st == conv.APPLY_MISMATCH:
+        elif status == conv.APPLY_MISMATCH:
             runner.fail(
                 f"{run_tag(run)} pos: DCGEO matches neither before nor after hash for this apply "
                 f"(apply={apply_key}); inspect {path} and {dcgeo_path(run, s)}"
@@ -360,14 +417,19 @@ def fmt(v, f="{:+.4f}"):
 
 
 def summary_table(rows, s, tol):
-    """rows: {run: measurement or None}."""
+    """rows: {run: measurement or None}. Position and median criteria are distinct."""
     lines = ["run      dy_a[mm]  dy_b[mm]  err[mm]   s[mm]     ddxu[%]   dv[mrad]  state"]
     for run, r in rows.items():
         r = r or {}
-        state = r.get("state") or ("n/a" if not r else "yes" if pos_score(r, tol) < 1.0 else "no")
+        state = r.get("state") or ("n/a" if not r else "yes" if pos_score(r, tol) <= 1.0 else "no")
         lines.append(f"{run:05d}    {fmt(r.get('dy_a'))}   {fmt(r.get('dy_b'))}   {fmt(r.get('dy_err'))}   "
                      f"{fmt(r.get('s'))}   {fmt(r.get('ddxu'))}   {fmt(r.get('dv'))}   {state}")
-    return "\n".join(lines) + f"\n(beam {beam_flag(s)}; converged: |dy| < max({tol} mm, 2 err), |s| < {tol} mm)\n"
+        if r.get("check_reason"):
+            lines.append(f"         CHECK: {r['check_reason']}")
+    return "\n".join(lines) + (
+        f"\n(beam {beam_flag(s)}; position converged: |dy_a|, |dy_b|, |s| <= {tol:g} mm "
+        f"({tol*1e3:g} um); errors do not widen the limit; unresolved outliers require review)\n"
+    )
 
 
 def write_summary(rows, s, tol):
@@ -526,6 +588,13 @@ def do_pos(args, s):
     if not (failed or delivery_failed or args.debug):
         for run, r in rows.items():
             r["state"] = judge_pos(run, r, s, args.tol)
+            if r["state"] == conv.CONVERGED:
+                try:
+                    d5_alignment_proof.save_position_evidence(run, s, r, args.tol)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    r["state"] = conv.SETTLED
+                    r["check_reason"] = f"d5_position_evidence_failed: {error}"
+                    calib_anomaly.remember_check_reason(run, r["check_reason"])
     write_summary(rows, s, args.tol)
     if failed:
         runner.fail(f"measurement failed for {failed} (n/a); nothing written")
@@ -573,16 +642,15 @@ def do_pos(args, s):
         code = runner.worst([code, runner.EXIT_CHECK])
     for run, r in rows.items():
         if r["state"] == conv.SETTLED:
-            print(colored(f"[SETTLED] {run_tag(run)}: not converging over {conv.SETTLE_PASSES} passes; "
-                          "nothing written, look at the d5_pos_review PDF", "red", attrs=["bold"]))
-            calib_anomaly.remember_check_reason(
-                run,
-                f"d5 pos SETTLED: score not converging over {conv.SETTLE_PASSES} passes",
+            reason = r.get("check_reason") or (
+                f"d5 pos SETTLED: score not converging over {conv.SETTLE_PASSES} passes"
             )
+            print(colored(f"[CHECK] {run_tag(run)}: {reason}; "
+                          "nothing written, look at the d5_pos_review PDF", "red", attrs=["bold"]))
+            calib_anomaly.remember_check_reason(run, reason)
             ok_n, nmsg = slack_notify.try_notify_failure(
-                run,
-                f"d5_pos_settled_{s}",
-                f"[SETTLED] {run_tag(run)} d5 pos not converging — look at d5_pos_review PDF",
+                run, f"d5_pos_settled_{s}",
+                f"[CHECK] {run_tag(run)} {reason} — look at d5_pos_review PDF",
             )
             if not ok_n:
                 runner.warn(f"Slack failure notify failed: {nmsg}")
@@ -598,8 +666,11 @@ def do_pos(args, s):
 def main():
     parser = runner.base_parser(__doc__, ["ref", "pos"])
     parser.add_argument("--factor", type=float, default=1000.0, help="ref: BLC1 Res multiplier (default 1000)")
-    parser.add_argument("--tol", type=float, default=0.01, help="pos: convergence tolerance [mm] (default 0.01)")
+    parser.add_argument("--tol", type=float, default=DEFAULT_TOL,
+                        help=f"pos: hard position tolerance [mm] (default {DEFAULT_TOL}, 5 um)")
     args = parser.parse_args()
+    if not math.isfinite(args.tol) or args.tol <= 0:
+        runner.fail("--tol must be finite and > 0")
     with lock_runs(args.runs):
         {"ref": do_ref, "pos": do_pos}[args.mode](args, runner.suffix_of(args))
 

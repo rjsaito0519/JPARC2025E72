@@ -130,6 +130,52 @@ class ManualFinalQATests(unittest.TestCase):
                           approval.automatic_final_block_reason(1, self.state))
 
 
+    def test_schema5_review_binds_position_evidence_to_pending_subject(self):
+        self.fake_subject_inputs()
+        self.payload.update(schema=5, position={
+            "schema": 1, "policy": "hard_tol_v1", "tolerance_mm": .005,
+            "values_mm": {"dy_a": .004, "dy_b": 0., "s": .001, "dy_err": .01},
+        })
+        self.marker.write_text(json.dumps(self.payload))
+        before = approval.build_subject(1, self.state)
+        self.assertEqual(before["d5_alignment_review"], self.payload)
+        self.payload["position"]["values_mm"]["dy_a"] = .003
+        self.marker.write_text(json.dumps(self.payload))
+        after = approval.build_subject(1, self.state)
+        self.assertNotEqual(approval.subject_sha(before), approval.subject_sha(after))
+
+    def test_approved_review_is_pinned_and_deep_copied(self):
+        self.fake_subject_inputs()
+        self.payload.update(schema=5, position={
+            "schema": 1, "policy": "hard_tol_v1", "tolerance_mm": .005,
+            "values_mm": {"dy_a": .004, "dy_b": 0., "s": .001, "dy_err": .01},
+        })
+        self.marker.write_text(json.dumps(self.payload))
+        before = approval.build_subject(1, self.state)
+        approved = copy.deepcopy(self.state)
+        approved.update(status="approved", approval={
+            "subject": copy.deepcopy(before), "subject_sha": approval.subject_sha(before),
+        })
+        self.marker.write_text(json.dumps({"schema": 4}))
+        after = approval.build_subject(1, approved)
+        self.assertEqual(approval.subject_sha(before), approval.subject_sha(after))
+        after["d5_alignment_review"]["position"]["values_mm"]["dy_a"] = 99.
+        self.assertEqual(approved["approval"]["subject"]["d5_alignment_review"]
+                         ["position"]["values_mm"]["dy_a"], .004)
+
+    def test_approved_schema4_review_survives_new_schema5_marker(self):
+        self.fake_subject_inputs()
+        before = approval.build_subject(1, self.state)
+        approved = copy.deepcopy(self.state)
+        approved.update(status="approved", approval={
+            "subject": before, "subject_sha": approval.subject_sha(before),
+        })
+        self.payload.update(schema=5, position={"policy": "hard_tol_v1", "tolerance_mm": .005})
+        self.marker.write_text(json.dumps(self.payload))
+        self.assertEqual(approval.subject_sha(before),
+                         approval.subject_sha(approval.build_subject(1, approved)))
+
+
 def dispatch_function(name, namespace):
     candidate = Path(__file__).resolve().parents[1] / "calibration/scripts/calib_dispatch.py"
     path = candidate if candidate.is_file() else REPO / "calibration/scripts/calib_dispatch.py"

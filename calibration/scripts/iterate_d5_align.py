@@ -16,11 +16,12 @@ D5 scratch runlists are those written by run_d5.py ref under
 runmanager/runlist/scratch/d5/.
 """
 import json
+import math
 import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from common.lib import calib_runlist, config, dc_residual_summary, decode_run, input_check, runner  # noqa: E402
+from common.lib import calib_runlist, config, d5_alignment_proof, dc_residual_summary, decode_run, input_check, runner  # noqa: E402
 from common.lib.dcgeo_calibration_lock import lock_run  # noqa: E402
 import iterate_dc_resi  # noqa: E402
 
@@ -30,7 +31,7 @@ RUN_DCPRM = SCRIPT_DIR / "run_dcprm.py"
 MYRUN = config.ANALYZER_DIR / "runmanager" / "myrun.py"
 RUNLIST_DIR = config.ANALYZER_DIR / "runmanager" / "runlist"
 DEFAULT_MAX_ITER = 10
-DEFAULT_TOL = 0.01
+DEFAULT_TOL = d5_alignment_proof.POSITION_TOLERANCE_MM
 TAG = "bc1reso"
 
 STOP_OK = "stop_ok"
@@ -166,7 +167,7 @@ def parse_args():
     p.add_argument("--bcin-max-iter", type=int, default=10,
                    help="max BLC1 residual fit/decode iterations within each D5 pass")
     p.add_argument("--tol", type=float, default=DEFAULT_TOL,
-                   help=f"passed to run_d5 pos (default {DEFAULT_TOL})")
+                   help=f"hard position tolerance [mm], passed to run_d5 pos (default {DEFAULT_TOL}, 5 um)")
     p.add_argument("--bcin-runlist", type=Path, default=None,
                    help="BcIn myrun yml (default: runmanager/runlist/<sub>/bcin_runXXXXX.yml)")
     p.add_argument("--mom", type=float, default=None,
@@ -186,8 +187,8 @@ def parse_args():
         runner.fail("--max-iter must be >= 1")
     if a.bcin_max_iter < 1:
         runner.fail("--bcin-max-iter must be >= 1")
-    if a.tol <= 0:
-        runner.fail("--tol must be > 0")
+    if not math.isfinite(a.tol) or a.tol <= 0:
+        runner.fail("--tol must be finite and > 0")
     if a.only_pass is not None and a.only_pass < 1:
         runner.fail("--only-pass must be >= 1")
     return a
@@ -222,14 +223,18 @@ def convergence_snapshot(run, kaon=False):
 
 
 #_____________________________________________________________________________
-def mark_d5_converged(run, pass_i, kaon=False, median_reason=""):
+def mark_d5_converged(run, pass_i, kaon=False, median_reason="",
+                      position_tolerance_mm=DEFAULT_TOL):
     path = d5_converged_path(run)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema": 4, "pass": int(pass_i), "bcin_verified": True,
+    payload = {"schema": 5, "pass": int(pass_i), "bcin_verified": True,
                "median_policy": "manual_qa", "median_checked": True,
                "median_review_reason": median_reason,
                "manual_review_required": bool(median_reason),
                "median_tolerance_um": dc_residual_summary.MEDIAN_TOLERANCE_UM,
+               "position": d5_alignment_proof.load_position_evidence(
+                   run, suffix_of(kaon), tolerance_mm=position_tolerance_mm,
+               ),
                **convergence_snapshot(run, kaon)}
     staged = path.with_suffix(".tmp")
     staged.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
@@ -237,7 +242,7 @@ def mark_d5_converged(run, pass_i, kaon=False, median_reason=""):
 
 
 #_____________________________________________________________________________
-def d5_already_converged(run, kaon=False):
+def d5_already_converged(run, kaon=False, tolerance_mm=DEFAULT_TOL):
     from common.lib import calib_auto, d5_alignment_proof
     import run_d5
 
@@ -251,7 +256,7 @@ def d5_already_converged(run, kaon=False):
         }
         return d5_alignment_proof.valid(
             run, suffix, marker_path=d5_converged_path(run), current=current, roots=roots,
-            automatic=calib_auto.enabled(),
+            automatic=calib_auto.enabled(), required_tolerance_mm=tolerance_mm,
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -400,7 +405,8 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
                 a.run, "d5_align", f"median_manual_review[pass={pass_i}]: {median_reason}",
                 rc=runner.EXIT_OK, status="warning",
             )
-        mark_d5_converged(a.run, pass_i, a.kaon, median_reason=median_reason)
+        mark_d5_converged(a.run, pass_i, a.kaon, median_reason=median_reason,
+                          position_tolerance_mm=getattr(a, "tol", DEFAULT_TOL))
         return True
     except (OSError, ValueError, KeyError) as error:
         calib_anomaly.remember_check_reason(
@@ -450,7 +456,7 @@ def _run_locked(a, s):
     if a.only_pass is not None:
         if a.only_pass == 1 and d5_converged_path(a.run).is_file():
             d5_converged_path(a.run).unlink()
-        elif d5_already_converged(a.run, a.kaon):
+        elif d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol):
             runner.info(
                 f"d5 already converged; skip pass {a.only_pass} (EXIT_SKIP)"
             )

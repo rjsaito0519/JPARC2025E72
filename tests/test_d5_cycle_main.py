@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calibration/scripts"))
 import iterate_d5_align as align
+from common.lib import d5_alignment_proof as proof
 
 
 class D5MainCycleTests(unittest.TestCase):
@@ -25,7 +26,8 @@ class D5MainCycleTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="d5-main-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        self.geometry = self.base / "DCGeom.param"
+        self.geometry = self.base / "param" / "DCGEO" / proof.config.SUB_DIR / "DCGeomParam_run00001_K"
+        self.geometry.parent.mkdir(parents=True)
         self.offset = ".01"
         self.write_geometry(self.offset)
         self.events = []
@@ -65,6 +67,11 @@ class D5MainCycleTests(unittest.TestCase):
                self.roots["reference" if tag else "normal"])
         self.p("run_d5.chamber_root", side_effect=lambda run, chamber, suffix:
                self.roots[chamber])
+        self.p("common.lib.d5_alignment_proof.config.PARAM_DIR", new=self.base / "param")
+        self.p("common.lib.d5_alignment_proof.config.OUTPUT_DIR", new=self.base / "results")
+        self.p("common.lib.d5_alignment_proof.root_paths", return_value={
+            "d5":self.roots["normal"],"reference":self.roots["reference"],
+            "bcin":self.roots["BcIn"],"bcout":self.roots["BcOut"]})
         self.p("common.lib.dcgeo_scope.embedded_root_text",
                side_effect=lambda root: self.embedded[Path(root)])
         self.p("iterate_d5_align.input_check.stale_params", return_value=[])
@@ -105,7 +112,14 @@ class D5MainCycleTests(unittest.TestCase):
         words = shlex.split(command)
         operation = words[3]
         self.events.append((operation, self.offset))
-        return (self.positions.pop(0) if operation == "pos" else 0), ""
+        rc = self.positions.pop(0) if operation == "pos" else 0
+        if operation == "pos" and rc == 0:
+            # Simulate the successful external position fit, including its real
+            # geometry/ROOT-bound evidence rather than bypassing proof validation.
+            tol = float(next(w.split("=",1)[1] for w in words if w.startswith("--tol=")))
+            proof.save_position_evidence(1,"K",
+                {"dy_a":.001,"dy_b":.002,"s":.0005,"dy_err":.0001},tol)
+        return rc, ""
 
     def decode(self, runlist, *, local=False, **kwargs):
         self.assertFalse(local)
@@ -164,7 +178,7 @@ class D5MainCycleTests(unittest.TestCase):
             ("median", 1, ".02"), ("median", 2, ".02"),
         ])
         proof = json.loads(self.marker.read_text())
-        self.assertEqual((proof["schema"], proof["pass"]), (4, 2))
+        self.assertEqual((proof["schema"], proof["pass"]), (5, 2))
         self.assertTrue(proof["bcin_verified"])
         self.assertTrue(proof["median_checked"])
         self.assertEqual(proof["median_policy"], "manual_qa")
@@ -204,7 +218,7 @@ class D5MainCycleTests(unittest.TestCase):
                                  ["normal","reference"])
                 self.assertEqual(len([e for e in self.events if e[0]=="ref"]),1)
                 proof=json.loads(self.marker.read_text())
-                self.assertEqual(proof["schema"],4)
+                self.assertEqual(proof["schema"],5)
                 self.assertTrue(proof["manual_review_required"])
                 self.assertIn(f"BLC{blc}",proof["median_review_reason"])
                 self.assertTrue(align.d5_already_converged(1,True))
@@ -286,7 +300,7 @@ class D5MainCycleTests(unittest.TestCase):
         self.marker.write_text("pass=1\n")
         self.fits = [("d5_align_verify", 0, None)]
         self.run_main(0, only_pass=2)
-        self.assertEqual(json.loads(self.marker.read_text())["schema"], 4)
+        self.assertEqual(json.loads(self.marker.read_text())["schema"], 5)
         self.events.clear()
         self.roots["BcOut"].write_text("changed BcOut decoded input\n")
         self.positions = [0]

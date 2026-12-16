@@ -10,12 +10,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calibration/scripts"))
 import iterate_d5_align as align
 import run_d5
-from common.lib import dcgeo_scope
+from common.lib import dcgeo_scope, d5_alignment_proof as proof
 
 
 class JointCycleTests(unittest.TestCase):
     def setUp(self):
-        self.args = SimpleNamespace(run=1, kaon=True, force=False, local=False, bcin_max_iter=10)
+        self.args = SimpleNamespace(run=1, kaon=True, force=False, local=False, bcin_max_iter=10, tol=.005)
         self.geometry = {"BcIn": {"sha256": "one"}, "BcOut": {"sha256": "two"}}
         self.scope = self.p("common.lib.dcgeo_scope.snapshot", side_effect=[self.geometry,self.geometry])
         self.p("run_d5.dcgeo_path", return_value=Path("private_geometry"))
@@ -45,7 +45,7 @@ class JointCycleTests(unittest.TestCase):
         self.verify.assert_called_once()
         self.decode.assert_not_called()
         self.layer.assert_not_called()
-        self.mark.assert_called_once_with(1,2,True,median_reason="")
+        self.mark.assert_called_once_with(1,2,True,median_reason="",position_tolerance_mm=.005)
 
     def test_updated_ofs_requires_next_d5_pass(self):
         self.scope.side_effect=[self.geometry,{"BcIn":{"sha256":"updated"},"BcOut":{"sha256":"two"}}]
@@ -98,7 +98,7 @@ class JointCycleTests(unittest.TestCase):
                 self.mark.reset_mock()
                 self.median.return_value=reason
                 self.assertTrue(self.run_pass())
-                self.mark.assert_called_once_with(1,2,True,median_reason=reason)
+                self.mark.assert_called_once_with(1,2,True,median_reason=reason,position_tolerance_mm=.005)
         self.retune.assert_not_called()
         self.decode.assert_not_called()
         self.reason.assert_not_called()
@@ -148,7 +148,9 @@ class ConvergenceProofTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
-        self.base=Path(self.tmp.name);self.geometry=self.base/"geometry"
+        self.base=Path(self.tmp.name)
+        self.geometry=self.base/"param"/"DCGEO"/proof.config.SUB_DIR/"DCGeomParam_run00001_K"
+        self.geometry.parent.mkdir(parents=True)
         self.geometry.write_text(self.TEXT)
         self.normal=self.base/"D5.root";self.reference=self.base/"D5_ref.root";self.bcin=self.base/"BcIn.root";self.bcout=self.base/"BcOut.root"
         for p in (self.normal,self.reference,self.bcin,self.bcout):p.write_text("decoded input")
@@ -158,12 +160,18 @@ class ConvergenceProofTests(unittest.TestCase):
             ("run_d5.d5_root",{"side_effect":lambda run,suffix,tag=None:self.reference if tag else self.normal}),
             ("run_d5.chamber_root",{"side_effect":lambda run,det,suffix:self.bcin if det=="BcIn" else self.bcout}),
             ("iterate_d5_align.d5_converged_path",{"return_value":self.marker}),
+            ("common.lib.d5_alignment_proof.config.PARAM_DIR",{"new":self.base/"param"}),
+            ("common.lib.d5_alignment_proof.config.OUTPUT_DIR",{"new":self.base/"results"}),
+            ("common.lib.d5_alignment_proof.root_paths",{"return_value":{
+                "d5":self.normal,"reference":self.reference,"bcin":self.bcin,"bcout":self.bcout}}),
         ]:
             item=patch(target,**kw);item.start();self.addCleanup(item.stop)
         item=patch("iterate_d5_align.input_check.stale_params",return_value=[])
         self.stale=item.start();self.addCleanup(item.stop)
         item=patch("common.lib.calib_auto.enabled",return_value=False)
         self.auto=item.start();self.addCleanup(item.stop)
+        self.position_values={"dy_a":.001,"dy_b":.002,"s":.0005,"dy_err":.0001}
+        proof.save_position_evidence(1,"K",self.position_values,.005)
 
     def test_proof_roundtrip_and_unrelated_hyptpc_change(self):
         align.mark_d5_converged(1,2,True)
@@ -208,11 +216,13 @@ class ConvergenceProofTests(unittest.TestCase):
             self.geometry.write_text(self.TEXT.replace("8 .01","8 .02"))
             self.assertTrue(align.bcin_decode_needed(1,True))
 
-    def test_schema4_records_median_review_without_invalidating_fresh_proof(self):
+    def test_schema5_records_position_and_median_review_without_invalidating_fresh_proof(self):
         reason="residual_median_outside: BLC1a/U1=+5.72um"
         align.mark_d5_converged(1,2,True,median_reason=reason)
         payload=json.loads(self.marker.read_text())
-        self.assertEqual(payload["schema"],4)
+        self.assertEqual(payload["schema"],5)
+        self.assertEqual(payload["position"]["policy"],proof.POSITION_POLICY)
+        self.assertEqual(payload["position"]["tolerance_mm"],.005)
         self.assertEqual(payload["median_policy"],"manual_qa")
         self.assertTrue(payload["median_checked"])
         self.assertEqual(payload["median_tolerance_um"],5.0)
@@ -222,14 +232,26 @@ class ConvergenceProofTests(unittest.TestCase):
         self.auto.return_value=True
         self.assertFalse(align.d5_already_converged(1,True))
 
-    def test_schema3_proof_remains_compatible(self):
+    def test_legacy_schema3_and4_cannot_prove_five_um(self):
         align.mark_d5_converged(1,2,True)
-        payload=json.loads(self.marker.read_text())
-        payload["schema"]=3
-        for key in ("median_policy","median_review_reason","manual_review_required"):
-            payload.pop(key)
-        self.marker.write_text(json.dumps(payload))
+        original=json.loads(self.marker.read_text())
+        for schema in (3,4):
+            with self.subTest(schema=schema):
+                payload=dict(original,schema=schema)
+                if schema==3:
+                    for key in ("median_policy","median_review_reason","manual_review_required"):
+                        payload.pop(key)
+                self.marker.write_text(json.dumps(payload))
+                self.assertFalse(align.d5_already_converged(1,True))
+
+    def test_stricter_custom_tolerance_does_not_reuse_looser_proof(self):
+        align.mark_d5_converged(1,2,True)
+        self.assertFalse(align.d5_already_converged(1,True,tolerance_mm=.003))
+        proof.save_position_evidence(1,"K",self.position_values,.003)
+        align.mark_d5_converged(1,2,True,position_tolerance_mm=.003)
         self.assertTrue(align.d5_already_converged(1,True))
+        self.assertTrue(align.d5_already_converged(1,True,tolerance_mm=.003))
+        self.assertFalse(align.d5_already_converged(1,True,tolerance_mm=.001))
 
     def test_minimum_writes_stay_on_dc_stage_only(self):
         import calib_convergence as conv
