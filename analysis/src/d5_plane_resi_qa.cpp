@@ -16,26 +16,32 @@
 // per-beam-flag histograms existed fall back to the all-beam D5Fit only. Last pages: D5Track QA of the rank0 pairs from the
 // d5 tree with the same beam selection (delta, momentum, chi2, fit vs BLC1, BLC2 - matrix output
 // residual in linear and log scale); all-beam D5Track_* histograms for files without the tree.
-// The first pages show residual versus plane (2D, linear colour scale, profile mean overlaid).
+// A median overview is prepended; the following residual-versus-plane and detailed pages are unchanged.
 
 #include "ana_helper.h"
 #include "d5_helper.h"
 #include "paths.h"
 
+#include <TBox.h>
 #include <TCanvas.h>
 #include <TF1.h>
 #include <TFile.h>
+#include <TGraph.h>
 #include <TH1.h>
+#include <TH1D.h>
 #include <TH2D.h>
 #include <TProfile.h>
 #include <TLatex.h>
 #include <TLegend.h>
+#include <TLine.h>
+#include <TPad.h>
 #include <TROOT.h>
 #include <TString.h>
 #include <TStyle.h>
 #include <TSystem.h>
 #include <TTree.h>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <vector>
@@ -119,6 +125,188 @@ get_d5(TFile* f, const TString& name)
   return f->Get(name + g_d5_suffix);
 }
 
+
+struct Median
+{
+  Bool_t valid = kFALSE;
+  Double_t um = 0.;
+  TString reason = "missing";
+};
+
+// Same binned, flow-aware rank as dc_residual_summary.binned_median.
+// Flow-only medians and missing inputs are unavailable, never zero.
+Median
+residual_median(TH1* h)
+{
+  Median result;
+  if (!h) return result;
+  result.reason = "invalid histogram";
+  if (h->GetDimension() != 1 || h->GetNbinsX() <= 0) return result;
+  Double_t inside = 0.;
+  for (Int_t b = 0; b <= h->GetNbinsX() + 1; ++b) {
+    const Double_t count = h->GetBinContent(b);
+    if (!std::isfinite(count) || count < 0.) return result;
+    if (b > 0 && b <= h->GetNbinsX()) {
+      const Double_t lo = h->GetXaxis()->GetBinLowEdge(b);
+      const Double_t width = h->GetXaxis()->GetBinWidth(b);
+      if (!std::isfinite(lo) || !std::isfinite(width) || width <= 0.) return result;
+      inside += count;
+    }
+  }
+  const Double_t under = h->GetBinContent(0);
+  const Double_t total = inside + under + h->GetBinContent(h->GetNbinsX() + 1);
+  if (!std::isfinite(total)) return result;
+  if (total <= 0.) { result.reason = "empty"; return result; }
+  const Double_t rank = 0.5 * total - under;
+  if (rank <= 0. || rank > inside) {
+    result.reason = "outside stored axis";
+    return result;
+  }
+  Double_t before = 0.;
+  for (Int_t b = 1; b <= h->GetNbinsX(); ++b) {
+    const Double_t count = h->GetBinContent(b);
+    if (count > 0. && before + count >= rank) {
+      result.um = 1000. * (h->GetXaxis()->GetBinLowEdge(b)
+                  + (rank - before) / count * h->GetXaxis()->GetBinWidth(b));
+      result.valid = std::isfinite(result.um);
+      result.reason = result.valid ? "" : "invalid histogram";
+      return result;
+    }
+    before += count;
+  }
+  return result;
+}
+
+TString
+unavailable_planes(const Median values[8])
+{
+  TString text;
+  for (Int_t p = 0; p < 8; ++p) {
+    if (values[p].valid) continue;
+    if (!text.IsNull()) text += ", ";
+    text += kPlanes[p];
+  }
+  return text;
+}
+
+void
+draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
+{
+  constexpr Double_t tolerance = 5.; // [um], the displayed median QA reference
+  Median medians[4][2][8];
+  for (std::size_t d = 0; d < kDets.size(); ++d)
+    for (Int_t k = 0; k < 2; ++k)
+      for (Int_t p = 0; p < 8; ++p) {
+        const TString kind = (k == 0) ? "D5Fit" : "D5Excl";
+        auto* hist = dynamic_cast<TH1*>(get_d5(d5, Form("D5WireResi_%s_%s_plane%d",
+                                                      kDets[d].Data(), kind.Data(), p)));
+        medians[d][k][p] = residual_median(hist);
+      }
+
+  canvas->Clear();
+  canvas->cd();
+  TLatex title;
+  title.SetNDC();
+  title.SetTextFont(42);
+  title.SetTextSize(0.028);
+  title.DrawLatex(0.06, 0.962, Form("run%05d  D5 residual median overview (%s)",
+                                  run, sel_label().Data()));
+  auto* panels = new TPad("d5_median_panels", "", 0., 0.055, 1., 0.88);
+  panels->Draw();
+  panels->Divide(2, 2, 0.008, 0.008);
+  TGraph* legend_graphs[2] = {nullptr, nullptr};
+  TLine* legend_limit = nullptr;
+  for (std::size_t d = 0; d < kDets.size(); ++d) {
+    panels->cd(d + 1);
+    gPad->SetLeftMargin(0.14);
+    gPad->SetRightMargin(0.04);
+    gPad->SetBottomMargin(0.15);
+    gPad->SetTopMargin(0.23);
+    gPad->SetGridy();
+    Double_t extent = 7.5;
+    Int_t valid[2] = {0, 0}, outside[2] = {0, 0};
+    for (Int_t k = 0; k < 2; ++k)
+      for (Int_t p = 0; p < 8; ++p) {
+        const Median& value = medians[d][k][p];
+        if (!value.valid) continue;
+        ++valid[k];
+        if (std::abs(value.um) > tolerance + 1.e-9) ++outside[k];
+        extent = std::max(extent, 1.25 * std::abs(value.um));
+      }
+    auto* frame = new TH1D(Form("d5_median_axis_%zu", d), "", 8, -0.5, 7.5);
+    frame->SetDirectory(nullptr);
+    frame->SetMinimum(-extent);
+    frame->SetMaximum(extent);
+    frame->SetTitle(";Plane;Median residual [#mum]");
+    for (Int_t p = 0; p < 8; ++p) frame->GetXaxis()->SetBinLabel(p + 1, kPlanes[p]);
+    frame->GetXaxis()->SetLabelSize(0.055);
+    frame->GetXaxis()->SetTitleSize(0.05);
+    frame->GetYaxis()->SetLabelSize(0.045);
+    frame->GetYaxis()->SetTitleSize(0.05);
+    frame->GetYaxis()->SetTitleOffset(1.35);
+    frame->Draw("AXIS");
+    auto* band = new TBox(-0.5, -tolerance, 7.5, tolerance);
+    band->SetFillColorAlpha(kGreen + 1, 0.10);
+    band->SetLineColor(kWhite);
+    band->Draw("same");
+    auto* zero = new TLine(-0.5, 0., 7.5, 0.);
+    zero->SetLineColor(kGray + 2);
+    zero->Draw("same");
+    for (const Double_t limit : {-tolerance, tolerance}) {
+      auto* line = new TLine(-0.5, limit, 7.5, limit);
+      line->SetLineColor(kRed + 1);
+      line->SetLineStyle(2);
+      line->SetLineWidth(2);
+      line->Draw("same");
+      legend_limit = line;
+    }
+    for (Int_t k = 0; k < 2; ++k) {
+      auto* graph = new TGraph;
+      graph->SetName(Form("d5_median_%zu_%d", d, k));
+      graph->SetMarkerStyle(k == 0 ? 20 : 25);
+      graph->SetMarkerSize(1.1);
+      graph->SetMarkerColor(k == 0 ? kBlue + 1 : kOrange + 7);
+      graph->SetLineColor(k == 0 ? kBlue + 1 : kOrange + 7);
+      for (Int_t p = 0; p < 8; ++p)
+        if (medians[d][k][p].valid)
+          graph->SetPoint(graph->GetN(), p + (k == 0 ? -0.08 : 0.08), medians[d][k][p].um);
+      if (graph->GetN()) graph->Draw("P SAME");
+      if (d == 0) legend_graphs[k] = graph;
+    }
+    frame->Draw("AXIS SAME");
+    TLatex info;
+    info.SetNDC();
+    info.SetTextFont(42);
+    info.SetTextSize(0.055);
+    info.DrawLatex(0.14, 0.93, kDets[d]);
+    info.SetTextSize(0.032);
+    info.DrawLatex(0.14, 0.87, Form("Outside #pm5 #mum: D5 fit %d/%d; exclusive %d/%d",
+                                  outside[0], valid[0], outside[1], valid[1]));
+    info.SetTextColor(kGray + 2);
+    if (valid[0] != 8)
+      info.DrawLatex(0.14, 0.82, "D5 fit unavailable: " + unavailable_planes(medians[d][0]));
+    if (valid[1] != 8)
+      info.DrawLatex(0.14, 0.78, "Exclusive unavailable: " + unavailable_planes(medians[d][1]));
+  }
+  canvas->cd();
+  auto* legend = new TLegend(0.12, 0.895, 0.92, 0.94);
+  legend->SetNColumns(3);
+  legend->SetBorderSize(0);
+  legend->SetFillStyle(0);
+  legend->SetTextSize(0.018);
+  legend->AddEntry(legend_graphs[0], "D5 fit (hit included)", "p");
+  legend->AddEntry(legend_graphs[1], "Exclusive (hit left out)", "p");
+  legend->AddEntry(legend_limit, "Median QA reference #pm5 #mum", "l");
+  legend->Draw();
+  TLatex footer;
+  footer.SetNDC();
+  footer.SetTextFont(42);
+  footer.SetTextSize(0.014);
+  footer.DrawLatex(0.06, 0.023,
+      "Binned medians; flow counts included in the rank. Unavailable planes have no point. Existing QA pages follow.");
+  canvas->Print(pdf, "Title:D5 residual median overview");
+}
+
 void
 usage(const char* argv0)
 {
@@ -175,6 +363,7 @@ main(Int_t argc, char** argv)
 
   auto* c = new TCanvas("c", "c", 1600, 1130);
   c->Print(path_pdf + "[");
+  draw_median_overview(c, f_d5, run, path_pdf);
 
   // residual vs plane (2D): chamber fit, D5 fit and exclusive pull
   for (const TString& kind : { TString("chamber"), TString("D5Fit"), TString("D5Pull") }) {
