@@ -42,7 +42,7 @@ EXIT_CODE = {
 
 RESI_CONV_MM_BY_BLC = {"BLC1": 0.005, "BLC2": 0.005}
 DC_CH_RESI_MIN_WRITES = 3
-RESIDUAL_MINIMUM_WRITE_STEPS = frozenset({"dc_ch_resi", "d5_align"})
+RESIDUAL_MINIMUM_WRITE_STEPS = frozenset({"dc_ch_resi"})
 
 
 #_____________________________________________________________________________

@@ -26,18 +26,31 @@ def snapshot(geometry, roots, particle):
     return {"particle": particle, "geometry": dcgeo_scope.snapshot(geometry), "roots": tokens}
 
 
-def valid(run, particle, *, marker_path=None, current=None, roots=None):
-    """Require a current schema-3 proof; unreadable or stale inputs fail closed."""
+def valid(run, particle, *, marker_path=None, current=None, roots=None, automatic=False):
+    """Require a current strict or manual-QA proof; stale inputs fail closed."""
     try:
         tag = f"run{int(run):05d}"
         marker = (Path(marker_path) if marker_path is not None else
                   Path(config.OUTPUT_DIR) / "calib" / tag / "d5_converged.txt")
         payload = json.loads(marker.read_text(encoding="utf-8"))
-        if (not isinstance(payload, dict) or payload.get("schema") != 3
+        if (not isinstance(payload, dict) or payload.get("schema") not in (3, 4)
                 or payload.get("bcin_verified") is not True
                 or payload.get("median_checked") is not True
                 or payload.get("median_tolerance_um") != dc_residual_summary.MEDIAN_TOLERANCE_UM):
             return False
+        if payload["schema"] == 4:
+            reason = payload.get("median_review_reason")
+            review = payload.get("manual_review_required")
+            if (payload.get("median_policy") != "manual_qa"
+                    or not isinstance(reason, str)
+                    or type(review) is not bool or review != bool(reason)):
+                return False
+            if reason and (not reason.startswith("residual_median_outside:")
+                           or not reason.partition(":")[2].strip()
+                           or "residual_median_unavailable:" in reason):
+                return False
+            if automatic and review:
+                return False
         roots = root_paths(run, particle) if roots is None else roots
         if current is None:
             geometry = (Path(config.PARAM_DIR) / "DCGEO" / config.SUB_DIR

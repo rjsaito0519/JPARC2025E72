@@ -632,6 +632,49 @@ def _qa_correspondence_missing(
 
 
 #_____________________________________________________________________________
+def d5_alignment_review(run: int, st: dict[str, Any]) -> dict[str, Any]:
+    """Expose schema-4 manual QA metadata without authorizing a stale proof."""
+    if "d5" not in plan_families(st):
+        return {}
+    marker = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}" / "d5_converged.txt"
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("schema") != 4:
+        return {}
+    return {key: payload.get(key) for key in (
+        "schema", "median_policy", "median_checked", "median_tolerance_um",
+        "median_review_reason", "manual_review_required",
+    )}
+
+
+def d5_final_review_warning(run: int, st: dict[str, Any] | None = None) -> str:
+    review = d5_alignment_review(int(run), st or {})
+    if review.get("manual_review_required") is not True:
+        return ""
+    reason = str(review.get("median_review_reason") or "残差中央値の確認が必要です")
+    reason = reason.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (
+        "残差中央値が±5 µmのQA目安を超えています。Gaussian fitによる位置収束後の"
+        "D5 TM・各chamberのQA図を確認し、この中央値を許容できる場合に最終承認してください。"
+        f" 自動完了はできません。\n{reason[:800]}"
+    )
+
+
+def automatic_final_block_reason(run: int, st: dict[str, Any]) -> str:
+    """Automatic completion must not consume a proof requiring human QA."""
+    if "d5" not in plan_families(st):
+        return ""
+    from . import d5_alignment_proof
+
+    if d5_alignment_proof.valid(int(run), particle_suffix(st)[1], automatic=True):
+        return ""
+    warning = d5_final_review_warning(int(run), st)
+    return "d5_final_review_required: " + (warning or "current automatic D5/DC proof required")
+
+
+#_____________________________________________________________________________
 def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
     """Snapshot of the version under final review (plan-gated params/decode/QA)."""
     particle, suffix = particle_suffix(st)
@@ -708,12 +751,12 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
 
     if "d5" in families:
         # Preserve past approvals and their subject hashes. A new final approval
-        # must prove the current solution met the mandatory median/DC/D5 checks.
+        # must prove the current solution met the current DC/D5 convergence checks.
         if is_process_complete(st) and effective_status(st) != STATUS_APPROVED:
             from . import d5_alignment_proof
 
             if not d5_alignment_proof.valid(run_i, suffix):
-                missing.append("d5_alignment_proof: current schema-3 median/DC/D5 proof required")
+                missing.append("d5_alignment_proof: current schema-3/4 DC/D5 proof required")
         geo = _param_entry(run_i, "DCGEO", "DCGeomParam", suffix, key="DCGEO")
         existing_geo = next((row for row in params if row.get("key") == "DCGEO"), None)
         if existing_geo is not None and "scope" in existing_geo:
@@ -790,6 +833,15 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
         ],
         "missing": missing,
     }
+    saved_approval = st.get("approval") if isinstance(st.get("approval"), dict) else {}
+    saved_subject = saved_approval.get("subject") or {}
+    if "d5" in families and (
+        effective_status(st) != STATUS_APPROVED
+        or isinstance(saved_subject, dict) and "d5_alignment_review" in saved_subject
+    ):
+        review = d5_alignment_review(run_i, st)
+        if review:
+            subject["d5_alignment_review"] = review
     if "d5" in families and st.get("d5_review_generation"):
         subject["d5_review_generation"] = str(st["d5_review_generation"])
     if hodo_group_scope is not None:
@@ -1182,6 +1234,9 @@ def awaiting_action_blocks(
     if st:
         target_opts["kaon"] = particle_suffix(st)[1] == "K"
     detail += "\n" + parameter_target_summary(lane_key, step_for_target, target_opts)
+    warning = d5_final_review_warning(int(run), st)
+    if warning:
+        detail += "\n" + warning
     repeat_d5 = can_repeat_d5_final(st)
     approve_label = f"{scope} 承認して完了" if repeat_d5 else f"{scope} 承認"
     revoke_label = f"{scope} 承認取消"
@@ -1191,6 +1246,8 @@ def awaiting_action_blocks(
         "confirm": {"type": "plain_text", "text": "最終承認"},
         "deny": {"type": "plain_text", "text": "戻る"},
     }
+    if warning:
+        approve_confirm["text"]["text"] += "\n" + warning
     revoke_confirm = {
         "title": {"type": "plain_text", "text": f"{scope} の承認を取消"},
         "text": {"type": "mrkdwn", "text": f"{scope}の最終承認を取り消しますか？"},
@@ -2188,6 +2245,9 @@ def notify_awaiting_slack(
     else:
         n_pdf = final_qa_index.index_summary(int(run)).get("n_pdf", 0)
     detail = awaiting_stage_summary(int(run), st)
+    warning = d5_final_review_warning(int(run), st)
+    if warning:
+        detail += "\n" + warning
     scope = awaiting_title(int(run), st)
     key = f"awaiting_final_approval:{short}"
     if missing_delivery:

@@ -222,11 +222,13 @@ def convergence_snapshot(run, kaon=False):
 
 
 #_____________________________________________________________________________
-def mark_d5_converged(run, pass_i, kaon=False):
+def mark_d5_converged(run, pass_i, kaon=False, median_reason=""):
     path = d5_converged_path(run)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema": 3, "pass": int(pass_i), "bcin_verified": True,
-               "median_checked": True,
+    payload = {"schema": 4, "pass": int(pass_i), "bcin_verified": True,
+               "median_policy": "manual_qa", "median_checked": True,
+               "median_review_reason": median_reason,
+               "manual_review_required": bool(median_reason),
                "median_tolerance_um": dc_residual_summary.MEDIAN_TOLERANCE_UM,
                **convergence_snapshot(run, kaon)}
     staged = path.with_suffix(".tmp")
@@ -236,7 +238,7 @@ def mark_d5_converged(run, pass_i, kaon=False):
 
 #_____________________________________________________________________________
 def d5_already_converged(run, kaon=False):
-    from common.lib import d5_alignment_proof
+    from common.lib import calib_auto, d5_alignment_proof
     import run_d5
 
     suffix = suffix_of(kaon)
@@ -249,6 +251,7 @@ def d5_already_converged(run, kaon=False):
         }
         return d5_alignment_proof.valid(
             run, suffix, marker_path=d5_converged_path(run), current=current, roots=roots,
+            automatic=calib_auto.enabled(),
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -298,7 +301,7 @@ def verify_bcin(a, runlist, pass_i):
 
 #_____________________________________________________________________________
 def final_residual_median_check(run, kaon):
-    """Apply the median requirement to the final mutually consistent DC/D5 solution."""
+    """Collect median QA findings for the final mutually consistent DC/D5 solution."""
     from common.lib import dcgeo_scope
     import run_d5
 
@@ -378,25 +381,26 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
                 )
                 stop_with(STOP_CHECK)
         median_reason = final_residual_median_check(a.run, a.kaon)
-        if ("residual_median_outside:" in median_reason and "BLC1" in median_reason
-                and "BLC2" not in median_reason and "residual_median_unavailable:" not in median_reason):
-            # Retain the established BLC1 fitting method and minimum tuning
-            # passes; a marginal median does not introduce a new Ofs estimator.
-            runner.info("BLC1 median exceeds 5 um; repeat ordinary BLC1 residual tuning")
-            rc = refine_bcin(a, runlist, pass_i)
-            if rc != runner.EXIT_OK:
-                calib_anomaly.remember_check_reason(
-                    a.run, "write_blocked:d5_bcin_verify_incomplete: BLC1 median retune "
-                    + f"exit={rc}; " + median_reason,
-                )
-                stop_with(STOP_FAIL if rc == runner.EXIT_FAIL else STOP_CHECK)
-            if dcgeo_scope.snapshot(geometry) != after:
-                return require_d5_recheck(a, pass_i, max_pass)
         if median_reason:
-            calib_anomaly.remember_check_reason(a.run, "write_blocked:" + median_reason)
-            runner.warn(median_reason)
-            stop_with(STOP_CHECK)
-        mark_d5_converged(a.run, pass_i, a.kaon)
+            from common.lib import calib_auto
+
+            outside_only = median_reason.startswith("residual_median_outside:") and all(
+                part.startswith("residual_median_outside:") or part == "tolerance=+/-5um"
+                for part in median_reason.split("; ")
+            )
+            if not outside_only or calib_auto.enabled():
+                calib_anomaly.remember_check_reason(a.run, "write_blocked:" + median_reason)
+                runner.warn(median_reason)
+                stop_with(STOP_CHECK)
+            runner.warn(
+                "D5 and BLC1 fits converged; residual median QA needs human review: "
+                + median_reason
+            )
+            calib_progress.note_substage(
+                a.run, "d5_align", f"median_manual_review[pass={pass_i}]: {median_reason}",
+                rc=runner.EXIT_OK, status="warning",
+            )
+        mark_d5_converged(a.run, pass_i, a.kaon, median_reason=median_reason)
         return True
     except (OSError, ValueError, KeyError) as error:
         calib_anomaly.remember_check_reason(

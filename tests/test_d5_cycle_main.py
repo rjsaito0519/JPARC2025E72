@@ -4,7 +4,7 @@ Only external decodes/fits, ROOT reads, runlist creation, locks and telemetry ar
 replaced. Argument parsing, pass order, geometry comparison, median gate and
 convergence marker creation/reuse all execute the production implementation.
 """
-from contextlib import nullcontext
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import shlex
@@ -29,6 +29,7 @@ class D5MainCycleTests(unittest.TestCase):
         self.offset = ".01"
         self.write_geometry(self.offset)
         self.events = []
+        self.lock_active = False
         self.positions = [0]
         self.fits = []
         self.medians = {1: 0.0, 2: 0.0}
@@ -51,9 +52,10 @@ class D5MainCycleTests(unittest.TestCase):
         self.p("iterate_d5_align.MYRUN", new=self.bcin_list)
         self.p("iterate_d5_align.RUNLIST_DIR", new=self.runlists)
         self.p("iterate_d5_align.d5_converged_path", return_value=self.marker)
-        self.p("iterate_d5_align.lock_run", side_effect=lambda run: nullcontext())
+        self.p("iterate_d5_align.lock_run", side_effect=self.run_lock)
         self.p("iterate_d5_align.calib_runlist.resolve_d5_mom", return_value=1.8)
-        self.create = self.p("iterate_d5_align.calib_runlist.run_create_runlist")
+        self.create = self.p("iterate_d5_align.calib_runlist.run_create_runlist",
+                             side_effect=self.assert_setup_locked)
         self.p("iterate_d5_align.runner.sh", side_effect=self.driver)
         self.p("iterate_d5_align.decode_run.run_decode", side_effect=self.decode)
         self.fit = self.p("iterate_d5_align.iterate_dc_resi.run_fit_loop",
@@ -70,10 +72,24 @@ class D5MainCycleTests(unittest.TestCase):
                side_effect=self.read_medians)
         self.layer = self.p("run_d5.layer_qa", return_value=True)
         self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
+        self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
         self.p("common.lib.calib_progress.note_substage")
         for name in ("info", "warn", "step"):
             self.p("iterate_d5_align.runner." + name)
+
+    @contextmanager
+    def run_lock(self, run):
+        self.assertEqual(run, 1)
+        self.assertFalse(self.lock_active)
+        self.lock_active = True
+        try:
+            yield
+        finally:
+            self.lock_active = False
+
+    def assert_setup_locked(self, *args, **kwargs):
+        self.assertTrue(self.lock_active, "canonical runlist/conf setup ran before the run lock")
 
     def p(self, target, **kwargs):
         context = patch(target, **kwargs)
@@ -148,9 +164,12 @@ class D5MainCycleTests(unittest.TestCase):
             ("median", 1, ".02"), ("median", 2, ".02"),
         ])
         proof = json.loads(self.marker.read_text())
-        self.assertEqual((proof["schema"], proof["pass"]), (3, 2))
+        self.assertEqual((proof["schema"], proof["pass"]), (4, 2))
         self.assertTrue(proof["bcin_verified"])
         self.assertTrue(proof["median_checked"])
+        self.assertEqual(proof["median_policy"], "manual_qa")
+        self.assertEqual(proof["median_review_reason"], "")
+        self.assertFalse(proof["manual_review_required"])
         self.assertEqual(proof["median_tolerance_um"], 5.0)
         self.assertTrue(align.d5_already_converged(1, True))
         self.layer.assert_called_once_with(1, "K")
@@ -170,36 +189,82 @@ class D5MainCycleTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertIn("d5_bcin_recheck_required", self.reason.call_args.args[1])
 
-    def test_bcin_median_retune_returns_to_real_next_d5_pass(self):
-        self.medians[1] = 5.72
-        self.fits = [("d5_align_verify", 0, None), ("d5_align", 0, ".02"),
-                     ("d5_align_verify", 0, None)]
-        self.positions = [0, 0]
-        original_fit = self.fit_loop
-        def fit_and_improve(*args, **kwargs):
-            rc = original_fit(*args, **kwargs)
-            if kwargs["dispatch_step"] == "d5_align":
-                self.medians[1] = 0.0
-            return rc
-        self.fit.side_effect = fit_and_improve
-        self.run_main(0)
-        self.assertEqual([event for event in self.events if event[0] == "ref"],
-                         [("ref", ".01"), ("ref", ".02")])
-        self.assertEqual(json.loads(self.marker.read_text())["pass"], 2)
-
-    def test_bad_or_unmeasured_final_medians_never_certify_success(self):
-        for blc, median in ((1, 5.72), (2, -6.0), (2, None)):
-            with self.subTest(blc=blc, median=median):
+    def test_outside_median_warns_without_extra_tuning_or_decode(self):
+        for blc, median in ((1,5.72),(2,-6.0)):
+            with self.subTest(blc=blc,median=median):
                 self.events.clear()
-                self.medians = {1: 0.0, 2: 0.0}
-                self.medians[blc] = median
-                self.positions = [0]
-                self.fits = [("d5_align_verify", 0, None)]
-                if blc == 1:
-                    self.fits.append(("d5_align", 0, None))
-                self.run_main(3, only_pass=2)
+                self.medians={1:0.0,2:0.0}
+                self.medians[blc]=median
+                self.positions=[0]
+                self.fits=[("d5_align_verify",0,None)]
+                self.run_main(0,only_pass=2)
+                self.assertEqual([e for e in self.events if e[0]=="fit"],
+                                 [("fit","d5_align_verify",".01")])
+                self.assertEqual([e[1] for e in self.events if e[0]=="decode"],
+                                 ["normal","reference"])
+                self.assertEqual(len([e for e in self.events if e[0]=="ref"]),1)
+                proof=json.loads(self.marker.read_text())
+                self.assertEqual(proof["schema"],4)
+                self.assertTrue(proof["manual_review_required"])
+                self.assertIn(f"BLC{blc}",proof["median_review_reason"])
+                self.assertTrue(align.d5_already_converged(1,True))
+                self.reason.assert_not_called()
+                self.marker.unlink()
+
+    def test_verification_geometry_update_returns_to_real_next_d5_pass(self):
+        self.fits=[("d5_align_verify",0,".02"),("d5_align_verify",0,None)]
+        self.positions=[0,0]
+        self.run_main(0)
+        self.assertEqual([event for event in self.events if event[0]=="ref"],
+                         [("ref",".01"),("ref",".02")])
+        self.assertEqual(json.loads(self.marker.read_text())["pass"],2)
+        self.assertEqual([event[1] for event in self.events if event[0]=="decode"],
+                         ["normal","reference","normal","reference","BcIn"])
+
+    def test_only_pass_above_max_iter_keeps_single_pass_semantics(self):
+        self.positions = [2]
+        self.run_main(3, only_pass=4, maximum=3)
+        self.assertIn(("pos", ".01"), self.events)
+        self.assertFalse(any(event[0] == "decode" and event[1] == "BcIn" for event in self.events))
+
+    def test_automatic_mode_outside_medians_stop_without_extra_tuning(self):
+        self.auto.return_value=True
+        for blc,median in ((1,5.72),(2,-6.0)):
+            with self.subTest(blc=blc,median=median):
+                self.events.clear()
+                self.medians={1:0.0,2:0.0}
+                self.medians[blc]=median
+                self.positions=[0]
+                self.fits=[("d5_align_verify",0,None)]
+                self.run_main(3,only_pass=2)
                 self.assertFalse(self.marker.exists())
-                self.assertIn("residual_median_", self.reason.call_args.args[1])
+                self.assertEqual([e[1] for e in self.events if e[0]=="decode"],
+                                 ["normal","reference"])
+                self.assertIn("residual_median_outside:",self.reason.call_args.args[1])
+
+    def test_unmeasured_final_medians_never_certify_success(self):
+        for blc,median in ((1,None),(2,None),(1,float("nan")),(2,float("inf"))):
+            with self.subTest(blc=blc,median=median):
+                self.events.clear()
+                self.medians={1:0.0,2:0.0}
+                self.medians[blc]=median
+                self.positions=[0]
+                self.fits=[("d5_align_verify",0,None)]
+                self.run_main(3,only_pass=2)
+                self.assertFalse(self.marker.exists())
+                self.assertIn("residual_median_unavailable:",self.reason.call_args.args[1])
+
+    def test_automatic_mode_does_not_skip_manual_review_marker(self):
+        self.medians[1]=5.72
+        self.fits=[("d5_align_verify",0,None)]
+        self.run_main(0,only_pass=2)
+        self.events.clear()
+        self.auto.return_value=True
+        self.positions=[0]
+        self.fits=[("d5_align_verify",0,None)]
+        self.run_main(3,only_pass=3)
+        self.assertEqual(self.events[0],("ref",".01"))
+        self.assertIn("residual_median_outside:",self.reason.call_args.args[1])
 
     def test_verification_skip_never_becomes_final_success(self):
         self.fits = [("d5_align_verify", 4, None)]
@@ -221,7 +286,7 @@ class D5MainCycleTests(unittest.TestCase):
         self.marker.write_text("pass=1\n")
         self.fits = [("d5_align_verify", 0, None)]
         self.run_main(0, only_pass=2)
-        self.assertEqual(json.loads(self.marker.read_text())["schema"], 3)
+        self.assertEqual(json.loads(self.marker.read_text())["schema"], 4)
         self.events.clear()
         self.roots["BcOut"].write_text("changed BcOut decoded input\n")
         self.positions = [0]

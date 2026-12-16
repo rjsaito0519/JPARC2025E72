@@ -1284,6 +1284,16 @@ def mark_awaiting_final(run, payload, *, automatic=False):
     payload = dict(payload)
     payload["finished"] = True
     if automatic:
+        blocked = calib_approval.automatic_final_block_reason(run, payload)
+        if blocked:
+            payload.update(finished=False, rc=runner.EXIT_CHECK, approval_mode="auto")
+            hold = make_hold(
+                "final_review", blocked, payload.get("step"), payload.get("index"),
+                runner.EXIT_CHECK,
+            )
+            enter_held(run, payload, hold, "hold")
+            runner.warn(f"auto run{run:05d} stopped before final completion: {blocked}")
+            sys.exit(runner.EXIT_CHECK)
         from common.lib import calib_auto
         payload.update(status="done", approval_mode="auto", updated_at=utc_now())
         payload.pop("approval", None)
@@ -1820,6 +1830,10 @@ def _do_approve_locked(cfg, note, via, user_id, expected_subject_sha=None):
             f"run{cfg['run']:05d}: {len(open_flags)} channel(s) still "
             f"needs_review; clear-channel before approve"
         )
+    if via == "auto":
+        blocked = calib_approval.automatic_final_block_reason(cfg["run"], st)
+        if blocked:
+            runner.fail(f"run{cfg['run']:05d}: {blocked}; human final QA approval required")
     subject = calib_approval.build_subject(cfg["run"], st)
     missing = calib_approval.subject_missing(subject)
     if missing:

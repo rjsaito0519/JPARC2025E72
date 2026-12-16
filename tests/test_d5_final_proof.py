@@ -1,4 +1,4 @@
-"""Final D5 approval requires a fresh median/DC/D5 proof without rewriting history."""
+"""Final D5 approval requires fresh DC/D5 and median QA without rewriting history."""
 import copy
 import json
 from pathlib import Path
@@ -77,6 +77,94 @@ class FinalProofTests(unittest.TestCase):
         checked = [call.args[0] for call in self.stale.call_args_list]
         self.assertIn(self.roots["bcout"], checked)
         self.assertTrue(all("DCGEO" not in call.kwargs["keys"] for call in self.stale.call_args_list))
+        self.assertTrue(proof.valid(1, "K", automatic=True))
+
+    def schema4(self, reason=""):
+        self.payload.update(
+            schema=4, median_policy="manual_qa", median_review_reason=reason,
+            manual_review_required=bool(reason),
+        )
+        self.save()
+
+    def test_schema4_current_within_median_allows_final_human_approval(self):
+        self.schema4()
+        self.assertTrue(proof.valid(1, "K"))
+        self.assertEqual(self.subject()["missing"], [])
+        self.assertTrue(proof.valid(1, "K", automatic=True))
+
+    def test_schema4_finite_outside_median_allows_final_human_qa(self):
+        from common.lib import dc_residual_summary
+        records = [
+            {"detector": f"BLC1{side}", "plane": plane, "median_um": 0.0}
+            for side in ("a", "b") for plane in range(8)
+        ]
+        records[0]["median_um"] = 5.6
+        reason = dc_residual_summary.median_block_reason(records, blc=1)
+        self.assertTrue(reason.startswith("residual_median_outside:"))
+        self.schema4(reason)
+        self.assertTrue(proof.valid(1, "K"))
+        self.assertTrue(self.payload["manual_review_required"])
+        self.assertEqual(self.subject()["missing"], [])
+        self.assertFalse(proof.valid(1, "K", automatic=True))
+
+    def test_schema4_requires_explicit_qa_metadata(self):
+        self.schema4()
+        complete = copy.deepcopy(self.payload)
+        for field in ("median_policy", "median_review_reason", "manual_review_required"):
+            with self.subTest(field=field):
+                self.payload = {key: value for key, value in complete.items() if key != field}
+                self.save()
+                self.assertBlocked()
+
+    def test_schema4_rejects_unknown_unavailable_or_malformed_qa(self):
+        cases = (
+            ("median_policy", "automatic"),
+            ("median_policy", None),
+            ("median_checked", False),
+            ("median_checked", 1),
+            ("median_review_reason", None),
+            ("median_review_reason", False),
+            ("median_review_reason", "residual_median_unavailable: BLC1a/U1"),
+            ("median_review_reason", "unknown median evidence"),
+            ("median_review_reason", "residual_median_outside:"),
+            ("median_review_reason", "residual_median_outside:   "),
+            ("median_review_reason", "residual_median_outside: BLC1a/U1=+5.60um; "
+             "residual_median_unavailable: BLC2a/U1"),
+            ("manual_review_required", True),
+            ("manual_review_required", 0),
+            ("manual_review_required", "false"),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                self.schema4()
+                self.payload[field] = value
+                if field == "median_review_reason" and isinstance(value, str):
+                    self.payload["manual_review_required"] = bool(value)
+                self.save()
+                self.assertBlocked()
+
+    def test_schema4_outside_median_cannot_omit_manual_review_flag(self):
+        self.schema4("residual_median_outside: BLC1a/U1=+5.60um")
+        self.payload["manual_review_required"] = False
+        self.save()
+        self.assertBlocked()
+
+    def test_schema4_redecoded_inputs_invalidate_proof(self):
+        for key, root in self.roots.items():
+            with self.subTest(root=key):
+                self.schema4("residual_median_outside: BLC1a/U1=+5.60um")
+                root.write_text("a different decode " + key)
+                self.assertBlocked()
+                self.payload.update(proof.snapshot(self.geometry, self.roots, "K"))
+
+    def test_schema4_preserves_approved_legacy_subject_hash(self):
+        approved = copy.deepcopy(self.state)
+        approved["status"] = approval.STATUS_APPROVED
+        before = self.subject(approved)
+        self.schema4("residual_median_outside: BLC1a/U1=+5.60um")
+        after = self.subject(approved)
+        self.assertEqual(before, after)
+        self.assertEqual(approval.subject_sha(before), approval.subject_sha(after))
 
     def test_missing_proof_blocks_saved_completed_state(self):
         # Use a different nonexistent marker without deleting any saved file.

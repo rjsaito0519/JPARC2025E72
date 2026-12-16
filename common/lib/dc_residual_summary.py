@@ -118,7 +118,7 @@ def draw_summary(records, output_pdf, *, run, blc, particle):
     for side, ax in zip(("a", "b"), axes):
         rows = [row for row in records if row["detector"] == f"BLC{blc}{side}"]
         ax.axhspan(-MEDIAN_TOLERANCE_UM, MEDIAN_TOLERANCE_UM,
-                   color="#59a14f", alpha=0.12, label="Allowed median range: +/-5 um")
+                   color="#59a14f", alpha=0.12, label="Median QA reference: +/-5 um")
         ax.axhline(0, color="#333333", linewidth=1.0, label="Zero")
         for limit in (-MEDIAN_TOLERANCE_UM, MEDIAN_TOLERANCE_UM):
             ax.axhline(limit, color="#c44e52", linestyle="--", linewidth=1.1)
@@ -127,7 +127,7 @@ def draw_summary(records, output_pdf, *, run, blc, particle):
         ax.scatter([r["plane"] for r in valid], [r["median_um"] for r in valid],
                    color="#3274a1", s=55, zorder=4, label="Median")
         ax.scatter([r["plane"] for r in outside], [r["median_um"] for r in outside],
-                   color="#c44e52", s=60, zorder=5, label="Outside +/-5 um")
+                   color="#c44e52", s=60, zorder=5, label="Outside QA reference")
         for row in rows:
             value = row["median_um"]
             if value is None:
@@ -143,7 +143,7 @@ def draw_summary(records, output_pdf, *, run, blc, particle):
         ax.set_ylabel("Median residual [um]")
         ax.set_xlabel("Plane")
         ax.grid(axis="y", alpha=0.2)
-        ax.set_title(f"BLC{blc}{side}: outside tolerance {len(outside)}/{len(valid)}"
+        ax.set_title(f"BLC{blc}{side}: outside QA reference {len(outside)}/{len(valid)}"
                      + (f"; unavailable {8-len(valid)}" if len(valid) != 8 else ""),
                      loc="left", fontsize=13)
     fig.suptitle(f"run{run:05d}  BLC{blc} residual median overview ({particle})",
@@ -153,7 +153,7 @@ def draw_summary(records, output_pdf, *, run, blc, particle):
                ncol=4, frameon=False, fontsize=10)
     fig.text(0.05, 0.025,
              "Binned histogram medians; flow counts included in the rank. "
-             "Dashed lines: median tolerance +/-5 um. Existing residual pages follow.",
+             "Dashed lines: median QA reference +/-5 um. Existing residual pages follow.",
              fontsize=9)
     fig.tight_layout(rect=(0.02, 0.045, 0.99, 0.89))
     fig.savefig(output_pdf)

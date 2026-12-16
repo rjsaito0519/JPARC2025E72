@@ -28,7 +28,8 @@ class JointCycleTests(unittest.TestCase):
         self.retune = self.p("iterate_d5_align.refine_bcin", return_value=0)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
         self.layer = self.p("run_d5.layer_qa", return_value=True)
-        self.p("common.lib.calib_anomaly.remember_check_reason")
+        self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
+        self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
         self.p("common.lib.calib_progress.note_substage")
         self.p("iterate_d5_align.runner.info")
         self.p("iterate_d5_align.runner.warn")
@@ -44,7 +45,7 @@ class JointCycleTests(unittest.TestCase):
         self.verify.assert_called_once()
         self.decode.assert_not_called()
         self.layer.assert_not_called()
-        self.mark.assert_called_once_with(1,2,True)
+        self.mark.assert_called_once_with(1,2,True,median_reason="")
 
     def test_updated_ofs_requires_next_d5_pass(self):
         self.scope.side_effect=[self.geometry,{"BcIn":{"sha256":"updated"},"BcOut":{"sha256":"two"}}]
@@ -86,25 +87,43 @@ class JointCycleTests(unittest.TestCase):
         self.assertEqual(error.exception.code,1)
         self.mark.assert_not_called()
 
-    def test_outside_bcin_median_uses_ordinary_retune_and_returns_to_d5(self):
-        self.median.return_value="residual_median_outside: BLC1a/U1=+5.72um"
-        self.scope.side_effect=[self.geometry,self.geometry,{"BcIn":{"sha256":"retuned"}}]
-        self.assertFalse(self.run_pass())
-        self.retune.assert_called_once()
-        self.mark.assert_not_called()
+    def test_outside_medians_require_human_review_without_retuning(self):
+        for reason in ("residual_median_outside: BLC1a/U1=+5.72um",
+                       "residual_median_outside: BLC2a/U1=-6.00um",
+                       "residual_median_outside: BLC1a/U1=+5.72um; tolerance=+/-5um; "
+                       "residual_median_outside: BLC2a/U1=-6.00um; tolerance=+/-5um"):
+            with self.subTest(reason=reason):
+                self.scope.side_effect=[self.geometry,self.geometry]
+                self.token.side_effect=["old","old"]
+                self.mark.reset_mock()
+                self.median.return_value=reason
+                self.assertTrue(self.run_pass())
+                self.mark.assert_called_once_with(1,2,True,median_reason=reason)
+        self.retune.assert_not_called()
+        self.decode.assert_not_called()
+        self.reason.assert_not_called()
 
-    def test_unimproved_bcin_median_is_held_instead_of_declared_complete(self):
+    def test_automatic_mode_holds_finite_outside_median_without_retuning(self):
+        self.auto.return_value=True
         self.median.return_value="residual_median_outside: BLC1a/U1=+5.72um"
-        self.scope.side_effect=[self.geometry,self.geometry,self.geometry]
         with self.assertRaises(SystemExit) as error:self.run_pass()
         self.assertEqual(error.exception.code,3)
-        self.retune.assert_called_once()
+        self.retune.assert_not_called()
+        self.decode.assert_not_called()
         self.mark.assert_not_called()
+        self.assertIn("residual_median_outside:",self.reason.call_args.args[1])
 
-    def test_bcout_outside_median_is_not_fixed_by_moving_blc1(self):
-        self.median.return_value="residual_median_outside: BLC2a/U1=+6.00um"
-        with self.assertRaises(SystemExit) as error:self.run_pass()
-        self.assertEqual(error.exception.code,3)
+    def test_unknown_or_partly_unavailable_median_remains_check(self):
+        for reason in ("unknown median state", "tolerance=+/-5um",
+                       "residual_median_outside: BLC1a/U1=+5.72um; unknown median state",
+                       "residual_median_outside: BLC1a/U1=+5.72um; "
+                       "residual_median_unavailable: BcOut"):
+            with self.subTest(reason=reason):
+                self.scope.side_effect=[self.geometry,self.geometry]
+                self.token.side_effect=["old","old"]
+                self.median.return_value=reason
+                with self.assertRaises(SystemExit) as error:self.run_pass()
+                self.assertEqual(error.exception.code,3)
         self.retune.assert_not_called()
         self.mark.assert_not_called()
 
@@ -143,6 +162,8 @@ class ConvergenceProofTests(unittest.TestCase):
             item=patch(target,**kw);item.start();self.addCleanup(item.stop)
         item=patch("iterate_d5_align.input_check.stale_params",return_value=[])
         self.stale=item.start();self.addCleanup(item.stop)
+        item=patch("common.lib.calib_auto.enabled",return_value=False)
+        self.auto=item.start();self.addCleanup(item.stop)
 
     def test_proof_roundtrip_and_unrelated_hyptpc_change(self):
         align.mark_d5_converged(1,2,True)
@@ -187,9 +208,33 @@ class ConvergenceProofTests(unittest.TestCase):
             self.geometry.write_text(self.TEXT.replace("8 .01","8 .02"))
             self.assertTrue(align.bcin_decode_needed(1,True))
 
-    def test_minimum_write_policy_stays_on_tuning_but_not_on_verification(self):
+    def test_schema4_records_median_review_without_invalidating_fresh_proof(self):
+        reason="residual_median_outside: BLC1a/U1=+5.72um"
+        align.mark_d5_converged(1,2,True,median_reason=reason)
+        payload=json.loads(self.marker.read_text())
+        self.assertEqual(payload["schema"],4)
+        self.assertEqual(payload["median_policy"],"manual_qa")
+        self.assertTrue(payload["median_checked"])
+        self.assertEqual(payload["median_tolerance_um"],5.0)
+        self.assertEqual(payload["median_review_reason"],reason)
+        self.assertTrue(payload["manual_review_required"])
+        self.assertTrue(align.d5_already_converged(1,True))
+        self.auto.return_value=True
+        self.assertFalse(align.d5_already_converged(1,True))
+
+    def test_schema3_proof_remains_compatible(self):
+        align.mark_d5_converged(1,2,True)
+        payload=json.loads(self.marker.read_text())
+        payload["schema"]=3
+        for key in ("median_policy","median_review_reason","manual_review_required"):
+            payload.pop(key)
+        self.marker.write_text(json.dumps(payload))
+        self.assertTrue(align.d5_already_converged(1,True))
+
+    def test_minimum_writes_stay_on_dc_stage_only(self):
         import calib_convergence as conv
-        self.assertTrue(conv.residual_minimum_write_required("d5_align",1))
+        self.assertTrue(conv.residual_minimum_write_required("dc_ch_resi",1))
+        self.assertFalse(conv.residual_minimum_write_required("d5_align",1))
         self.assertFalse(conv.residual_minimum_write_required("d5_align_verify",1))
 
 

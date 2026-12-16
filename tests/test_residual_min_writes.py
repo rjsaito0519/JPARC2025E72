@@ -19,8 +19,8 @@ class ResidualPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             convergence.residual_threshold_mm("BLC3")
 
-    def test_first_three_residual_passes_are_forced_to_write_for_dc_and_d5(self):
-        for step in ("dc_ch_resi", "d5_align"):
+    def test_first_three_residual_passes_are_forced_to_write_for_dc_only(self):
+        for step in ("dc_ch_resi",):
             for pass_number in (1, 2, 3):
                 with self.subTest(step=step, pass_number=pass_number):
                     self.assertTrue(
@@ -41,6 +41,12 @@ class ResidualPolicyTests(unittest.TestCase):
                 ),
                 convergence.CONVERGED,
             )
+        for step in ("d5_align", "d5_align_verify"):
+            for pass_number in (1, 2, 3, 4):
+                with self.subTest(step=step, pass_number=pass_number):
+                    self.assertFalse(convergence.residual_minimum_write_required(step, pass_number))
+                    self.assertEqual(convergence.enforce_residual_minimum_writes(
+                        convergence.CONVERGED, step, pass_number), convergence.CONVERGED)
         self.assertFalse(convergence.residual_minimum_write_required("dc_chamber", 1))
         self.assertFalse(convergence.residual_minimum_write_required("dc_resi", 1))
         self.assertEqual(
