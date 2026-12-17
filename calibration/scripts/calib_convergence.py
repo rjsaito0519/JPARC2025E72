@@ -174,6 +174,110 @@ def decide(value, within, previous, not_better):
     return WRITTEN
 
 
+
+# Alignment updates use best-so-far progress, independently of resolution fits.
+ALIGNMENT_PROGRESS_POLICY = "best_value_v1"
+ALIGNMENT_NO_BEST_PASSES = 3
+
+
+def alignment_progress_tags(threshold_mm, scope, *, within=False):
+    """Tag comparable alignment measurements without changing apply journals."""
+    try:
+        tolerance = repr(float(threshold_mm))
+    except (TypeError, ValueError, OverflowError):
+        tolerance = repr(threshold_mm)
+    return (f"iteration_policy={ALIGNMENT_PROGRESS_POLICY} "
+            f"iteration_tol_mm={tolerance} iteration_scope={scope} "
+            f"iteration_within={int(bool(within))}")
+
+
+def alignment_previous_values(path, group, threshold_mm, scope, current_input=None, required_tags=None):
+    """Distinct completed measurements in the latest comparable history segment.
+
+    Old/invalid/incompatible records reset the segment. Pending rows do not
+    count, and idempotent skipped writes never become extra observations.
+    The full journal is retained separately for apply_status().
+    """
+    values, seen = [], set()
+    if not path.exists():
+        return values
+    for line in path.read_text().splitlines():
+        fields = line.split("\t") if "\t" in line else line.split()
+        if len(fields) < 2 or fields[1] != group:
+            continue
+        if len(fields) < 4:
+            values, seen = [], set()
+            continue
+        state = fields[3]
+        if state in (PENDING, SKIPPED):
+            continue
+        details = fields[4] if "\t" in line and len(fields) >= 5 else " ".join(fields[4:])
+        tags = _detail_map(details)
+        try:
+            value = float(fields[2])
+            comparable = (
+                tags.get("iteration_policy") == ALIGNMENT_PROGRESS_POLICY
+                and float(tags.get("iteration_tol_mm", "nan")) == float(threshold_mm)
+                and tags.get("iteration_scope") == scope
+                and tags.get("usable_measurement", "1") == "1"
+                and tags.get("iteration_within") in ("0", "1")
+                and all(tags.get(k) == v for k, v in (required_tags or {}).items())
+                and math.isfinite(value) and value >= 0
+            )
+        except (TypeError, ValueError, OverflowError):
+            comparable = False
+        if (state == CONVERGED or not comparable or state not in (WRITTEN, SETTLED)
+                or tags.get("iteration_within") == "1"):
+            values, seen = [], set()
+            continue
+        apply = tags.get("apply", "")
+        token = apply.split("+corr=", 1)[0] if apply.startswith("input=") and "+corr=" in apply else ""
+        if not token:
+            values, seen = [], set()
+            continue
+        if token == current_input or token in seen:
+            continue
+        seen.add(token)
+        values.append(value)
+    return values
+
+
+def decide_alignment(value_mm, within, previous_mm, threshold_mm):
+    """Continue any resolved new best; CHECK after three measurements without one.
+
+    The isclose tolerance only covers six-significant-digit journal rounding.
+    It is not an uncertainty allowance or a change to the success criterion.
+    No parameter candidate is selected/restored by this decision.
+    """
+    if (not isinstance(value_mm, (int, float)) or isinstance(value_mm, bool)
+            or not math.isfinite(value_mm) or value_mm < 0
+            or not isinstance(threshold_mm, (int, float)) or isinstance(threshold_mm, bool)
+            or not math.isfinite(threshold_mm) or threshold_mm <= 0):
+        return SETTLED, "alignment_invalid_progress_measurement"
+    if within:
+        return CONVERGED, ""
+    sequence = []
+    for value in previous_mm:
+        if not math.isfinite(value) or value < 0:
+            sequence = []
+        else:
+            sequence.append(value)
+    sequence.append(value_mm)
+    best, without_best = sequence[0], 0
+    for value in sequence[1:]:
+        if value < best and not math.isclose(
+                value, best, rel_tol=1.e-5, abs_tol=threshold_mm * 1.e-8):
+            best, without_best = value, 0
+        else:
+            without_best += 1
+    if without_best >= ALIGNMENT_NO_BEST_PASSES:
+        return SETTLED, (
+            f"alignment_no_best_improvement: {without_best} measurements without "
+            f"a new best; best={best * 1e3:.6g}um current={value_mm * 1e3:.6g}um"
+        )
+    return WRITTEN, ""
+
+
 #_____________________________________________________________________________
 def decide_at(path, group, value, within, not_better):
     """Return the state for this pass without appending to the history file."""

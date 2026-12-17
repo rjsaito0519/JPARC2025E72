@@ -24,9 +24,9 @@ Score: max(|dy_a|, |dy_b|, |s|) / --tol; default tolerance is 0.010 mm (10 um).
 Converged: all three measured corrections are within tolerance (inclusive).
 Errors never widen the tolerance. An out-of-tolerance dy within two statistical
 errors requires human review, with no position update.
-Settled: outside the criterion, and the score (below) did not shrink below POS_IMPROVE of
-the previous pass in the last 2 of 3 passes (history OUTPUT_DIR/calib/runXXXXX/d5_pos_<S>.txt,
-calib_convergence.py): nothing written, a person looks.
+Settled: outside the criterion, with no new best maximum correction for three
+distinct comparable measurements after the best (including undamped oscillation).
+History OUTPUT_DIR/calib/runXXXXX/d5_pos_<S>.txt: nothing written, a person looks.
 Exit code of pos (lib/runner.py, worst run): 3 some run settled or check PDF failed, 2 Ofs written,
 0 all converged with OK check PDF, 4 --debug (measure only), 1 failed.
 The common x shift of BLC1 is degenerate with delta and is left unchanged.
@@ -68,7 +68,7 @@ TAG = "bc1reso"
 DEFAULT_TOL = d5_alignment_proof.POSITION_TOLERANCE_MM
 POSITION_POLICY = d5_alignment_proof.POSITION_POLICY
 POSITION_BOUNDARY_EPS_MM = 1.e-12
-POS_IMPROVE = 0.8  # a pos pass improves when its score shrinks below this fraction of the previous one
+POSITION_ITERATION_SCOPE = "d5-position"
 
 
 def _serialized_runs(function):
@@ -323,32 +323,11 @@ def pos_apply_key(run, r, s):
 
 
 def pos_previous_values(path, tol):
-    """Use only comparable hard-tolerance measurements for the settle history."""
-    values = []
-    if not path.exists():
-        return values
-    for line in path.read_text().splitlines():
-        fields = line.split("\t") if "\t" in line else line.split()
-        if len(fields) < 5 or fields[1] != "BLC1" or fields[3] == conv.PENDING:
-            continue
-        details = fields[4] if "\t" in line else " ".join(fields[4:])
-        tags = dict(part.split("=", 1) for part in details.split() if "=" in part)
-        if (tags.get("position_policy") != POSITION_POLICY
-                or tags.get("usable_measurement") != "1"):
-            continue
-        try:
-            if float(tags.get("tol_mm", "nan")) != float(tol):
-                continue
-            value = float(fields[2])
-            if not math.isfinite(value):
-                continue
-        except (TypeError, ValueError):
-            continue
-        if fields[3] == conv.CONVERGED:
-            values = []
-        elif fields[3] in (conv.WRITTEN, conv.SETTLED, conv.SKIPPED):
-            values.append(value)
-    return values
+    """Comparable distinct measurements; journal values remain normalized scores."""
+    return conv.alignment_previous_values(
+        path, "BLC1", tol, POSITION_ITERATION_SCOPE,
+        required_tags={"position_policy": POSITION_POLICY, "usable_measurement": "1"},
+    )
 
 
 def pos_uncertain_components(r, tol):
@@ -368,7 +347,8 @@ def judge_pos(run, r, s, tol):
     path = pos_hist_path(run, s)
     score = pos_score(r, tol)
     tolerance_tag = repr(float(tol)) if fit_validity.is_finite_number(tol) else repr(tol)
-    policy = f"position_policy={POSITION_POLICY} tol_mm={tolerance_tag}"
+    policy = (f"position_policy={POSITION_POLICY} tol_mm={tolerance_tag} "
+              + conv.alignment_progress_tags(tol, POSITION_ITERATION_SCOPE, within=score <= 1.0))
     if not math.isfinite(score):
         extra = (f"{policy} usable_measurement=0 "
                  f"dy_a={r.get('dy_a')} dy_b={r.get('dy_b')} "
@@ -392,20 +372,31 @@ def judge_pos(run, r, s, tol):
         conv.record(path, "BLC1", score, conv.SETTLED,
                     conv.details_with_apply(apply_key, extra=extra))
         return conv.SETTLED
-    state = conv.decide(score, score <= 1.0, pos_previous_values(path, tol),
-                        lambda prev, new: new > POS_IMPROVE * prev)
-    if state == conv.WRITTEN:
+    if score > 1.0:
         # Keep old journals in idempotency checks: policy changes do not permit
         # applying an already-reflected correction a second time.
         status = conv.apply_status(path, "BLC1", apply_key, dcgeo_path(run, s))
         if status == conv.APPLY_DONE:
             runner.warn(f"{run_tag(run)} pos: same decode+correction already applied; not writing again")
-            state = conv.SKIPPED
+            return conv.SKIPPED
         elif status == conv.APPLY_MISMATCH:
             runner.fail(
                 f"{run_tag(run)} pos: DCGEO matches neither before nor after hash for this apply "
                 f"(apply={apply_key}); inspect {path} and {dcgeo_path(run, s)}"
             )
+    previous = conv.alignment_previous_values(
+        path, "BLC1", tol, POSITION_ITERATION_SCOPE,
+        current_input=apply_key.split("+corr=", 1)[0],
+        required_tags={"position_policy": POSITION_POLICY, "usable_measurement": "1"},
+    )
+    state, progress_reason = conv.decide_alignment(
+        score * tol, score <= 1.0, [value * tol for value in previous], tol,
+    )
+    if progress_reason:
+        r["check_reason"] = progress_reason
+        calib_anomaly.remember_check_reason(run, progress_reason)
+        extra += " " + progress_reason
+        r["details_extra"] = extra
     if state in (conv.CONVERGED, conv.SETTLED):
         conv.record(path, "BLC1", score, state,
                     conv.details_with_apply(apply_key, extra=extra))

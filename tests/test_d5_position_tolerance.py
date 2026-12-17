@@ -49,8 +49,11 @@ class D5HardToleranceTests(unittest.TestCase):
     def record(self, value=1.2, state=None, tol=.005, usable=True, policy=None):
         if state is None: state=d5.conv.WRITTEN
         policy = d5.POSITION_POLICY if policy is None else policy
+        token = f"history-{len(self.hist.read_text().splitlines()) if self.hist.exists() else 0}"
+        extra = (f"position_policy={policy} tol_mm={tol!r} usable_measurement={int(usable)} "
+                 + d5.conv.alignment_progress_tags(tol, d5.POSITION_ITERATION_SCOPE, within=value <= 1.0))
         d5.conv.record(self.hist, "BLC1", value, state,
-                       f"position_policy={policy} tol_mm={tol!r} usable_measurement={int(usable)}")
+                       d5.conv.details_with_apply(d5.conv.make_apply_key(token, token), extra=extra))
 
     def test_defaults_are_ten_um_and_explicit_custom_tolerance_is_preserved(self):
         self.assertEqual(d5.DEFAULT_TOL, .010)
@@ -131,7 +134,7 @@ class D5HardToleranceTests(unittest.TestCase):
         self.record(tol=.01);self.record(tol=.01)
         state,_=self.judge(dy_a=.006)
         self.assertEqual(state,d5.conv.WRITTEN)
-        self.record();self.record()
+        self.record();self.record();self.record()
         state,_=self.judge(dy_a=.006)
         self.assertEqual(state,d5.conv.SETTLED)
 
@@ -151,6 +154,14 @@ class D5HardToleranceTests(unittest.TestCase):
         state,_=self.judge(dy_a=.006)
         self.assertEqual(state,d5.conv.SKIPPED)
         self.applied.assert_called_once()
+
+    def test_retried_applied_input_does_not_become_a_stagnation_stop(self):
+        self.record(); self.record(); self.record()
+        self.applied.return_value = d5.conv.APPLY_DONE
+        state, result = self.judge(dy_a=.006)
+        self.assertEqual(state,d5.conv.SKIPPED)
+        self.assertNotIn("check_reason",result)
+        self.reason.assert_not_called()
 
     def test_summary_names_hard_limit_and_check_reason(self):
         row=self.row(dy_a=.006,dy_err=.02,dy_err_a=.02)

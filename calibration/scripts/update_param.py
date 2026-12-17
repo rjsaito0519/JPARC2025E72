@@ -47,7 +47,6 @@ CATEGORIES = {
     "resolution": {"dir": "DCGEO", "tpl": "DCGeomParam_e72_example",  "prefix": "DCGeomParam",  "key_len": 1, "start_col": 9},
 }
 
-RESI_IMPROVE = 0.8     # a residual pass improves when the largest correction shrinks below this fraction
 RES_CONV = 0.05        # resolution converged when |p - 1| is below this
 RES_STABLE_DP = 0.01   # a resolution pass does not change p when |dp| is below this
 
@@ -606,7 +605,7 @@ def report_residual(corr, sigma, state, threshold_mm, minimum_write_pass=None):
     print(f"  - Average Resolution:   {np.mean(list(sigma.values())):.4f} mm")
     status = {
         conv.CONVERGED: (f"[CONVERGED] (every |correction| < {threshold_mm * 1e3:.0f} um); not written", "green"),
-        conv.SETTLED: (f"[SETTLED] max correction not shrinking over {conv.SETTLE_PASSES} passes; "
+        conv.SETTLED: (f"[SETTLED] no new best max correction for {conv.ALIGNMENT_NO_BEST_PASSES} measurements; "
                        "not written, look at the residual PDF", "red"),
         conv.WRITTEN: ("[IN PROGRESS] written; decode again and run resi again", "yellow"),
     }[state]
@@ -664,8 +663,29 @@ def collect_residual(a, pf):
     max_corr = max(abs(c) for c in corr.values())
     hist = conv.history_path(a.run, a.blc, "resi", a.suffix)
     apply_key = conv.make_apply_key(conv.input_token(decode_path), conv.corr_token(corr))
-    state = conv.decide_at(hist, a.blc, max_corr, max_corr < threshold_mm,
-                           lambda prev, new: new > RESI_IMPROVE * prev)
+    iteration_scope = "residual-" + (residual_step or "direct")
+    progress_details = conv.alignment_progress_tags(
+        threshold_mm, iteration_scope, within=max_corr < threshold_mm,
+    )
+    applied_status = None
+    if max_corr >= threshold_mm:
+        applied_status = conv.apply_status(hist, a.blc, apply_key, pf.path)
+        if applied_status == conv.APPLY_DONE:
+            runner.warn(f"{a.blc} resi: same decode+correction already applied; not writing again "
+                        "(decode and refit before another residual pass)")
+            return {}, [conv.SKIPPED], []
+        if applied_status == conv.APPLY_MISMATCH:
+            runner.fail(
+                f"{a.blc} resi: param content matches neither before nor after hash for this apply "
+                f"(apply={apply_key}); inspect {hist} and {pf.path}"
+            )
+    previous = conv.alignment_previous_values(
+        hist, a.blc, threshold_mm, iteration_scope,
+        current_input=apply_key.split("+corr=", 1)[0],
+    )
+    state, progress_reason = conv.decide_alignment(
+        max_corr, max_corr < threshold_mm, previous, threshold_mm,
+    )
     forced_minimum_write_pass = None
     if state == conv.CONVERGED:
         state = conv.enforce_residual_minimum_writes(
@@ -678,7 +698,8 @@ def collect_residual(a, pf):
         minimum_write_pass=forced_minimum_write_pass,
     )
     if state == conv.WRITTEN:
-        st = conv.apply_status(hist, a.blc, apply_key, pf.path)
+        st = (applied_status if applied_status is not None
+              else conv.apply_status(hist, a.blc, apply_key, pf.path))
         if st == conv.APPLY_DONE:
             runner.warn(f"{a.blc} resi: same decode+correction already applied; not writing again "
                         "(decode and refit before another residual pass)")
@@ -689,18 +710,19 @@ def collect_residual(a, pf):
                 f"(apply={apply_key}); inspect {hist} and {pf.path}"
             )
     if state in (conv.CONVERGED, conv.SETTLED):
-        conv.record(hist, a.blc, max_corr, state, conv.details_with_apply(apply_key))
+        conv.record(hist, a.blc, max_corr, state,
+                    conv.details_with_apply(apply_key, extra=progress_details))
         if state == conv.SETTLED:
             calib_anomaly.remember_check_reason(
                 a.run,
                 f"residual SETTLED {a.blc}: max_corr={max_corr:.4f} mm "
-                f"(not shrinking over {conv.SETTLE_PASSES} passes)",
+                f"({progress_reason})",
             )
         return {}, [state], []
     if state != conv.WRITTEN:
         return {}, [state], []
     pending = [{"path": hist, "group": a.blc, "value": max_corr, "state": conv.WRITTEN,
-                "apply_key": apply_key}]
+                "apply_key": apply_key, "details_extra": progress_details}]
     return {k: [float(current[k][col]) + c] for k, c in corr.items()}, [state], pending
 
 
@@ -936,7 +958,8 @@ def main():
                 key = rec.get("apply_key") or rec.get("fit_token")
                 conv.record(
                     rec["path"], rec["group"], rec["value"], conv.PENDING,
-                    conv.details_with_apply(key, before=before, after=after),
+                    conv.details_with_apply(key, before=before, after=after,
+                                            extra=rec.get("details_extra", "")),
                 )
             pf.write()
             after_disk = conv.file_sha256(target)
@@ -947,7 +970,8 @@ def main():
                 key = rec.get("apply_key") or rec.get("fit_token")
                 conv.record(
                     rec["path"], rec["group"], rec["value"], conv.WRITTEN,
-                    conv.details_with_apply(key, before=before, after=after_disk),
+                    conv.details_with_apply(key, before=before, after=after_disk,
+                                            extra=rec.get("details_extra", "")),
                 )
             print(colored(f"\n[SUCCESS] Updated {n} entries total for Run {a.run} {a.suffix}", "green", attrs=["bold"]))
             print(f"File: {target.relative_to(config.ANALYZER_DIR)}\n")
