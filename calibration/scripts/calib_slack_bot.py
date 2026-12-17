@@ -447,7 +447,7 @@ def build_app(bot_cfg):
 
 
 #_____________________________________________________________________________
-def serve_owned_socket_mode(handler, status_stop, *, poll_s=0.25):
+def serve_owned_socket_mode(handler, status_stop, *, poll_s=0.25, recovery=None):
     """Serve only while this process still owns the shared bot lease."""
     ownership_lost = slack_bot_ensure.ownership_lost_event()
     try:
@@ -463,14 +463,26 @@ def serve_owned_socket_mode(handler, status_stop, *, poll_s=0.25):
                 slack_bot_ensure.assert_instance_owner()
             except slack_bot_ensure.OwnershipLostError:
                 break
+            if recovery is not None:
+                try:
+                    recovery.tick()
+                except slack_bot_ensure.OwnershipLostError:
+                    break
     finally:
         if status_stop is not None:
             status_stop.set()
         slack_bot_ensure.stop_heartbeat_loop()
-        try:
-            handler.close()
-        finally:
+        if recovery is None:
+            try:
+                handler.close()
+            finally:
+                slack_bot_ensure.release_instance_lock()
+        elif recovery.close(check_owner=False):
             slack_bot_ensure.release_instance_lock()
+        else:
+            # Keep the fence while an old SDK worker might still be alive.
+            # Process exit closes the lease; no replacement bot starts here.
+            runner.warn("slack_transport category=shutdown_blocked")
     return ownership_lost.is_set()
 
 
@@ -503,25 +515,33 @@ def main():
         runner.fail(f"Slack bot startup refused: {lock_message}")
     runner.info(lock_message)
     handler = None
+    recovery = None
     status_stop = None
     ownership_lost = slack_bot_ensure.ownership_lost_event()
     try:
         app = build_app(bot_cfg)
         slack_bot_ensure.start_heartbeat_loop(
-            readiness_checker=lambda: slack_bot_ensure.socket_transport_status(handler)
+            readiness_checker=lambda: (
+                recovery.status() if recovery is not None
+                else slack_bot_ensure.socket_transport_status(handler)
+            )
         )
         from common.lib import calib_slack_status
         status_stop = calib_slack_status.start_status_loop(
             config_path=a.config, owner_check=slack_bot_ensure.assert_instance_owner,
         )
         handler = SocketModeHandler(app, bot_cfg["app_token"])
+        from common.lib.slack_transport_recovery import SocketTransportRecovery
+        recovery = SocketTransportRecovery(
+            handler, lambda: SocketModeHandler(app, bot_cfg["app_token"]),
+        )
         runner.info(
             "calib_slack_bot starting (Socket Mode); "
             f"users={len(bot_cfg['allowed_user_ids'])} "
             f"channels={len(bot_cfg['allowed_channel_ids'])}; "
             f"heartbeat={slack_bot_ensure.heartbeat_path()}"
         )
-        ownership_lost = serve_owned_socket_mode(handler, status_stop)
+        ownership_lost = serve_owned_socket_mode(handler, status_stop, recovery=recovery)
     finally:
         if handler is None:
             if status_stop is not None:
