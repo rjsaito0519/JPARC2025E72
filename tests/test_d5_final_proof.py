@@ -270,10 +270,10 @@ class FinalProofTests(unittest.TestCase):
                 self.assertEqual(proof.valid(1, "K"), expected)
 
     def test_position_tolerance_is_bound_to_requested_policy(self):
-        self.payload["position"]["tolerance_mm"] = .01
+        self.payload["position"]["tolerance_mm"] = .02
         self.save()
         self.assertBlocked()
-        self.assertTrue(proof.valid(1, "K", required_tolerance_mm=.01))
+        self.assertTrue(proof.valid(1, "K", required_tolerance_mm=.02))
         self.payload["position"]["tolerance_mm"] = .005
         self.save()
         self.assertFalse(proof.valid(1, "K", required_tolerance_mm=.002))

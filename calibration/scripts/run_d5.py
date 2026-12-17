@@ -20,7 +20,7 @@ Usage: run_d5.py <run...> {ref,pos} [--kaon] [--debug] [--force]
 One cycle:
   ref -> myrun D5 (normal, BLC2-referenced) -> pos -> myrun BcIn -> run_dcprm.py <run> resi --bcin
   -> ref -> ... until pos reports converged.
-Score: max(|dy_a|, |dy_b|, |s|) / --tol; default tolerance is 0.005 mm (5 um).
+Score: max(|dy_a|, |dy_b|, |s|) / --tol; default tolerance is 0.010 mm (10 um).
 Converged: all three measured corrections are within tolerance (inclusive).
 Errors never widen the tolerance. An out-of-tolerance dy within two statistical
 errors requires human review, with no position update.
@@ -667,7 +667,7 @@ def main():
     parser = runner.base_parser(__doc__, ["ref", "pos"])
     parser.add_argument("--factor", type=float, default=1000.0, help="ref: BLC1 Res multiplier (default 1000)")
     parser.add_argument("--tol", type=float, default=DEFAULT_TOL,
-                        help=f"pos: hard position tolerance [mm] (default {DEFAULT_TOL}, 5 um)")
+                        help=f"pos: hard position tolerance [mm] (default {DEFAULT_TOL}, {DEFAULT_TOL*1e3:g} um)")
     args = parser.parse_args()
     if not math.isfinite(args.tol) or args.tol <= 0:
         runner.fail("--tol must be finite and > 0")

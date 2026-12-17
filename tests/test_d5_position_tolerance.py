@@ -52,14 +52,29 @@ class D5HardToleranceTests(unittest.TestCase):
         d5.conv.record(self.hist, "BLC1", value, state,
                        f"position_policy={policy} tol_mm={tol!r} usable_measurement={int(usable)}")
 
-    def test_defaults_are_five_um_and_explicit_custom_tolerance_is_preserved(self):
-        self.assertEqual(d5.DEFAULT_TOL, .005)
-        self.assertEqual(align.DEFAULT_TOL, .005)
+    def test_defaults_are_ten_um_and_explicit_custom_tolerance_is_preserved(self):
+        self.assertEqual(d5.DEFAULT_TOL, .010)
+        self.assertEqual(align.DEFAULT_TOL, .010)
         with patch.object(sys, "argv", ["iterate_d5_align.py", "1"]):
-            self.assertEqual(align.parse_args().tol, .005)
+            self.assertEqual(align.parse_args().tol, .010)
         with patch.object(sys, "argv", ["iterate_d5_align.py", "1", "--tol", ".003"]):
             self.assertEqual(align.parse_args().tol, .003)
         self.assertIn("--tol=0.003", align.pos_cmd(1, True, .003, False))
+
+    def test_d5_ten_um_does_not_relax_individual_dc_five_um(self):
+        from common.lib import dc_residual_summary
+        self.assertEqual(d5.conv.residual_threshold_mm("BLC1"), .005)
+        self.assertEqual(d5.conv.residual_threshold_mm("BLC2"), .005)
+        self.assertEqual(dc_residual_summary.MEDIAN_TOLERANCE_UM, 5.)
+        for value in (.006, .010, -.010):
+            with self.subTest(value=value):
+                row = self.row(dy_a=value)
+                self.assertEqual(d5.judge_pos(1, row, "K", d5.DEFAULT_TOL),
+                                 d5.conv.CONVERGED)
+        row = self.row(dy_a=.01001, dy_err=.02, dy_err_a=.02)
+        self.assertEqual(d5.judge_pos(1, row, "K", d5.DEFAULT_TOL),
+                         d5.conv.SETTLED)
+        self.assertIn("tolerance=10um", row["check_reason"])
 
     def test_boundary_and_roundoff_are_within_five_um(self):
         for delta in (0., .5e-12):

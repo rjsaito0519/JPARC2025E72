@@ -167,7 +167,7 @@ def parse_args():
     p.add_argument("--bcin-max-iter", type=int, default=10,
                    help="max BLC1 residual fit/decode iterations within each D5 pass")
     p.add_argument("--tol", type=float, default=DEFAULT_TOL,
-                   help=f"hard position tolerance [mm], passed to run_d5 pos (default {DEFAULT_TOL}, 5 um)")
+                   help=f"hard position tolerance [mm], passed to run_d5 pos (default {DEFAULT_TOL}, {DEFAULT_TOL*1e3:g} um)")
     p.add_argument("--bcin-runlist", type=Path, default=None,
                    help="BcIn myrun yml (default: runmanager/runlist/<sub>/bcin_runXXXXX.yml)")
     p.add_argument("--mom", type=float, default=None,

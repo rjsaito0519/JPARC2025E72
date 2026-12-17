@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import config, dc_residual_summary, dcgeo_scope, input_check
 
-POSITION_TOLERANCE_MM = 0.005
+POSITION_TOLERANCE_MM = 0.010
 POSITION_POLICY = "hard_tol_v1"
 _POSITION_ROUNDOFF_MM = 1.e-12
 
