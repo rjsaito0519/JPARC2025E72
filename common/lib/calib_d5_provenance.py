@@ -182,7 +182,9 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                  and pos["meta"].get("mode") == "pos_review"
                  and pos["meta"].get("particle") == final["particle"]
                  and pos.get("input_token") == final_rows[0]["input_token"])
-        _require(approved_at < _time(resi["finished_at"]) <= _time(pos["finished_at"]) < final_at)
+        resi_finished = _time(resi["finished_at"])
+        pos_finished = _time(pos["finished_at"])
+        ordered_qa_chain = approved_at < resi_finished <= pos_finished < final_at
         proof = final_rows[0].get("dcgeo_scope_equivalence") or {}
         if proof:
             approved_geo_sha = str(proof.get("approved_raw_sha") or "")
@@ -248,9 +250,17 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
             # Only genuinely old manifests without the field may use exact input
             # pinning as their output evidence; malformed/present fields fail closed.
             output_matches = (meta.get("fit_rc") == 0 and approved_geo_pin(resi_input))
+        pos_geo_pin = manifest_geo_pin(pos, "params")
+        same_geometry_noop_resi = (
+            meta.get("fit_rc") == 0
+            and "params_written" in resi
+            and bool(resi_input)
+            and resi_input == resi_output == pos_geo_pin
+            and approved_geo_pin(resi_input)
+        )
         _require(input_matches and output_matches and pinned_geo_sha(pos))
-        # A final layer book was generated with the same D5 input and geometry.
-        # It is provenance evidence, not an extra independently human-approved QA.
+        # A plane QA book may be repeated for the same D5 pass and immutable input.
+        # Keep all bound, sealed records and use the latest one for the chain proof.
         layers = []
         for path in (folder / "qa_manifests").glob("*.json"):
             man = _read(path)
@@ -264,7 +274,9 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                     and pinned_geo_sha(man)):
                 _sealed(man, run, final["particle"])
                 layers.append(man)
-        _require(len(layers) == 1)
+        _require(layers)
+        layers.sort(key=lambda row: _time(row["finished_at"]))
+        layer = layers[-1]
         progress = [json.loads(line) for line in pp.read_text().splitlines() if line.strip()]
         records = [row for row in progress if row.get("lane") == "d5"
                    and row.get("step") == "d5_align"]
@@ -273,12 +285,40 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
                  if re.fullmatch(r"(?:bcin_resi|resi)\[pass=\d+\]", str(row.get("stage")))
                  and row.get("rc") == meta["fit_rc"]
                  and row.get("status") in allowed_join_statuses
-                 and _time(resi["finished_at"]) <= _time(row["at"]) < _time(pos["finished_at"])]
+                 and resi_finished <= _time(row["at"]) < pos_finished]
+        if ordered_qa_chain and joins:
+            chain_verified = True
+        else:
+            # Some native runs seal pos_review before the final BcIn consistency
+            # check or record the verification under d5_align_verify. Accept that
+            # only for a successful no-op resi whose input, written geometry, and
+            # approved D5 geometry pins are identical, followed by native verify,
+            # BcIn verify and same-pass position success.
+            verify_resi = [row for row in progress
+                           if row.get("lane") == "d5"
+                           and row.get("step") == "d5_align_verify"
+                           and re.fullmatch(r"resi\[pass=\d+\]", str(row.get("stage")))
+                           and row.get("rc") == 0 and row.get("status") == "done"
+                           and resi_finished <= _time(row["at"]) < final_at]
+            pass_number = pos["meta"].get("d5_pass")
+            bcin_verifies = [row for row in records
+                             if row.get("stage") == f"bcin_verify[pass={pass_number}]"
+                             and row.get("rc") == 0 and row.get("status") == "done"
+                             and resi_finished <= _time(row["at"]) < final_at]
+            pos_successes = [row for row in records
+                             if row.get("stage") == f"pos[pass={pass_number}]"
+                             and row.get("rc") == 0 and row.get("status") == "done"
+                             and _time(layer["finished_at"]) <= _time(row["at"]) < final_at]
+            chain_verified = same_geometry_noop_resi and any(
+                _time(check["at"]) <= _time(bcin_check["at"]) <= _time(position["at"])
+                for check in verify_resi for bcin_check in bcin_verifies
+                for position in pos_successes
+            )
         successes = [row for row in records
                      if row.get("stage") == f"pos[pass={pos['meta']['d5_pass']}]"
                      and row.get("rc") == 0 and row.get("status") == "done"
-                     and _time(layers[0]["finished_at"]) <= _time(row["at"]) < final_at]
-        _require(joins and successes)
+                     and _time(layer["finished_at"]) <= _time(row["at"]) < final_at]
+        _require(chain_verified and successes)
         success_time = max(_time(row["at"]) for row in successes)
         _require(not any(row.get("lane") == "d5" and row.get("rc") in (1, 3)
                          and _time(row["at"]) > success_time for row in progress))
@@ -287,7 +327,7 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
         manifest_pins = []
         for name, manifest in [(resi_row["manifest"], resi),
                                (final_rows[0]["manifest"], pos),
-                               (layers[0]["exec_id"] + ".json", layers[0])]:
+                               (layer["exec_id"] + ".json", layer)]:
             path = folder / "qa_manifests" / name
             manifest_pins.append({
                 "exec_id": manifest["exec_id"], "mode": manifest["meta"]["mode"],
@@ -304,7 +344,8 @@ def derive(run, snapshot, *, folder=None, subject_builder=None):
             "current_bcin_successor_scope_sha": _successor_subject_sha(current, approved_geo_sha),
             "current_bcin_decode_token": resi["input_token"],
             "bcin_resi_exec_id": resi["exec_id"], "bcin_resi_fit_rc": meta["fit_rc"],
-            "d5_pos_exec_id": pos["exec_id"], "d5_layer_exec_id": layers[0]["exec_id"],
+            "d5_pos_exec_id": pos["exec_id"], "d5_layer_exec_id": layer["exec_id"],
+            "same_geometry_noop_resi_rechecked": bool(not ordered_qa_chain and chain_verified),
             "parameters": [_param(current, "DCTDC"), _param(current, "DCDRFT"),
                            {**geo, "sha": approved_geo_sha}],
             "d5_dcgeo_scope_equivalence": copy.deepcopy(proof) if proof else None,

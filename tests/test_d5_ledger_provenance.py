@@ -328,6 +328,70 @@ class D5LedgerProvenanceTests(unittest.TestCase):
         self.current["qa_manifests"][1]["manifest"] = "another_reso.json"
         self.assertIsNone(self.derive())
 
+    def test_same_geometry_noop_resi_after_pos_qa_needs_native_recheck_chain(self):
+        self.resi["finished_at"] = "2026-12-07T12:00:02Z"
+        self.progress = [
+            {"lane": "d5", "step": "d5_align_verify", "stage": "resi[pass=1]",
+             "rc": 0, "status": "done", "at": "2026-12-07T12:00:03Z"},
+            {"lane": "d5", "step": "d5_align", "stage": "bcin_verify[pass=2]",
+             "rc": 0, "status": "done", "at": "2026-12-07T12:00:03Z"},
+            {"lane": "d5", "step": "d5_align", "stage": "pos[pass=2]",
+             "rc": 0, "status": "done", "at": "2026-12-07T12:00:04Z"},
+        ]
+        proof = self.derive()
+        self.assertIsNotNone(proof)
+        self.assertTrue(proof["same_geometry_noop_resi_rechecked"])
+        self.assertEqual("layer", proof["d5_layer_exec_id"])
+
+    def test_same_geometry_recheck_rejects_changed_pin_rc_or_missing_native_stage(self):
+        valid_progress = [
+            {"lane": "d5", "step": "d5_align_verify", "stage": "resi[pass=1]",
+             "rc": 0, "status": "done", "at": "2026-12-07T12:00:03Z"},
+            {"lane": "d5", "step": "d5_align", "stage": "bcin_verify[pass=2]",
+             "rc": 0, "status": "done", "at": "2026-12-07T12:00:03Z"},
+            {"lane": "d5", "step": "d5_align", "stage": "pos[pass=2]",
+             "rc": 0, "status": "done", "at": "2026-12-07T12:00:04Z"},
+        ]
+        self.resi["finished_at"] = "2026-12-07T12:00:02Z"
+        self.progress = copy.deepcopy(valid_progress)
+        self.resi["params_written"][0]["sha"] = "c" * 64
+        self.assertIsNone(self.derive())
+
+        self.resi["params_written"][0] = copy.deepcopy(self.resi["params"][0])
+        self.resi["meta"]["fit_rc"] = 2
+        self.assertIsNone(self.derive())
+        self.resi["meta"]["fit_rc"] = 0
+
+        variants = []
+        missing_verify = copy.deepcopy(valid_progress)
+        missing_verify.pop(0)
+        variants.append(missing_verify)
+        failed_bcin = copy.deepcopy(valid_progress)
+        failed_bcin[1].update(rc=1, status="stopped")
+        variants.append(failed_bcin)
+        wrong_pass = copy.deepcopy(valid_progress)
+        wrong_pass[1]["stage"] = "bcin_verify[pass=1]"
+        variants.append(wrong_pass)
+        missing_pos = copy.deepcopy(valid_progress)
+        missing_pos.pop()
+        variants.append(missing_pos)
+        for progress in variants:
+            with self.subTest(progress=progress):
+                self.progress = progress
+                self.assertIsNone(self.derive())
+
+    def test_duplicate_same_input_layer_qa_uses_latest_sealed_record(self):
+        full_geo = {k: v for k, v in self.final["params"][0].items() if k != "scope"}
+        duplicate = self.make_manifest(
+            "layer-later", "d5", "plane_resi_qa", "d5-current",
+            "2026-12-07T12:30:00Z", extra={"d5_pass": 2}, params=[full_geo],
+        )
+        (self.manifests / "layer-later.json").write_text(json.dumps(duplicate))
+        self.progress[-1]["at"] = "2026-12-07T12:30:02Z"
+        proof = self.derive()
+        self.assertIsNotNone(proof)
+        self.assertEqual("layer-later", proof["d5_layer_exec_id"])
+
     def test_missing_or_corrupt_layer_qa_refuses(self):
         pdf = Path(self.layer["outputs"][0]["path"])
         pdf.write_bytes(b"corrupt")
