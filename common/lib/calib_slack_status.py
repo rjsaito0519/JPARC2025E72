@@ -151,6 +151,14 @@ def _held_review_key(run, lane, state):
     hold_id = str(hold.get("id") or "")
     if not step or not isinstance(index, int) or not hold_id:
         return None
+    if source == "exit_check":
+        # Native EXIT_CHECK notifications omit the lane in their saved key.
+        # Retain links to older lane-qualified records when present.
+        canonical = f"{source}:{index}:{step}:{hold_id}"
+        legacy = f"{source}:{index}:{step}:{lane}:{hold_id}"
+        notes = slack_notify.load_state(int(run)).get("failures") or {}
+        return next((key for key in (canonical, legacy)
+                     if _is_live_review_note(notes.get(key))), canonical)
     return f"{source}:{index}:{step}:{lane}:{hold_id}"
 
 

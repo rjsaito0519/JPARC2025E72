@@ -429,6 +429,20 @@ class ParentStatusTests(unittest.TestCase):
         self.assertIn("参照値使用", text)
         self.assertNotIn("✅ 承認済み", text.splitlines()[0])
 
+    def test_exit_check_parent_links_follow_native_and_legacy_current_keys(self):
+        hold = {"id": "current", "source": "exit_check", "step": "d5_pass",
+                "index": 2, "decision": None, "lane": "d5", "reason": "review"}
+        self.lane("d5", status="held", step="d5_pass", index=2, rc=3, hold=hold)
+        for key in ("exit_check:2:d5_pass:current", "exit_check:2:d5_pass:d5:current"):
+            with self.subTest(key=key):
+                self.thread(failures={key: {"text": "D5要確認", "ts": "101.2"}})
+                _text, targets = status.summary_text(2977, include_review_targets=True)
+                self.assertEqual(targets["d5"]["key"], key)
+                self.assertEqual(targets["d5"]["ts"], "101.2")
+        self.thread(failures={"exit_check:2:d5_pass:old": {"text": "old", "ts": "99.0"}})
+        _text, targets = status.summary_text(2977, include_review_targets=True)
+        self.assertNotIn("d5", targets)
+
     def test_parent_links_only_to_the_current_lane_message_and_caches_permalink(self):
         hold = {"id": "live", "source": "step_gate", "step": "dc_drift",
                 "index": 1, "decision": None, "lane": "bcout"}
