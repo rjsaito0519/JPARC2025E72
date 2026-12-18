@@ -3744,8 +3744,7 @@ def do_resume(cfg, dry_run, *, lane=None, preserve_held_hodo=False):
                     # No lane checkpoint and no prior work: start this lane.
                     continue
                 if (
-                    preserve_held_hodo
-                    and lane == calib_lanes.LANE_D5
+                    lane == calib_lanes.LANE_D5
                     and status == "stopped"
                     and st.get("reason") == "coordinator stop requested"
                     and not lane_state_path.parent.exists()
