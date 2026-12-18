@@ -39,6 +39,8 @@ def phase_of(state):
         if status in ("held", "stopped", "failed"):
             return "stopped", "❌ 自動処理失敗（ログ参照）"
     if status == "approved":
+        if state.get("d5_manual_review"):
+            return "approved", "⚠ 警告付き手動採用（D5位置基準未達）"
         return "approved", "✅ 承認済み"
     if status == "awaiting_final_approval":
         return "awaiting", "☑ レーン最終承認待ち"
@@ -258,7 +260,9 @@ def summary_text(run, *, include_review_targets=False):
     global_approved = (parent.get("status") == "approved" and bool(states)
                        and all(state.get("raw_status") != "reference"
                                and phase_of(state)[0] in ("awaiting", "approved")
-                               for state in states.values()))
+                               for state in states.values())
+                       and not any(state.get("d5_manual_review") and state.get("status") != "approved"
+                                   for state in states.values()))
     phases = []
     lines = []
     review_targets = {}
@@ -293,11 +297,13 @@ def summary_text(run, *, include_review_targets=False):
             except (OSError, ValueError, TypeError, KeyError):
                 current_subject = current_subject_sha = None
         if global_approved:
-            phase, label = "approved", "✅ 承認済み"
+            phase, label = ("approved", "⚠ 警告付き手動採用（D5位置基準未達）"
+                            ) if state.get("d5_manual_review") else ("approved", "✅ 承認済み")
         phases.append(phase)
         title = ("対象run自身の独立fit・承認ではありません" if phase == "reference"
                  else calib_approval.stage_title(str(state.get("step") or ""), state.get("opts")))
-        if lane == "d5" and phase in ("awaiting", "approved", "stopped"):
+        if (lane == "d5" and phase in ("awaiting", "approved", "stopped")
+                and not state.get("d5_manual_review")):
             try:
                 marker = (directory / "d5_converged.txt").read_text().strip()
                 count = int(marker.removeprefix("pass="))
@@ -369,6 +375,10 @@ def summary_text(run, *, include_review_targets=False):
         overall = "✅ 較正完了" if coordinator_done else overall_phase(ordinary_phases or phases)
         if "reference" in phases and ordinary_phases:
             overall += "・Bc/D5参照値使用"
+    if (ordinary_phases and all(p in ("approved", "complete", "auto_done") for p in ordinary_phases)
+            and any(state.get("d5_manual_review") and state.get("status") == "approved"
+                    for state in states.values())):
+        overall = "⚠ 警告付き手動採用を含め完了（D5位置基準未達）"
     heading = f"*E72 Calibration · run{run:05d}* — {overall}"
     lines.insert(0, heading)
     if any(p in ("waiting", "check", "awaiting") for p in phases):

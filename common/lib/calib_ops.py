@@ -26,7 +26,7 @@ OPS = (
     "status", "stop", "resume", "approve", "revoke",
     "hold", "decide", "hdphc-again", "flag", "clear",
     "proceed", "retry", "resi-again", "gate-stop",
-    "phc-go", "phc-range", "phc-finish", "d5-again",
+    "phc-go", "phc-range", "phc-finish", "d5-again", "d5-accept",
 )
 DECIDE_ACTIONS = ("refit", "continue", "resi-again")
 DEDUP_SECONDS = 5
@@ -34,7 +34,7 @@ USAGE = (
     "usage: /calib status|stop|resume|approve|revoke|hdphc-again <run> | "
     "hold <run> <reason...> | decide <run> refit|continue|resi-again | "
     "proceed|retry|resi-again|gate-stop|phc-finish <run> | "
-    "d5-again <run:subject_sha> | "
+    "d5-again <run:subject_sha> | d5-accept <run:hold_id:evidence_sha> | "
     "phc-range <run> <det> <first> <last> | phc-go <run> | "
     "flag <run> <mode> <det> <channel> <reason...> | "
     "clear <run> <mode> <det> <channel>"
@@ -189,6 +189,11 @@ def parse_calib_text(
         return None, None, USAGE, {}
     token = parts[1]
     extras: dict[str, Any] = {}
+    if op == "d5-accept":
+        fields = token.split(":")
+        if len(fields) != 3 or not fields[0].isdigit() or int(fields[0]) < 1 or not all(fields[1:]):
+            return None, None, "d5-accept requires run:hold_id:evidence_sha from the latest QA", {}
+        return op, int(fields[0]), "", {"hold_id": fields[1], "subject_sha": fields[2]}
     if op in ("approve", "revoke", "d5-again") and ":" in token:
         run_s, sha = token.split(":", 1)
         try:
@@ -541,6 +546,19 @@ def run_dispatch(
             f"no session YAML for run{run:05d}: {yml.name} "
             f"(run calib_session.py init first)"
         )
+
+    if command == "d5-accept":
+        if not hold_id or not subject_sha or not user_id:
+            return False, "警告付き採用には最新QAのボタンと本人の操作が必要です"
+        try:
+            sys.path.insert(0, str(DISPATCH_SCRIPT.parent))
+            import calib_dispatch as cd
+            cd.apply_d5_manual_accept(run, hold_id, subject_sha, user_id=user_id)
+        except SystemExit as exc:
+            return False, f"警告付き採用は完了していません (exit={exc.code})。最新QA・入力・worker状態を確認してください"
+        except (OSError, ValueError, RuntimeError) as exc:
+            return False, f"警告付き採用は完了していません: {type(exc).__name__}: {exc}"
+        return True, "D5基準未達を明記して現在の定数を手動採用し、残りの反復を終了しました"
 
     if command == "d5-again":
         if not subject_sha:

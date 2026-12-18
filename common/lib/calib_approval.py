@@ -631,10 +631,79 @@ def _qa_correspondence_missing(
     return missing
 
 
+def d5_manual_end(st):
+    """Describe only the remaining D5 iterations deliberately not executed."""
+    plan = (st.get("plan") or {}).get("steps") or []
+    index = st.get("index")
+    if (type(index) is not int or not 0 <= index < len(plan)
+            or st.get("step") != "d5_pass"
+            or any(not isinstance(row, dict) or row.get("name") != "d5_pass" for row in plan)):
+        raise ValueError("manual finish requires a D5-only iteration plan")
+    return {"index": index, "pass": (st.get("opts") or {}).get("pass"),
+            "hold_id": (st.get("hold") or {}).get("id"),
+            "omitted_indices": list(range(index + 1, len(plan)))}
+
+
+def valid_d5_manual_review(run, st):
+    evidence = st.get("d5_manual_review")
+    if not isinstance(evidence, dict):
+        return False
+    try:
+        from . import d5_manual_review
+        return (st.get("d5_manual_end") == d5_manual_end(st)
+                and d5_manual_review.valid(run, particle_suffix(st)[1], evidence))
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def d5_manual_review_proposal(run, st, evidence):
+    """No approval or convergence is inferred by preparing a review subject."""
+    proposed = copy.deepcopy(st)
+    end = d5_manual_end(st)
+    index = end["index"]
+    if st.get("approval_mode") == "auto" or (st.get("plan") or {}).get("auto"):
+        raise ValueError("automatic runs cannot accept a manual D5 exception")
+    # An earlier unresolved step cannot be erased by terminating later repeats.
+    unresolved = st.get("unverified") or []
+    if any(type(i) is not int or i < index or i >= len((st.get("plan") or {})["steps"])
+           for i in unresolved):
+        raise ValueError("earlier or invalid unverified steps remain")
+    proposed.update(status=STATUS_AWAITING, finished=True,
+                    d5_manual_review=copy.deepcopy(evidence), d5_manual_end=end,
+                    unverified=[], stop_requested=False, hold_requested=False)
+    proposed.pop("approval", None)
+    if not valid_d5_manual_review(run, proposed):
+        raise ValueError("manual D5 review evidence is not current")
+    return proposed
+
+
+def d5_manual_action_preview(run, step, index, hold_id, *, lane="", reason=""):
+    if (lane != "d5" or step != "d5_pass" or not hold_id
+            or "d5_pos_uncertain_outside_tolerance:" not in reason):
+        return None
+    try:
+        from . import calib_ops, d5_manual_review
+        _path, state = calib_ops._find_held_state(run, hold_id)
+        if (not state or state.get("index") != index
+                or (state.get("hold") or {}).get("reason") != reason):
+            return None
+        evidence = d5_manual_review.build(run, particle_suffix(state)[1], reason)
+        proposed = d5_manual_review_proposal(run, state, evidence)
+        subject = build_subject(run, proposed)
+        if subject_missing(subject) or missing_slack_qa_deliveries(run, subject):
+            return None
+        return {"evidence": evidence, "sha": subject_sha(evidence),
+                "warning": d5_manual_review.warning(evidence)}
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 #_____________________________________________________________________________
 def d5_alignment_review(run: int, st: dict[str, Any]) -> dict[str, Any]:
     """Expose manual QA and fixed-position metadata without authorizing a stale proof."""
     if "d5" not in plan_families(st):
+        return {}
+    if st.get("d5_manual_review"):
         return {}
     saved_approval = st.get("approval")
     saved = saved_approval.get("subject") if isinstance(saved_approval, dict) else {}
@@ -659,6 +728,9 @@ def d5_alignment_review(run: int, st: dict[str, Any]) -> dict[str, Any]:
 
 
 def d5_final_review_warning(run: int, st: dict[str, Any] | None = None) -> str:
+    if isinstance((st or {}).get("d5_manual_review"), dict):
+        from . import d5_manual_review
+        return d5_manual_review.warning(st["d5_manual_review"])
     review = d5_alignment_review(int(run), st or {})
     if review.get("manual_review_required") is not True:
         return ""
@@ -675,6 +747,8 @@ def automatic_final_block_reason(run: int, st: dict[str, Any]) -> str:
     """Automatic completion must not consume a proof requiring human QA."""
     if "d5" not in plan_families(st):
         return ""
+    if st.get("d5_manual_review"):
+        return "d5_final_review_required: warning-bearing D5 acceptance is human-only"
     from . import d5_alignment_proof
 
     if d5_alignment_proof.valid(int(run), particle_suffix(st)[1], automatic=True):
@@ -764,8 +838,11 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
         if is_process_complete(st) and effective_status(st) != STATUS_APPROVED:
             from . import d5_alignment_proof
 
-            if not d5_alignment_proof.valid(run_i, suffix):
-                missing.append("d5_alignment_proof: current schema-5 fixed-5um DC/D5 proof required")
+            if (not d5_alignment_proof.valid(run_i, suffix)
+                    and not valid_d5_manual_review(run_i, st)):
+                missing.append("d5_alignment_proof: current DC/D5 proof or explicit valid manual review required")
+        if st.get("d5_manual_review") and not valid_d5_manual_review(run_i, st):
+            missing.append("d5_manual_review: current bound exception evidence required")
         geo = _param_entry(run_i, "DCGEO", "DCGeomParam", suffix, key="DCGEO")
         existing_geo = next((row for row in params if row.get("key") == "DCGEO"), None)
         if existing_geo is not None and "scope" in existing_geo:
@@ -851,6 +928,9 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
         review = d5_alignment_review(run_i, st)
         if review:
             subject["d5_alignment_review"] = review
+    if "d5" in families and isinstance(st.get("d5_manual_review"), dict):
+        subject["d5_manual_review"] = copy.deepcopy(st["d5_manual_review"])
+        subject["d5_manual_end"] = copy.deepcopy(st.get("d5_manual_end"))
     if "d5" in families and st.get("d5_review_generation"):
         subject["d5_review_generation"] = str(st["d5_review_generation"])
     if hodo_group_scope is not None:
@@ -1247,7 +1327,8 @@ def awaiting_action_blocks(
     if warning:
         detail += "\n" + warning
     repeat_d5 = can_repeat_d5_final(st)
-    approve_label = f"{scope} 承認して完了" if repeat_d5 else f"{scope} 承認"
+    approve_label = (f"{scope} 警告付きで採用・完了" if (st or {}).get("d5_manual_review")
+                     else f"{scope} 承認して完了" if repeat_d5 else f"{scope} 承認")
     revoke_label = f"{scope} 承認取消"
     approve_confirm = {
         "title": {"type": "plain_text", "text": f"{scope} を最終承認"},
@@ -2014,6 +2095,26 @@ def exit_check_action_blocks(
             blocks.append(channel_review_context(int(run), mode))
         else:
             blocks.append(mip_web_link_block(int(run), mode=mode))
+    if not blocked_reason:
+        preview = d5_manual_action_preview(run, step_s, int(index), hold_s,
+                                           lane=lane, reason=reason)
+        if preview:
+            blocks[0]["text"]["text"] += (
+                "\nこの結果で反復を打ち切り、未収束を明記して手動採用することもできます。"
+                "\n" + preview["warning"])
+            blocks[1]["elements"].append({
+                "type": "button", "action_id": "calib_d5_accept_warning",
+                "text": {"type": "plain_text", "text": "警告付きで採用・完了"},
+                "value": f"{run_s}:{hold_s}:{preview['sha']}",
+                "confirm": {
+                    "title": {"type": "plain_text", "text": "未収束のD5を手動採用"},
+                    "text": {"type": "mrkdwn", "text": (
+                        preview["warning"] + "\n表示したQAと現在の定数を採用して反復を終了します。"
+                        "収束扱いにはしません。この操作を最終承認として記録します。")},
+                    "confirm": {"type": "plain_text", "text": "警告を承知して採用"},
+                    "deny": {"type": "plain_text", "text": "戻る"},
+                },
+            })
     blocks.extend(extra_blocks)
     return blocks
 

@@ -91,13 +91,15 @@ def _ask(question):
         return False
 
 
-def stale_params(root_path, suffix, keys=CALIB_PARAM_KEYS, *, require_context=False):
+def stale_params(root_path, suffix, keys=CALIB_PARAM_KEYS, *, require_context=False, context=None):
     """Non-interactive: list of 'KEY: path' strings for calib params newer than the decode.
 
     Empty list when the ROOT is missing, has no conf, or nothing is newer.
     With require_context=True, missing ROOT/conf/required params raise ValueError
     so a final proof cannot mistake unknown provenance for known fresh input.
     Does not check particle mismatch (callers that care use check_input).
+    A supplied context must already be resolved from a verified native decode
+    receipt by the caller; it is not a CLI/user override of freshness checks.
     `suffix` is kept for API symmetry with check_input; unused for mtime comparison.
     """
     del suffix
@@ -107,7 +109,10 @@ def stale_params(root_path, suffix, keys=CALIB_PARAM_KEYS, *, require_context=Fa
             raise ValueError("decoded ROOT is missing")
         return []
     real = root_path.resolve()
-    context = _find_conf_context(real)
+    # Internal callers may reuse a context already verified against the native
+    # decode receipt/runlist. This replaces lookup only; every freshness and
+    # required-context check below still runs on the current files.
+    context = _find_conf_context(real) if context is None else context
     if context is None:
         if require_context:
             raise ValueError("decoded ROOT has no known conf context")

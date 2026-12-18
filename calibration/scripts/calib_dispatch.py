@@ -1611,6 +1611,104 @@ def resolve_approval_state(run, expected_subject_sha=None):
 
 
 #_____________________________________________________________________________
+def apply_d5_manual_accept(run, hold_id, evidence_sha, *, user_id=None, stop_wait_s=15.0):
+    """A viewed, human-confirmed exception; never synthesize convergence."""
+    from common.lib import d5_manual_review
+    if not hold_id or not evidence_sha or not user_id:
+        runner.fail("manual D5 acceptance requires hold, evidence hash and human identity")
+    candidates = []
+    for candidate in [state_path(run, lane="d5"), state_path(run, lane="")]:
+        saved = read_state_file(candidate)
+        if (saved and (saved.get("hold") or {}).get("id") == hold_id
+                and saved.get("status") in ("held", "stopped")):
+            candidates.append(candidate)
+    if len(candidates) != 1:
+        runner.fail("D5 review changed; use the latest warning-bearing QA button")
+    path = candidates[0]
+    lane = "d5" if path.parent.name == "d5" else ""
+    with locked_path(path):
+        state = read_state_file(path) or {}
+        hold = state.get("hold") or {}
+        request = state.get("d5_manual_accept_request")
+        if (hold.get("id") != hold_id or hold.get("source") != "exit_check"
+                or hold.get("step") != "d5_pass" or state.get("step") != "d5_pass"
+                or hold.get("index") != state.get("index")
+                or state.get("rc") != runner.EXIT_CHECK
+                or "d5_pos_uncertain_outside_tolerance:" not in str(hold.get("reason"))):
+            runner.fail("this hold is not a completed uncertain D5 position measurement")
+        if hold.get("decision") not in (None, "stop"):
+            runner.fail("another decision has already claimed this D5 hold")
+        claim = {"hold_id": hold_id, "evidence_sha": evidence_sha, "user_id": user_id}
+        if request and any(request.get(k) != v for k, v in claim.items()):
+            runner.fail("manual D5 acceptance was claimed by a different QA/user")
+        evidence = d5_manual_review.build(run, calib_approval.particle_suffix(state)[1],
+                                         hold.get("reason") or "")
+        if calib_approval.subject_sha(evidence) != evidence_sha:
+            runner.fail("viewed D5 evidence changed; reload the latest QA")
+        proposal = calib_approval.d5_manual_review_proposal(run, state, evidence)
+        subject = calib_approval.build_subject(run, proposal)
+        missing = calib_approval.subject_missing(subject)
+        if missing or calib_approval.missing_slack_qa_deliveries(run, subject):
+            runner.fail("current D5 inputs or delivered QA are incomplete; cannot accept")
+        owner = calib_lanes.waiter_identity(state, run)
+        if owner is None and isinstance(state.get("worker"), dict):
+            owner = state["worker"]
+        execution = state.get("worker_execution")
+        if owner is None and isinstance(execution, dict):
+            owner = execution.get("owner")
+        if calib_lanes.process_status(owner) not in ("alive", "dead"):
+            runner.fail("D5 worker lifetime cannot be verified on this host; no acceptance")
+        # Stop only this gate waiter; no active decode is cancelled or killed.
+        claim["requested_at"] = (request or {}).get("requested_at") or utc_now()
+        state["d5_manual_accept_request"] = claim
+        hold = dict(hold, decision="stop", decided_at=utc_now(), user_id=user_id,
+                    note="警告付き手動採用のため反復終了を要求（まだ承認していない）")
+        state["hold"] = hold
+        state["updated_at"] = utc_now()
+        write_json(path, state)
+    deadline = time.monotonic() + float(stop_wait_s)
+    while calib_lanes.process_status(owner) == "alive" and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if calib_lanes.process_status(owner) != "dead":
+        runner.fail("D5 waiter stop is pending; acceptance was not performed; retry this QA later")
+    with locked_path(path):
+        state = read_state_file(path) or {}
+        hold = state.get("hold") or {}
+        request = state.get("d5_manual_accept_request") or {}
+        if (state.get("status") not in ("held", "stopped")
+                or hold.get("id") != hold_id or hold.get("decision") != "stop"
+                or any(request.get(k) != v for k, v in claim.items())):
+            runner.fail("D5 hold changed while waiting for worker exit; no acceptance")
+        evidence = d5_manual_review.build(run, calib_approval.particle_suffix(state)[1],
+                                         hold.get("reason") or "")
+        if calib_approval.subject_sha(evidence) != evidence_sha:
+            runner.fail("D5 evidence changed while stopping the waiter; no acceptance")
+        proposal = calib_approval.d5_manual_review_proposal(run, state, evidence)
+        proposal["updated_at"] = utc_now()
+        for key in ("gate_waiter", "gate_waiter_pid", "gate_waiter_owner"):
+            proposal.pop(key, None)
+        subject = calib_approval.build_subject(run, proposal)
+        if (calib_approval.subject_missing(subject)
+                or calib_approval.missing_slack_qa_deliveries(run, subject)):
+            runner.fail("D5 final QA changed; acceptance was not performed")
+        write_state(run, proposal, lane=lane)
+        expected = calib_approval.subject_sha(subject)
+        calib_approval.append_approval_journal(run, {
+            "event": "d5_manual_finish", "lane": lane or None,
+            "user_id": user_id, "hold_id": hold_id, "evidence_sha": evidence_sha,
+            "end": proposal["d5_manual_end"], "warning": d5_manual_review.warning(evidence),
+        })
+    # Retain all normal final-approval guards, including current subjects and PDFs.
+    try:
+        do_approve({"run": int(run)}, d5_manual_review.warning(evidence),
+                   "slack", user_id, expected_subject_sha=expected)
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            raise
+    return read_state_file(path), lane
+
+
+#_____________________________________________________________________________
 def apply_d5_again(run, expected_subject_sha, *, user_id=None, resume_cfg=None):
     """Claim one final D5 review for another pass; caller starts only that lane."""
     expected = str(expected_subject_sha or "").strip()

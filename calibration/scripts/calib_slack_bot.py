@@ -72,7 +72,7 @@ def handle_calib_request(bot_cfg, user_id, channel_id, text):
     request_key = hashlib.sha256(json.dumps(extras, sort_keys=True).encode()).hexdigest()
     lock_context = (
         calib_ops.locked_path(calib_ops.ops_state_path(run))
-        if op in ("resume", "approve", "revoke", "d5-again") else nullcontext()
+        if op in ("resume", "approve", "revoke", "d5-again", "d5-accept") else nullcontext()
     )
     with lock_context:
         dup, dup_msg = calib_ops.check_dedup(
@@ -256,7 +256,7 @@ def build_app(bot_cfg):
                     "resi-again": "resiからもう一回", "gate-stop": "一時停止", "phc-go": "範囲を確定して再実行",
                     "phc-finish": "最良値を採用して終了",
                     "approve": "最終承認", "revoke": "承認を取り消す",
-                    "d5-again": "D5を再度iter",
+                    "d5-again": "D5を再度iter", "d5-accept": "警告付きで採用・完了",
                 }
                 selected_label = clicked_label or labels.get(op, op)
                 result = f"*run{int(value.split(':')[0]):05d}* 【選択済み】{selected_label}"
@@ -271,6 +271,8 @@ def build_app(bot_cfg):
                         result += "\n対象: " + context[0]
                 if op == "phc-finish":
                     result += "\n反復を終了し、最良ラウンドの採用と採用後QAを行います。最終承認はQA確認後に別途行ってください。"
+                elif op == "d5-accept":
+                    result += "\nD5の基準未達を明記し、表示したQAと現在の定数を手動採用しました。残りの反復は実行しません。"
                 elif op == "d5-again":
                     result += "\n現在の定数からD5位置合わせを再実行します。新しいQAが出るまで承認は行いません。"
                 elif op == "resi-again":
@@ -282,7 +284,17 @@ def build_app(bot_cfg):
                 elif op == "gate-stop":
                     result += "\nこの段階で一時停止します。正常完了や最良値の採用は行いません。"
                 blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": result}}]
-                if op == "approve":
+                if op == "d5-accept":
+                    from common.lib import config
+                    import json
+                    run = int(value.split(":")[0])
+                    final_path = config.OUTPUT_DIR / "calib" / f"run{run:05d}" / "lanes" / "d5" / "calib_dispatch_state.json"
+                    try:
+                        accepted = json.loads(final_path.read_text())
+                        value = f"{run}:" + str((accepted.get("approval") or {}).get("subject_sha") or "")
+                    except (OSError, ValueError):
+                        value = ""
+                if op == "approve" or op == "d5-accept" and value:
                     blocks.append({"type": "actions", "elements": [{
                         "type": "button", "action_id": "calib_revoke_run",
                         "text": {"type": "plain_text", "text": "承認を取り消す"},
@@ -300,6 +312,7 @@ def build_app(bot_cfg):
     app.action("calib_approve_run")(_button_action("approve"))
     app.action("calib_revoke_run")(_button_action("revoke"))
     app.action("calib_d5_again")(_button_action("d5-again"))
+    app.action("calib_d5_accept_warning")(_button_action("d5-accept"))
     app.action("calib_step_proceed")(_button_action("proceed"))
     app.action("calib_step_refit")(_button_action("retry"))
     app.action("calib_step_resi_again")(_button_action("resi-again"))

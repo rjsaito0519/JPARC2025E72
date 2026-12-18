@@ -129,6 +129,9 @@ def _entry(run, path, subject_builder):
     if accepted_review:
         result['completed_at'] = approval_record['at']
         result['label'] = '対象範囲の承認済み（要確認結果を手動承認）'
+        if state.get('d5_manual_review'):
+            result['label'] = '警告付き手動採用（D5位置基準未達）'
+            result['manual_acceptance_warning'] = calib_approval.d5_final_review_warning(run, state)
     elif result['process_complete'] and result['rc'] not in (None, 0):
         result['label'] = '状態不整合・要確認'
         result['approval'] = '検証不能・要確認'
@@ -211,6 +214,8 @@ def snapshot_run(run, *, folder=None, subject_builder=None, retries=3):
             if approval_diff:
                 labels.append(('処理完了・承認対象差分あり' if all_processing_finished and not awaiting_approval
                                else '承認対象差分あり'))
+            if any(row.get('manual_acceptance_warning') for row in current):
+                labels.append('警告付き手動採用あり（D5位置基準未達）')
             if labels:
                 label = ' / '.join(labels)
             elif lanes and statuses <= {'approved', 'done'}:
