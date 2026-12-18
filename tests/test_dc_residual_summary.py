@@ -1,6 +1,7 @@
 """Residual median statistics and unchanged native QA/update sequencing."""
 from pathlib import Path
 import math
+import os
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -66,10 +67,11 @@ class NativeQaSequenceTests(unittest.TestCase):
         self.decode_root = self.root / "decode.root"
         self.write_decode_root("bcin")
         self.order = []
+        qa_session = {"input_token": run_dcprm.qa_session.input_token(self.decode_root), "meta": {}}
         for target, options in [
             ("run_dcprm.runner.require_bins", {"return_value": (self.root/"fit",)}),
             ("run_dcprm.runner.input_root", {"return_value": self.decode_root}),
-            ("run_dcprm._dc_session", {"return_value": {}}),
+            ("run_dcprm._dc_session", {"return_value": qa_session}),
             ("run_dcprm.runner.step", {}),
             ("run_dcprm.runner.warn", {}),
             ("run_dcprm.dc_qa_slack.source_paths", {"return_value": [self.root/"native.pdf"]}),
@@ -92,10 +94,29 @@ class NativeQaSequenceTests(unittest.TestCase):
         self.addCleanup(item.stop);return result
 
     def _native(self, *args, **kwargs):
-        self.order.append("native");return 0, ""
+        self.order.append("native")
+        blc = 1 if self.args.bcin else 2
+        fit_root = run_dcprm.residual_fit_root(1, blc, "K")
+        fit_root.parent.mkdir(parents=True, exist_ok=True)
+        with uproot.recreate(fit_root) as output:
+            tree = output.mktree("tree", {
+                "residual_p0_val": "2 * float64",
+                "residual_p0_err": "2 * float64",
+                "residual_p1_val": "2 * float64",
+                "residual_fit_status": "2 * int32",
+            })
+            tree.extend({
+                "residual_p0_val": np.zeros((8, 2), dtype=np.float64),
+                "residual_p0_err": np.full((8, 2), 0.0001, dtype=np.float64),
+                "residual_p1_val": np.full((8, 2), 0.18, dtype=np.float64),
+                "residual_fit_status": np.zeros((8, 2), dtype=np.int32),
+            })
+        mtime_ns = self.decode_root.stat().st_mtime_ns + 1_000_000
+        os.utime(fit_root, ns=(mtime_ns, mtime_ns))
+        return 0, ""
 
     def _prepend(self, *args, **kwargs):
-        self.order.append("overview");return {"median_tolerance_um": 5.0}
+        self.order.append("overview");return {"median_tolerance_um": 5.0, "gaussian": {}, "median_guard_reason": ""}
 
     def _update(self, *args, **kwargs):
         self.order.append("update");return 0
@@ -107,8 +128,11 @@ class NativeQaSequenceTests(unittest.TestCase):
         self.assertEqual(run_dcprm.do_resi(1, "K", self.args), 0)
         self.assertEqual(self.order, ["native", "overview", "update", "deliver"])
         self.prepend.assert_called_once_with(
-            self.root/"decode.root", self.root/"native.pdf",
+            self.root/"decode.root",
+            self.root/"results"/"root"/"run00001"/"run00001_BLC1_residual_K.root",
+            self.root/"native.pdf",
             run=1, blc=1, particle="K",
+            expected_input_token=run_dcprm.qa_session.input_token(self.decode_root),
         )
 
     def test_bcout_uses_blc2_without_changing_fit_call(self):

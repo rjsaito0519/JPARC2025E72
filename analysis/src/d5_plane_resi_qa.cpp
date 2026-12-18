@@ -16,7 +16,7 @@
 // per-beam-flag histograms existed fall back to the all-beam D5Fit only. Last pages: D5Track QA of the rank0 pairs from the
 // d5 tree with the same beam selection (delta, momentum, chi2, fit vs BLC1, BLC2 - matrix output
 // residual in linear and log scale); all-beam D5Track_* histograms for files without the tree.
-// A median overview is prepended; the following residual-versus-plane and detailed pages are unchanged.
+// Native DC Gaussian peak centers are cached per histogram for all residual QA pages.
 
 #include "ana_helper.h"
 #include "d5_helper.h"
@@ -44,6 +44,10 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
 #include <vector>
 
 namespace
@@ -57,10 +61,74 @@ using Core = d5_helper::GaussCore;
 
 // Gauss core in +-1.5 sigma, iterated from the peak
 Core
-fit_core(TH1* h, Double_t sigma0)
+fit_pull_core(TH1* h, Double_t sigma0)
 {
   if (!h) return Core();
   return d5_helper::fit_core(h, h->GetBinCenter(h->GetMaximumBin()), sigma0, 5);
+}
+
+// Fit an isolated, full-axis clone once. The native fitter draws even with a null
+// canvas, so keep its graphics on a scratch canvas, away from report pages.
+Core
+residual_peak(TH1* source)
+{
+  static std::map<const TH1*, Core> cache;
+  const auto found = cache.find(source);
+  if (found != cache.end()) return found->second;
+  Core peak;
+  if (auto* original = dynamic_cast<TH1D*>(source)) {
+    static TCanvas scratch("d5_peak_fit_scratch", "", 600, 400);
+    TVirtualPad* previous = gPad;
+    scratch.cd();
+    std::unique_ptr<TH1D> hist(static_cast<TH1D*>(original->Clone(
+        TString(original->GetName()) + "_native_peak")));
+    hist->SetDirectory(nullptr);
+    hist->GetXaxis()->SetRange(0, 0);
+    const auto fit = ana_helper::residual_fit(hist.get(), nullptr, 0);
+    peak.fit_status = fit.migrad_stats;
+    // The native fitter also checks positive NDF at both fitting stages.
+    if ((fit.migrad_stats == 0 || fit.migrad_stats == 4000)
+        && fit.par.size() == 3 && fit.err.size() == 3) {
+      peak.valid = kTRUE;
+      for (Int_t i = 0; i < 3; ++i)
+        peak.valid = peak.valid && std::isfinite(fit.par[i])
+                     && std::isfinite(fit.err[i]) && fit.err[i] >= 0.;
+      peak.valid = peak.valid && fit.par[2] > 0.;
+      if (peak.valid) {
+        peak.mean = fit.par[1];
+        peak.mean_err = fit.err[1];
+        peak.sigma = fit.par[2];
+      }
+    }
+    scratch.Clear();
+    if (previous) previous->cd();
+  }
+  cache[source] = peak;
+  return peak;
+}
+
+TString
+peak_label(const Core& peak, const TString& prefix)
+{
+  if (!peak.valid) return prefix + " unavailable";
+  return Form("%s %+.3f / #sigma %.3f", prefix.Data(), peak.mean, peak.sigma);
+}
+
+TString
+peak_summary(const Core& peak, Int_t precision = 3)
+{
+  if (!peak.valid) return "unavailable";
+  return Form("%+.*f %.*f", precision, peak.mean, precision, peak.sigma);
+}
+
+TGraph*
+peak_graph(const Core peaks[8], Double_t scale = 1., Double_t offset = 0.)
+{
+  auto* graph = new TGraph;
+  for (Int_t p = 0; p < 8; ++p)
+    if (peaks[p].valid)
+      graph->SetPoint(graph->GetN(), p + offset, scale * peaks[p].mean);
+  return graph;
 }
 
 TH1*
@@ -95,17 +163,22 @@ stack_planes(TFile* f, const TString& det, const TString& suffix, Double_t range
 }
 
 void
-draw_vs_plane(TH2* h2, const TString& title)
+draw_vs_plane(TH2* h2, const TString& title, const Core peaks[8], Bool_t pull = kFALSE)
 {
   h2->SetTitle(title + ";plane;residual [mm]");
   h2->GetXaxis()->SetLabelSize(0.06);
   h2->Draw("colz");
-  auto* pr = h2->ProfileX(Form("%s_pfx", h2->GetName()));
+  auto* pr = peak_graph(peaks);
   pr->SetLineColor(kBlack);
   pr->SetMarkerColor(kBlack);
   pr->SetMarkerStyle(20);
   pr->SetMarkerSize(0.6);
-  pr->Draw("same");
+  if (pr->GetN()) pr->Draw("P SAME");
+  TLatex label;
+  label.SetNDC();
+  label.SetTextSize(0.03);
+  label.DrawLatex(0.14, 0.92, pull ? "Pull core center (unavailable: no point)"
+                                       : "Gaussian peak center (unavailable: no point)");
 }
 
 // D5WireResi histogram of the selected beam
@@ -126,59 +199,8 @@ get_d5(TFile* f, const TString& name)
 }
 
 
-struct Median
-{
-  Bool_t valid = kFALSE;
-  Double_t um = 0.;
-  TString reason = "missing";
-};
-
-// Same binned, flow-aware rank as dc_residual_summary.binned_median.
-// Flow-only medians and missing inputs are unavailable, never zero.
-Median
-residual_median(TH1* h)
-{
-  Median result;
-  if (!h) return result;
-  result.reason = "invalid histogram";
-  if (h->GetDimension() != 1 || h->GetNbinsX() <= 0) return result;
-  Double_t inside = 0.;
-  for (Int_t b = 0; b <= h->GetNbinsX() + 1; ++b) {
-    const Double_t count = h->GetBinContent(b);
-    if (!std::isfinite(count) || count < 0.) return result;
-    if (b > 0 && b <= h->GetNbinsX()) {
-      const Double_t lo = h->GetXaxis()->GetBinLowEdge(b);
-      const Double_t width = h->GetXaxis()->GetBinWidth(b);
-      if (!std::isfinite(lo) || !std::isfinite(width) || width <= 0.) return result;
-      inside += count;
-    }
-  }
-  const Double_t under = h->GetBinContent(0);
-  const Double_t total = inside + under + h->GetBinContent(h->GetNbinsX() + 1);
-  if (!std::isfinite(total)) return result;
-  if (total <= 0.) { result.reason = "empty"; return result; }
-  const Double_t rank = 0.5 * total - under;
-  if (rank <= 0. || rank > inside) {
-    result.reason = "outside stored axis";
-    return result;
-  }
-  Double_t before = 0.;
-  for (Int_t b = 1; b <= h->GetNbinsX(); ++b) {
-    const Double_t count = h->GetBinContent(b);
-    if (count > 0. && before + count >= rank) {
-      result.um = 1000. * (h->GetXaxis()->GetBinLowEdge(b)
-                  + (rank - before) / count * h->GetXaxis()->GetBinWidth(b));
-      result.valid = std::isfinite(result.um);
-      result.reason = result.valid ? "" : "invalid histogram";
-      return result;
-    }
-    before += count;
-  }
-  return result;
-}
-
 TString
-unavailable_planes(const Median values[8])
+unavailable_planes(const Core values[8])
 {
   TString text;
   for (Int_t p = 0; p < 8; ++p) {
@@ -190,18 +212,16 @@ unavailable_planes(const Median values[8])
 }
 
 void
-draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
+draw_peak_overview(TCanvas* canvas, const Core fits[4][8], const Core exclusive[4][8],
+                   Int_t run, const TString& pdf)
 {
-  constexpr Double_t tolerance = 5.; // [um], the displayed median QA reference
-  Median medians[4][2][8];
+  constexpr Double_t tolerance = 5.; // [um], display reference, not the D5 correction criterion
+  Core peaks[4][2][8];
   for (std::size_t d = 0; d < kDets.size(); ++d)
-    for (Int_t k = 0; k < 2; ++k)
-      for (Int_t p = 0; p < 8; ++p) {
-        const TString kind = (k == 0) ? "D5Fit" : "D5Excl";
-        auto* hist = dynamic_cast<TH1*>(get_d5(d5, Form("D5WireResi_%s_%s_plane%d",
-                                                      kDets[d].Data(), kind.Data(), p)));
-        medians[d][k][p] = residual_median(hist);
-      }
+    for (Int_t p = 0; p < 8; ++p) {
+      peaks[d][0][p] = fits[d][p];
+      peaks[d][1][p] = exclusive[d][p];
+    }
 
   canvas->Clear();
   canvas->cd();
@@ -209,9 +229,9 @@ draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
   title.SetNDC();
   title.SetTextFont(42);
   title.SetTextSize(0.028);
-  title.DrawLatex(0.06, 0.962, Form("run%05d  D5 residual median overview (%s)",
+  title.DrawLatex(0.06, 0.962, Form("run%05d  D5 residual peak overview (%s)",
                                   run, sel_label().Data()));
-  auto* panels = new TPad("d5_median_panels", "", 0., 0.055, 1., 0.88);
+  auto* panels = new TPad("d5_peak_panels", "", 0., 0.055, 1., 0.88);
   panels->Draw();
   panels->Divide(2, 2, 0.008, 0.008);
   TGraph* legend_graphs[2] = {nullptr, nullptr};
@@ -227,17 +247,17 @@ draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
     Int_t valid[2] = {0, 0}, outside[2] = {0, 0};
     for (Int_t k = 0; k < 2; ++k)
       for (Int_t p = 0; p < 8; ++p) {
-        const Median& value = medians[d][k][p];
+        const Core& value = peaks[d][k][p];
         if (!value.valid) continue;
         ++valid[k];
-        if (std::abs(value.um) > tolerance + 1.e-9) ++outside[k];
-        extent = std::max(extent, 1.25 * std::abs(value.um));
+        if (std::abs((1000. * value.mean)) > tolerance + 1.e-9) ++outside[k];
+        extent = std::max(extent, 1.25 * std::abs((1000. * value.mean)));
       }
-    auto* frame = new TH1D(Form("d5_median_axis_%zu", d), "", 8, -0.5, 7.5);
+    auto* frame = new TH1D(Form("d5_peak_axis_%zu", d), "", 8, -0.5, 7.5);
     frame->SetDirectory(nullptr);
     frame->SetMinimum(-extent);
     frame->SetMaximum(extent);
-    frame->SetTitle(";Plane;Median residual [#mum]");
+    frame->SetTitle(";Plane;Gaussian peak center [#mum]");
     for (Int_t p = 0; p < 8; ++p) frame->GetXaxis()->SetBinLabel(p + 1, kPlanes[p]);
     frame->GetXaxis()->SetLabelSize(0.055);
     frame->GetXaxis()->SetTitleSize(0.05);
@@ -261,15 +281,12 @@ draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
       legend_limit = line;
     }
     for (Int_t k = 0; k < 2; ++k) {
-      auto* graph = new TGraph;
-      graph->SetName(Form("d5_median_%zu_%d", d, k));
+      auto* graph = peak_graph(peaks[d][k], 1000., k == 0 ? -0.08 : 0.08);
+      graph->SetName(Form("d5_peak_%zu_%d", d, k));
       graph->SetMarkerStyle(k == 0 ? 20 : 25);
       graph->SetMarkerSize(1.1);
       graph->SetMarkerColor(k == 0 ? kBlue + 1 : kOrange + 7);
       graph->SetLineColor(k == 0 ? kBlue + 1 : kOrange + 7);
-      for (Int_t p = 0; p < 8; ++p)
-        if (medians[d][k][p].valid)
-          graph->SetPoint(graph->GetN(), p + (k == 0 ? -0.08 : 0.08), medians[d][k][p].um);
       if (graph->GetN()) graph->Draw("P SAME");
       if (d == 0) legend_graphs[k] = graph;
     }
@@ -284,9 +301,9 @@ draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
                                   outside[0], valid[0], outside[1], valid[1]));
     info.SetTextColor(kGray + 2);
     if (valid[0] != 8)
-      info.DrawLatex(0.14, 0.82, "D5 fit unavailable: " + unavailable_planes(medians[d][0]));
+      info.DrawLatex(0.14, 0.82, "D5 fit unavailable: " + unavailable_planes(peaks[d][0]));
     if (valid[1] != 8)
-      info.DrawLatex(0.14, 0.78, "Exclusive unavailable: " + unavailable_planes(medians[d][1]));
+      info.DrawLatex(0.14, 0.78, "Exclusive unavailable: " + unavailable_planes(peaks[d][1]));
   }
   canvas->cd();
   auto* legend = new TLegend(0.12, 0.895, 0.92, 0.94);
@@ -296,15 +313,15 @@ draw_median_overview(TCanvas* canvas, TFile* d5, Int_t run, const TString& pdf)
   legend->SetTextSize(0.018);
   legend->AddEntry(legend_graphs[0], "D5 fit (hit included)", "p");
   legend->AddEntry(legend_graphs[1], "Exclusive (hit left out)", "p");
-  legend->AddEntry(legend_limit, "Median QA reference #pm5 #mum", "l");
+  legend->AddEntry(legend_limit, "Display reference #pm5 #mum", "l");
   legend->Draw();
   TLatex footer;
   footer.SetNDC();
   footer.SetTextFont(42);
   footer.SetTextSize(0.014);
   footer.DrawLatex(0.06, 0.023,
-      "Binned medians; flow counts included in the rank. Unavailable planes have no point. Existing QA pages follow.");
-  canvas->Print(pdf, "Title:D5 residual median overview");
+      "Native DC Gaussian centers; unavailable: no point. Display #pm5 #mum; D5 position correction criterion: 10 #mum.");
+  canvas->Print(pdf, "Title:D5 residual peak overview");
 }
 
 void
@@ -352,6 +369,25 @@ main(Int_t argc, char** argv)
     return 1;
   }
 
+  // Check the destination before ROOT rendering: TCanvas::Print can report
+  // successful pages even after TPDF::Open failed.
+  const std::filesystem::path output(path_pdf.Data());
+  std::error_code output_error;
+  if (output.has_parent_path())
+    std::filesystem::create_directories(output.parent_path(), output_error);
+  if (output_error) {
+    std::cerr << "cannot create PDF directory " << output.parent_path()
+              << ": " << output_error.message() << std::endl;
+    return 1;
+  }
+  {
+    std::ofstream probe(output, std::ios::binary | std::ios::trunc);
+    if (!probe) {
+      std::cerr << "cannot open PDF output " << path_pdf << std::endl;
+      return 1;
+    }
+  }
+
   gROOT->SetBatch(kTRUE);
   gStyle->SetOptStat(0);
   gStyle->SetOptTitle(1);
@@ -363,7 +399,20 @@ main(Int_t argc, char** argv)
 
   auto* c = new TCanvas("c", "c", 1600, 1130);
   c->Print(path_pdf + "[");
-  draw_median_overview(c, f_d5, run, path_pdf);
+  // Cache native residual centers before any drawing, axis restriction or rebinning.
+  for (std::size_t d = 0; d < kDets.size(); ++d)
+    for (Int_t p = 0; p < 8; ++p) {
+      c_ch[d][p] = residual_peak(dynamic_cast<TH1*>(((d < 2) ? f_bcin : f_bcout)->Get(
+          Form("%s_Track_Residual_plane%d%s", kDets[d].Data(), p, g_d5_suffix.Data()))));
+      c_d5[d][p] = residual_peak(dynamic_cast<TH1*>(get_d5(f_d5,
+          Form("D5WireResi_%s_D5Fit_plane%d", kDets[d].Data(), p))));
+      c_ex[d][p] = residual_peak(dynamic_cast<TH1*>(get_d5(f_d5,
+          Form("D5WireResi_%s_D5Excl_plane%d", kDets[d].Data(), p))));
+      std::unique_ptr<TH1> pull(get_clone(f_d5, Form("D5WireResi_%s_D5Pull_plane%d%s",
+          kDets[d].Data(), p, g_d5_suffix.Data())));
+      c_pu[d][p] = fit_pull_core(pull.get(), 2.0);
+    }
+  draw_peak_overview(c, c_d5, c_ex, run, path_pdf);
 
   // residual vs plane (2D): chamber fit, D5 fit and exclusive pull
   for (const TString& kind : { TString("chamber"), TString("D5Fit"), TString("D5Pull") }) {
@@ -389,7 +438,8 @@ main(Int_t argc, char** argv)
         title = Form("%s chamber fit (%s)", kDets[d].Data(), sel_label().Data());
       }
       if (h2) {
-        draw_vs_plane(h2, title);
+        draw_vs_plane(h2, title, kind == "chamber" ? c_ch[d] :
+                                     kind == "D5Fit" ? c_d5[d] : c_pu[d], kind == "D5Pull");
         if (kind == "D5Pull") h2->GetYaxis()->SetTitle("residual / Res");
       }
     }
@@ -407,18 +457,18 @@ main(Int_t argc, char** argv)
       gPad->SetRightMargin(0.03);
       auto* hk = get_clone(f_track, Form("%s_Track_Residual_plane%d%s", kDets[d].Data(), p, g_d5_suffix.Data()));
       if (!hk) continue;
-      c_ch[d][p] = fit_core(hk, 0.1);
       hk->Rebin(2);
       hk->SetTitle(Form("%s-%s (chamber fit, %s);residual [mm];count", kDets[d].Data(), kPlanes[p].Data(),
                         sel_label().Data()));
       hk->GetXaxis()->SetRangeUser(-kRange, kRange);
+      hk->GetYaxis()->SetTitleOffset(0.8);
       hk->SetLineColor(kBlack);
       hk->SetFillColorAlpha(kGray, 0.5);
       hk->Draw("hist");
       TLatex t;
       t.SetNDC();
       t.SetTextSize(0.05);
-      t.DrawLatex(0.15, 0.84, Form("core %+.3f / #sigma %.3f", c_ch[d][p].mean, c_ch[d][p].sigma));
+      t.DrawLatex(0.15, 0.84, peak_label(c_ch[d][p], "peak"));
     }
     c->cd();
     c->Print(path_pdf, Form("Title:%s chamber fit", kDets[d].Data()));
@@ -435,33 +485,30 @@ main(Int_t argc, char** argv)
       if (!src) continue;
       auto* hd = dynamic_cast<TH1*>(src->Clone(Form("%s_qa", src->GetName())));
       hd->SetDirectory(nullptr);
-      c_d5[d][p] = fit_core(hd, 0.3);
       hd->SetTitle(Form("%s-%s (D5 fit, %s);residual [mm];count", kDets[d].Data(), kPlanes[p].Data(),
                         sel_label().Data()));
       hd->GetXaxis()->SetRangeUser(-2.0, 2.0);
+      hd->GetYaxis()->SetTitleOffset(0.8);
       hd->SetLineColor(kBlue + 1);
       hd->SetFillColorAlpha(kAzure - 9, 0.5);
       TH1* he = nullptr;
       if (auto* e = dynamic_cast<TH1*>(get_d5(f_d5, Form("D5WireResi_%s_D5Excl_plane%d", kDets[d].Data(), p)))) {
         he = dynamic_cast<TH1*>(e->Clone(Form("%s_qa", e->GetName())));
         he->SetDirectory(nullptr);
-        c_ex[d][p] = fit_core(he, 0.3);
         he->SetLineColor(kRed + 1);
         he->SetLineWidth(2);
         hd->SetMaximum(1.15 * std::max(hd->GetMaximum(), he->GetMaximum()));
       }
-      if (auto* u = dynamic_cast<TH1*>(get_d5(f_d5, Form("D5WireResi_%s_D5Pull_plane%d", kDets[d].Data(), p))))
-        c_pu[d][p] = fit_core(u, 2.0);
       hd->Draw("hist");
       if (he) he->Draw("hist same");
       TLatex t;
       t.SetNDC();
       t.SetTextSize(0.05);
-      t.DrawLatex(0.15, 0.84, Form("fit %+.3f / #sigma %.3f", c_d5[d][p].mean, c_d5[d][p].sigma));
+      t.DrawLatex(0.15, 0.84, peak_label(c_d5[d][p], "fit peak"));
       if (he) {
         t.SetTextColor(kRed + 1);
-        t.DrawLatex(0.15, 0.78, Form("excl %+.3f / #sigma %.3f", c_ex[d][p].mean, c_ex[d][p].sigma));
-        t.DrawLatex(0.15, 0.72, Form("pull %+.2f / #sigma %.2f", c_pu[d][p].mean, c_pu[d][p].sigma));
+        t.DrawLatex(0.15, 0.78, peak_label(c_ex[d][p], "excl peak"));
+        t.DrawLatex(0.15, 0.72, peak_label(c_pu[d][p], "pull core"));
       }
       if (p == 0) {
         auto* leg = new TLegend(0.62, 0.74, 0.97, 0.88);
@@ -492,7 +539,7 @@ main(Int_t argc, char** argv)
         if (!h2 || h2->GetEntries() <= 0) continue;
         auto* pr = h2->ProfileX(Form("pr_%s_%d_%s", kDets[d].Data(), p, st.Data()));
         pr->SetDirectory(nullptr);
-        pr->SetTitle(Form("%s D5 fit residual vs %s (%s);%s [mm];<residual> [mm]", kDets[d].Data(),
+        pr->SetTitle(Form("%s D5 fit residual vs %s (%s);%s [mm];mean residual [mm]", kDets[d].Data(),
                           st == "sperp" ? "s_{perp}" : "s_{para}", sel_label().Data(),
                           st == "sperp" ? "s_{perp} (along the wire)" : "s_{para} (across the wire)"));
         pr->SetMinimum(-0.3);
@@ -509,6 +556,10 @@ main(Int_t argc, char** argv)
         }
       }
       if (leg) leg->Draw();
+      TLatex diagnostic;
+      diagnostic.SetNDC();
+      diagnostic.SetTextSize(0.028);
+      diagnostic.DrawLatex(0.14, 0.92, "mean (diagnostic; not Gaussian center)");
     }
     c->cd();
     c->Print(path_pdf, Form("Title:D5 fit residual vs %s", st.Data()));
@@ -595,7 +646,7 @@ main(Int_t argc, char** argv)
     gStyle->SetOptStat(0);
   }
 
-  // summary of the core means
+  // Summary uses the same cached residual peak centers (pull: dedicated core).
   c->Clear();
   c->cd();
   TLatex t;
@@ -603,27 +654,34 @@ main(Int_t argc, char** argv)
   t.SetTextFont(82);
   t.SetTextSize(0.016);
   Double_t y = 0.95;
-  t.DrawLatex(0.03, y, Form("run %05d  per-plane residual core mean / sigma [mm]", run));
+  t.DrawLatex(0.03, y, Form("run %05d  per-plane residual Gaussian peak / sigma [mm] (pull: dedicated core)", run));
   y -= 0.03;
   t.DrawLatex(0.03, y, Form("chamber fit (%s): %s, %s", sel_label().Data(), gSystem->BaseName(path_bcin),
                             gSystem->BaseName(path_bcout)));
   y -= 0.025;
   t.DrawLatex(0.03, y, Form("D5 fit (%s): %s", sel_label().Data(), gSystem->BaseName(path_d5)));
   y -= 0.035;
-  t.DrawLatex(0.03, y, "plane          chamber mean/sig   D5fit mean/sig   excl mean/sig    pull mean/sig");
+  t.DrawLatex(0.03, y, "plane          chamber peak/sig   D5fit peak/sig   excl peak/sig    pull core/sig");
   y -= 0.022;
   for (std::size_t d = 0; d < kDets.size(); ++d) {
     for (Int_t p = 0; p < 8; ++p) {
-      t.DrawLatex(0.03, y, Form("%-5s-%-4s    %+.3f %.3f       %+.3f %.3f    %+.3f %.3f    %+.2f %.2f",
-                                kDets[d].Data(), kPlanes[p].Data(), c_ch[d][p].mean, c_ch[d][p].sigma,
-                                c_d5[d][p].mean, c_d5[d][p].sigma,
-                                c_ex[d][p].mean, c_ex[d][p].sigma, c_pu[d][p].mean, c_pu[d][p].sigma));
+      t.DrawLatex(0.03, y, Form("%-5s-%-4s    %-15s   %-15s  %-15s  %s",
+                                kDets[d].Data(), kPlanes[p].Data(), peak_summary(c_ch[d][p]).Data(),
+                                peak_summary(c_d5[d][p]).Data(), peak_summary(c_ex[d][p]).Data(),
+                                peak_summary(c_pu[d][p], 2).Data()));
       y -= 0.0255;
     }
   }
   c->Print(path_pdf, "Title:summary");
   c->Print(path_pdf + "]");
 
+  std::ifstream rendered(output, std::ios::binary);
+  char header[5] = {};
+  rendered.read(header, sizeof(header));
+  if (rendered.gcount() != sizeof(header) || std::string(header, sizeof(header)) != "%PDF-") {
+    std::cerr << "PDF output missing, empty or invalid: " << path_pdf << std::endl;
+    return 1;
+  }
   std::cout << "wrote " << path_pdf << std::endl;
   return 0;
 }

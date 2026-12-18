@@ -50,7 +50,7 @@ def read_medians(root_path, *, run, blc, particle):
     if blc not in (1, 2) or particle not in ("Pi", "K"):
         raise ValueError("BLC1/BLC2 and Pi/K are required")
     records = []
-    with uproot.open(root_path) as source:
+    with uproot.open(root_path, handler=uproot.source.file.MemmapSource) as source:
         tree = source["bcin" if blc == 1 else "bcout"]
         if tree.num_entries:
             actual = tree["run_number"].array(entry_stop=1, library="np")
@@ -73,6 +73,93 @@ def read_medians(root_path, *, run, blc, particle):
                                       if median is None else None,
                 })
     return records
+
+
+#_____________________________________________________________________________
+def read_gaussian_centers(fit_root_path, input_root_path, *, run, blc, particle, expected_input_token):
+    """Read the just-produced native BLC residual Gaussian centers for this exact input.
+
+    The caller invokes this immediately after BLC_residual on input_root_path.
+    Do not substitute histogram medians or refit another ROOT when the native
+    fit result is missing, stale, malformed, or has an invalid fit status.
+    """
+    import numpy as np
+    import uproot
+    from . import fit_validity, input_check, qa_session
+
+    fit_path, input_path = Path(fit_root_path), Path(input_root_path)
+    if blc not in (1, 2) or particle not in ("Pi", "K"):
+        raise ValueError("BLC1/BLC2 and Pi/K are required")
+    expected_name = f"run{int(run):05d}_BLC{int(blc)}_residual_{particle}.root"
+    if (fit_path.name != expected_name or fit_path.parent.name != f"run{int(run):05d}"):
+        raise ValueError("native residual fit path run/particle/chamber does not match request")
+    if not fit_path.is_file() or not input_path.is_file():
+        raise ValueError("native Gaussian fit or bound residual input is missing")
+    before_token = qa_session.input_token(input_path)
+    if before_token != expected_input_token:
+        raise ValueError("residual input changed after native fit started")
+    if fit_path.stat().st_mtime_ns <= input_path.stat().st_mtime_ns:
+        raise ValueError("native Gaussian fit is not newer than its residual input")
+    input_check.require_run_chamber_identity(
+        input_path, int(run), "BcIn" if blc == 1 else "BcOut",
+    )
+    with uproot.open(fit_path, handler=uproot.source.file.MemmapSource) as source:
+        if "tree" not in source:
+            raise ValueError("native residual fit tree is missing")
+        tree = source["tree"]
+        required = ("residual_p0_val", "residual_p0_err", "residual_p1_val", "residual_fit_status")
+        if any(name not in tree for name in required) or tree.num_entries != 8:
+            raise ValueError("native residual fit branches or eight plane rows are missing")
+        means = np.stack(tree["residual_p0_val"].array(library="np").tolist()).astype(float)
+        errors = np.stack(tree["residual_p0_err"].array(library="np").tolist()).astype(float)
+        widths = np.stack(tree["residual_p1_val"].array(library="np").tolist()).astype(float)
+        statuses = np.stack(tree["residual_fit_status"].array(library="np").tolist())
+    if means.shape != (8, 2) or errors.shape != (8, 2) or widths.shape != (8, 2) or statuses.shape != (8, 2):
+        raise ValueError("native residual fit does not contain all 16 plane-side results")
+    if (not np.isfinite(means).all() or not np.isfinite(errors).all()
+            or not np.isfinite(widths).all() or (errors < 0).any() or (widths <= 0).any()):
+        raise ValueError("native residual Gaussian center, center error, or width is invalid")
+    if not all(fit_validity.root_fit_status_ok(int(value)) for value in statuses.flat):
+        raise ValueError("native residual Gaussian fit status is invalid")
+
+    records = []
+    with uproot.open(input_path, handler=uproot.source.file.MemmapSource) as source:
+        for side_index, side in enumerate(("a", "b")):
+            for plane, name in enumerate(PLANE_NAMES):
+                hist_name = f"BLC{blc}{side}_Track_Residual_plane{plane}_{particle}"
+                if hist_name not in source:
+                    raise ValueError(f"bound residual histogram is missing: {hist_name}")
+                edges = np.asarray(source[hist_name].axis().edges(), dtype=float)
+                center, error = float(means[plane, side_index]), float(errors[plane, side_index])
+                width = float(widths[plane, side_index])
+                if (edges.ndim != 1 or len(edges) < 2 or not np.isfinite(edges).all()
+                        or not edges[0] <= center <= edges[-1]
+                        or width > edges[-1] - edges[0]):
+                    raise ValueError(f"native residual Gaussian result is outside input bounds: {hist_name}")
+                records.append({
+                    "detector": f"BLC{blc}{side}", "side": side, "plane": plane, "name": name,
+                    "gaussian_center_um": center * 1000.0,
+                    "gaussian_center_error_um": error * 1000.0,
+                    "gaussian_sigma_um": width * 1000.0,
+                    "fit_status": int(statuses[plane, side_index]),
+                    "input_histogram": hist_name,
+                })
+    if qa_session.input_token(input_path) != expected_input_token:
+        raise ValueError("residual input changed while native fit values were being read")
+    reference = means[0, 0]
+    relative = [-(float(means[p, s]) - reference) * 1000.0
+                for p in range(8) for s in range(2)]
+    return {
+        "records": records,
+        "fit_root": str(fit_path),
+        "fit_root_sha256": qa_session.file_sha256(fit_path, n=64),
+        "input_root": str(input_path),
+        "input_token": expected_input_token,
+        "reference": "BLC%da/U1 native Gaussian center" % blc,
+        "relative_corrections_um": relative,
+        "max_abs_relative_correction_um": max(abs(value) for value in relative),
+        "fit_definition": "ana_helper::residual_fit; two Gaussian fits, +/-1.3 RMS then +/-1.3 fitted sigma",
+    }
 
 
 #_____________________________________________________________________________
@@ -107,55 +194,57 @@ def median_block_reason(records, *, blc):
 
 
 #_____________________________________________________________________________
-def draw_summary(records, output_pdf, *, run, blc, particle):
+def draw_summary(gaussian, medians, output_pdf, *, run, blc, particle):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    finite = [abs(row["median_um"]) for row in records if row["median_um"] is not None]
-    extent = max(1.5 * MEDIAN_TOLERANCE_UM, 1.35 * max(finite, default=0.0))
+    finite = [abs(row["gaussian_center_um"]) for row in gaussian["records"]]
+    extent = max(7.5, 1.25 * max(finite, default=0.0))
     fig, axes = plt.subplots(2, 1, figsize=(12.5, 10), sharey=True)
     for side, ax in zip(("a", "b"), axes):
-        rows = [row for row in records if row["detector"] == f"BLC{blc}{side}"]
-        ax.axhspan(-MEDIAN_TOLERANCE_UM, MEDIAN_TOLERANCE_UM,
-                   color="#59a14f", alpha=0.12, label="Median QA reference: +/-5 um")
-        ax.axhline(0, color="#333333", linewidth=1.0, label="Zero")
+        rows = [row for row in gaussian["records"] if row["side"] == side]
+        ax.axhline(0, color="#333333", linewidth=1.0, label="Absolute zero")
         for limit in (-MEDIAN_TOLERANCE_UM, MEDIAN_TOLERANCE_UM):
-            ax.axhline(limit, color="#c44e52", linestyle="--", linewidth=1.1)
-        valid = [row for row in rows if row["median_um"] is not None]
-        outside = [row for row in valid if outside_tolerance(row["median_um"])]
-        ax.scatter([r["plane"] for r in valid], [r["median_um"] for r in valid],
-                   color="#3274a1", s=55, zorder=4, label="Median")
-        ax.scatter([r["plane"] for r in outside], [r["median_um"] for r in outside],
-                   color="#c44e52", s=60, zorder=5, label="Outside QA reference")
+            ax.axhline(limit, color="#777777", linestyle=":", linewidth=1.0)
+        ax.errorbar([row["plane"] for row in rows],
+                    [row["gaussian_center_um"] for row in rows],
+                    yerr=[row["gaussian_center_error_um"] for row in rows],
+                    fmt="o", color="#3274a1", capsize=2, label="Native Gaussian peak center")
         for row in rows:
-            value = row["median_um"]
-            if value is None:
-                ax.text(row["plane"], -0.88 * extent, row["invalid_reason"],
-                        color="#777777", ha="center", fontsize=9, rotation=20)
-            else:
-                ax.annotate(f"{value:+.2f}", (row["plane"], value),
-                            textcoords="offset points", xytext=(0, 9 if value >= 0 else -15),
-                            ha="center", fontsize=10)
+            ax.annotate(f"{row['gaussian_center_um']:+.2f}",
+                        (row["plane"], row["gaussian_center_um"]),
+                        textcoords="offset points", xytext=(0, 8 if row["gaussian_center_um"] >= 0 else -13),
+                        ha="center", fontsize=9)
         ax.set_xticks(range(8), PLANE_NAMES)
         ax.set_xlim(-0.5, 7.5)
         ax.set_ylim(-extent, extent)
-        ax.set_ylabel("Median residual [um]")
+        ax.set_ylabel("Absolute Gaussian center [µm]")
         ax.set_xlabel("Plane")
         ax.grid(axis="y", alpha=0.2)
-        ax.set_title(f"BLC{blc}{side}: outside QA reference {len(outside)}/{len(valid)}"
-                     + (f"; unavailable {8-len(valid)}" if len(valid) != 8 else ""),
-                     loc="left", fontsize=13)
-    fig.suptitle(f"run{run:05d}  BLC{blc} residual median overview ({particle})",
-                 y=0.985, fontsize=18)
+        ax.set_title(f"BLC{blc}{side}", loc="left", fontsize=13)
+
+    reason = median_block_reason(medians, blc=blc)
+    outside = [row for row in medians
+               if row["median_um"] is not None and outside_tolerance(row["median_um"])]
+    median_status = "within limits" if not reason else "review required"
+    median_unavailable = sum(1 for row in medians if row["median_um"] is None)
+    fig.suptitle(f"run{run:05d}  BLC{blc} residual Gaussian centers ({particle})",
+                 y=0.965, fontsize=17)
     handles, labels = axes[0].get_legend_handles_labels()
+    handles.append(plt.Line2D([], [], color="#777777", linestyle=":"))
+    labels.append("Display reference ±5 µm (absolute peak position)")
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.95),
-               ncol=4, frameon=False, fontsize=10)
-    fig.text(0.05, 0.025,
-             "Binned histogram medians; flow counts included in the rank. "
-             "Dashed lines: median QA reference +/-5 um. Existing residual pages follow.",
-             fontsize=9)
-    fig.tight_layout(rect=(0.02, 0.045, 0.99, 0.89))
+               ncol=3, frameon=False, fontsize=9)
+    fig.text(0.05, 0.047,
+             f"Relative convergence: max correction {gaussian['max_abs_relative_correction_um']:.3f} µm "
+             f"from {gaussian['reference']} (DC ±5 µm criterion).",
+             fontsize=8.5, wrap=True)
+    fig.text(0.05, 0.019,
+             f"Median safety guard: separate and unchanged; {median_status}, "
+             f"{len(outside)}/16 outside, {median_unavailable}/16 unavailable.",
+             fontsize=8.5, wrap=True)
+    fig.tight_layout(rect=(0.02, 0.075, 0.99, 0.88))
     fig.savefig(output_pdf)
     plt.close(fig)
 
@@ -173,25 +262,32 @@ def page_count(path):
 
 
 #_____________________________________________________________________________
-def prepend_summary(root_path, source_pdf, *, run, blc, particle, output_pdf=None):
-    """Prepend one overview to a fresh native book; preserve all existing pages."""
+def prepend_summary(root_path, fit_root_path, source_pdf, *, run, blc, particle,
+                    expected_input_token, output_pdf=None):
+    """Prepend a Gaussian-center page and a separate median-guard reference to a fresh DC book."""
     source_pdf = Path(source_pdf)
     output_pdf = Path(output_pdf) if output_pdf is not None else source_pdf
     exe = shutil.which("pdfunite")
     if not exe:
         raise RuntimeError("pdfunite not available")
     old_pages = page_count(source_pdf)
-    records = read_medians(root_path, run=run, blc=blc, particle=particle)
+    gaussian = read_gaussian_centers(
+        fit_root_path, root_path, run=run, blc=blc, particle=particle,
+        expected_input_token=expected_input_token,
+    )
+    medians = read_medians(root_path, run=run, blc=blc, particle=particle)
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".dc-median-", dir=output_pdf.parent) as directory:
+    with tempfile.TemporaryDirectory(prefix=".dc-residual-qa-", dir=output_pdf.parent) as directory:
         directory = Path(directory)
         overview = directory / "overview.pdf"
         combined = directory / "combined.pdf"
-        draw_summary(records, overview, run=run, blc=blc, particle=particle)
+        draw_summary(gaussian, medians, overview, run=run, blc=blc, particle=particle)
         result = subprocess.run([exe, str(overview), str(source_pdf), str(combined)],
                                 capture_output=True, text=True, timeout=120)
         if result.returncode or page_count(combined) != old_pages + 1:
-            raise RuntimeError("residual median PDF prepend failed")
+            raise RuntimeError("residual Gaussian QA prepend failed")
         os.replace(combined, output_pdf)
-    return {"records": records, "median_tolerance_um": MEDIAN_TOLERANCE_UM,
+    return {"gaussian": gaussian, "medians": medians,
+            "median_guard_reason": median_block_reason(medians, blc=blc),
+            "median_tolerance_um": MEDIAN_TOLERANCE_UM,
             "pages_before": old_pages, "pages_after": old_pages + 1}

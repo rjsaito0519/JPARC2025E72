@@ -40,6 +40,11 @@ def chamber_flag(args):
     return "--bcin" if args.bcin else "--bcout"
 
 
+def residual_fit_root(run, blc, suffix):
+    return (config.OUTPUT_DIR / "root" / f"run{int(run):05d}"
+            / f"run{int(run):05d}_BLC{int(blc)}_residual_{suffix}.root")
+
+
 #_____________________________________________________________________________
 def _dc_session(run, suffix, args, mode, input_path):
     session = qa_session.begin(
@@ -121,6 +126,9 @@ def fit_and_update(run, suffix, args, exe_name, ptype, mode):
     except ValueError as error:
         runner.fail(f"BLC input identity check failed before fit: {error}")
     session = _dc_session(run, suffix, args, mode, root)
+    fit_root = (residual_fit_root(run, 1 if args.bcin else 2, suffix)
+                if mode == "resi" else None)
+    fit_mtime_before = fit_root.stat().st_mtime_ns if fit_root is not None and fit_root.is_file() else None
     runner.step(f"run{run:05d}: {exe_name} ({chamber(args)})")
     try:
         command = f"{exe} {root} {suffix}"
@@ -148,17 +156,25 @@ def fit_and_update(run, suffix, args, exe_name, ptype, mode):
                 previous = (session.get("before") or {}).get(pdf.name)
                 if previous is not None and qa_session.file_sha256(pdf) == previous:
                     raise RuntimeError("native residual PDF was not regenerated")
+                if not fit_root.is_file() or (fit_mtime_before is not None
+                                               and fit_root.stat().st_mtime_ns <= fit_mtime_before):
+                    raise RuntimeError("native residual fit ROOT was not refreshed by this fit call")
                 summary = dc_residual_summary.prepend_summary(
-                    root, pdf, run=run, blc=1 if args.bcin else 2, particle=suffix,
+                    root, fit_root, pdf, run=run, blc=1 if args.bcin else 2, particle=suffix,
+                    expected_input_token=session["input_token"],
                 )
                 session.setdefault("meta", {})["residual_median_tolerance_um"] = (
                     summary["median_tolerance_um"]
                 )
+                session.setdefault("meta", {})["residual_gaussian_fit"] = summary["gaussian"]
+                session.setdefault("meta", {})["residual_median_guard_reason"] = (
+                    summary["median_guard_reason"]
+                )
             except (OSError, RuntimeError, ValueError, KeyError, ImportError, TimeoutExpired) as error:
                 calib_anomaly.remember_check_reason(
-                    run, f"qa_delivery_failed: residual median overview: {error}",
+                    run, f"qa_delivery_failed: residual Gaussian overview: {error}",
                 )
-                runner.warn(f"residual median overview failed: {error}")
+                runner.warn(f"residual Gaussian overview failed: {error}")
                 raise SystemExit(runner.EXIT_CHECK)
         rc = runner.update_param(run, suffix, ptype, chamber_flag(args), debug=args.debug)
     except SystemExit as error:
