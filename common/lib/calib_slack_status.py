@@ -474,44 +474,78 @@ def refresh_review_colors(run, *, owner_check=None):
         with locked_path(path):
             state = read_object(path)
             hold = state.get("hold") or {}
-            if state.get("status") != "held" or hold.get("decision") is not None:
+            if (state.get("status") != "held" or hold.get("decision") is not None
+                    or state.get("stop_requested")):
                 continue
             source, hold_id = hold.get("source"), hold.get("id")
             if not hold_id or source not in ("step_gate", "exit_check"):
                 continue
+            parent, dispatch_states = _dispatch_states(run)
+            if (parent.get("stop_requested")
+                    or (parent.get("hold") or {}).get("decision") == "stop"):
+                continue
+            lane = str(hold.get("lane") or
+                       (path.parent.name if path.parent.parent.name == "lanes" else ""))
+            step, index = hold.get("step"), hold.get("index")
+            if not isinstance(step, str) or not step or type(index) is not int:
+                continue
+            key_base = f"{source}:{index}:{step}"
+            if source == "step_gate" and lane:
+                key_base += f":{lane}"
+            canonical_key = f"{key_base}:{hold_id}"
             notes = slack_notify.load_state(run).get("failures") or {}
-            keys = [key for key in notes if key.endswith(":" + str(hold_id))]
+            keys = [key for key in notes if isinstance(key, str)
+                    and key.startswith(source + ":") and key.endswith(":" + str(hold_id))
+                    and _action_status(run, key, parent, dispatch_states) is None]
+            if not keys:
+                keys = [canonical_key]
             if "phc_range_proposal:" in str(hold.get("reason") or ""):
                 from . import phc_range_gate
                 keys = [phc_range_gate.ask_slack_key(run)]
             for key in keys:
                 note = notes.get(key) or {}
-                if not note.get("ts"):
+                if _action_status(run, key, parent, dispatch_states) is not None:
                     continue
                 if key.startswith("phc_range_ask"):
+                    # Its dedicated proposal workflow owns creation of Custom/Go.
+                    if not note.get("ts"):
+                        continue
                     proposal = phc_range_gate.read_proposal(run) or {}
                     blocks = phc_range_gate.phc_range_action_blocks(run, proposal.get("proposals") or [])
                 elif source == "step_gate":
-                    lane = str(hold.get("lane") or
-                               (path.parent.name if path.parent.parent.name == "lanes" else ""))
                     blocks = calib_approval.step_gate_action_blocks(
                         run, hold["step"], hold["index"], str(hold_id),
                         opts=state.get("opts"), lane=lane,
                     )
-                    blocks[0]["text"]["text"] = note.get("text") or blocks[0]["text"]["text"]
+                    if note.get("ts"):
+                        blocks[0]["text"]["text"] = note.get("text") or blocks[0]["text"]["text"]
                 else:
                     blocks = calib_approval.exit_check_action_blocks(
                         run, hold["step"], hold["index"], str(hold_id),
-                        lane=str(hold.get("lane") or ""), reason=str(hold.get("reason") or ""),
+                        lane=lane, reason=str(hold.get("reason") or ""),
                     )
                 # Color migration alone does not capture newly added links or changed actions.
                 # Compare the rendered content and leave unchanged posts alone.
-                if (note.get("color_layout") == 2
+                if (note.get("ts") and note.get("color_layout") == 2
                         and note.get("blocks_sha") == slack_notify._blocks_signature(blocks)):
                     continue
                 if owner_check is not None:
                     owner_check()
-                ok, message = slack_notify.update_failure_message(run, key, note["text"], blocks=blocks)
+                # Recheck after owner validation/rendering: a decision or global stop
+                # must never regain controls from an earlier refresh snapshot.
+                current_parent, current_states = _dispatch_states(run)
+                if (_state_signature(current_parent) != _state_signature(parent)
+                        or _state_signature(read_object(path)) != _state_signature(state)
+                        or _action_status(run, key, current_parent, current_states) is not None):
+                    continue
+                if note.get("ts"):
+                    ok, message = slack_notify.update_failure_message(
+                        run, key, note.get("text") or blocks[0]["text"]["text"], blocks=blocks,
+                    )
+                else:
+                    ok, message = slack_notify.try_notify_failure(
+                        run, key, blocks[0]["text"]["text"], blocks=blocks,
+                    )
                 if not ok:
                     print(f"[Warning] Slack review color run{run:05d}: {message}", flush=True)
 
@@ -690,7 +724,7 @@ def _action_status(run, key, parent, states):
         except (IndexError, ValueError):
             return "状態を照合できず無効"
         lane = ""
-        if expected_source == "step_gate" and len(parts) >= 5 and parts[3] in LANES:
+        if len(parts) >= 5 and parts[3] in LANES:
             lane = parts[3]
             hold_id = parts[4]
         else:

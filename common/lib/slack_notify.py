@@ -1012,7 +1012,8 @@ def notify_failure(
             prev = failures.get(key)
             if isinstance(prev, dict) and prev.get("text") == text:
                 requested_signature = _blocks_signature(blocks)
-                if blocks is None or prev.get("blocks_sha") == requested_signature:
+                if (isinstance(prev.get("ts"), str) and prev["ts"]
+                        and (blocks is None or prev.get("blocks_sha") == requested_signature)):
                     return True, f"dedup: {key}", False
 
                 previous_ts = prev.get("ts")

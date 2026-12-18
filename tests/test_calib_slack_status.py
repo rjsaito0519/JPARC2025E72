@@ -34,6 +34,99 @@ class ParentStatusTests(unittest.TestCase):
     def thread(self, **fields):
         write_json(slack_notify.state_path(2977), {'thread_ts': '100.001', 'channel_id': 'C1', 'posts': {}, **fields})
 
+    def test_missing_current_gate_notice_posts_canonical_controls_once(self):
+        for source in ("step_gate", "exit_check"):
+            for receipt in ("missing", "no_ts", "empty_ts"):
+                with self.subTest(source=source, receipt=receipt):
+                    hold = {"id": "current", "source": source, "step": "dc_ch_resi",
+                            "index": 2, "decision": None, "lane": "bcin", "reason": "QA ready"}
+                    self.lane("bcin", status="held", step="dc_ch_resi", index=2,
+                              opts={"bcin": True}, hold=hold)
+                    key = f"{source}:2:dc_ch_resi"
+                    if source == "step_gate":
+                        key += ":bcin"
+                    key += ":current"
+                    builder = (status.calib_approval.step_gate_action_blocks if source == "step_gate"
+                               else status.calib_approval.exit_check_action_blocks)
+                    kwargs = {"opts": {"bcin": True}} if source == "step_gate" else {"reason": "QA ready"}
+                    blocks = builder(2977, "dc_ch_resi", 2, "current", lane="bcin", **kwargs)
+                    text = blocks[0]["text"]["text"]
+                    failures = {"step_gate:0:dc_t0:bcin:old": {"text": "old gate", "ts": "100.0"}}
+                    if receipt != "missing":
+                        failures[key] = slack_notify._failure_note(
+                            text, None if receipt == "no_ts" else "", blocks)
+                    self.thread(failures=failures)
+                    path = self.directory / "lanes/bcin/calib_dispatch_state.json"
+                    before = path.read_bytes()
+                    with mock.patch.object(slack_notify, "_api",
+                                           return_value=(True, {"ts": "101.2"}, "ok")) as api:
+                        status.refresh_review_colors(2977)
+                        status.refresh_review_colors(2977)
+                    api.assert_called_once()
+                    self.assertEqual(api.call_args.args[0], "chat.postMessage")
+                    payload = api.call_args.args[2]
+                    self.assertEqual(payload["text"], text)
+                    self.assertIn("2977:current", json.dumps(payload))
+                    self.assertNotIn("2977:old", json.dumps(payload))
+                    self.assertEqual(slack_notify.load_state(2977)["failures"][key]["ts"], "101.2")
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_missing_gate_notice_retries_failed_post_without_redecoding(self):
+        hold = {"id": "current", "source": "step_gate", "step": "dc_ch_resi",
+                "index": 2, "decision": None, "lane": "bcin"}
+        self.lane("bcin", status="held", step="dc_ch_resi", index=2,
+                  opts={"bcin": True}, hold=hold)
+        self.thread()
+        key = "step_gate:2:dc_ch_resi:bcin:current"
+        with mock.patch.object(slack_notify, "_api", side_effect=[
+                (False, {}, "temporary"), (True, {"ts": "101.2"}, "ok")]) as api:
+            status.refresh_review_colors(2977)
+            self.assertNotIn(key, slack_notify.load_state(2977).get("failures", {}))
+            status.refresh_review_colors(2977)
+            status.refresh_review_colors(2977)
+        self.assertEqual(api.call_count, 2)
+        self.assertTrue(all(call.args[0] == "chat.postMessage" for call in api.call_args_list))
+
+    def test_missing_notice_never_revives_decided_or_stopped_gate(self):
+        for decision, parent in [
+                ("stop", {}), ("continue", {}), ("refit", {}),
+                (None, {"stop_requested": True}),
+                (None, {"hold": {"decision": "stop"}})]:
+            with self.subTest(decision=decision, parent=parent):
+                self.lane("bcin", status="held", step="dc_ch_resi", index=2,
+                          hold={"id": "current", "source": "step_gate", "step": "dc_ch_resi",
+                                "index": 2, "decision": decision, "lane": "bcin"})
+                write_json(self.directory / "calib_dispatch_state.json", parent)
+                self.thread()
+                with mock.patch.object(slack_notify, "_api") as api:
+                    status.refresh_review_colors(2977)
+                api.assert_not_called()
+
+    def test_gate_changed_during_refresh_does_not_publish_old_controls(self):
+        for mutation in ("replace", "decide", "parent_stop", "lane_stop"):
+            with self.subTest(mutation=mutation):
+                path = self.directory / "lanes/bcin/calib_dispatch_state.json"
+                write_json(self.directory / "calib_dispatch_state.json", {})
+                hold = {"id": "current", "source": "step_gate", "step": "dc_ch_resi",
+                        "index": 2, "decision": None, "lane": "bcin"}
+                state = self.lane("bcin", status="held", step="dc_ch_resi", index=2,
+                                  opts={"bcin": True}, hold=hold)
+                self.thread()
+                def change_gate():
+                    if mutation == "parent_stop":
+                        write_json(self.directory / "calib_dispatch_state.json", {"stop_requested": True})
+                    else:
+                        if mutation == "replace":
+                            state["hold"]["id"] = "replacement"
+                        elif mutation == "decide":
+                            state["hold"]["decision"] = "continue"
+                        else:
+                            state["stop_requested"] = True
+                        write_json(path, state)
+                with mock.patch.object(slack_notify, "_api") as api:
+                    status.refresh_review_colors(2977, owner_check=change_gate)
+                api.assert_not_called()
+
     def test_automatic_completion_is_not_human_approval_or_waiting(self):
         self.lane('hodo', status='done', approval_mode='auto')
         text = status.summary_text(2977)
