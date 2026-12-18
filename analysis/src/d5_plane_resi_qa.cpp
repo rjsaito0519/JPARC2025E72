@@ -173,6 +173,19 @@ draw_vs_plane(TH2* h2, const TString& title, const Core peaks[8], Bool_t pull = 
   pr->SetMarkerColor(kBlack);
   pr->SetMarkerStyle(20);
   pr->SetMarkerSize(0.6);
+  // Keep each center visible across its plane bin, without joining different
+  // planes. The line is a display span, not a fit uncertainty or a new mean.
+  for (Int_t i = 0; i < pr->GetN(); ++i) {
+    Double_t plane, center;
+    pr->GetPoint(i, plane, center);
+    const Int_t bin = h2->GetXaxis()->FindBin(plane);
+    const Double_t margin = 0.05 * h2->GetXaxis()->GetBinWidth(bin);
+    auto* segment = new TLine(h2->GetXaxis()->GetBinLowEdge(bin) + margin, center,
+                              h2->GetXaxis()->GetBinUpEdge(bin) - margin, center);
+    segment->SetLineColor(kBlack);
+    segment->SetLineWidth(2);
+    segment->Draw("same");
+  }
   if (pr->GetN()) pr->Draw("P SAME");
   TLatex label;
   label.SetNDC();
