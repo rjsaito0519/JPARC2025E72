@@ -179,9 +179,8 @@ draw_vs_plane(TH2* h2, const TString& title, const Core peaks[8], Bool_t pull = 
     Double_t plane, center;
     pr->GetPoint(i, plane, center);
     const Int_t bin = h2->GetXaxis()->FindBin(plane);
-    const Double_t margin = 0.05 * h2->GetXaxis()->GetBinWidth(bin);
-    auto* segment = new TLine(h2->GetXaxis()->GetBinLowEdge(bin) + margin, center,
-                              h2->GetXaxis()->GetBinUpEdge(bin) - margin, center);
+    auto* segment = new TLine(h2->GetXaxis()->GetBinLowEdge(bin), center,
+                              h2->GetXaxis()->GetBinUpEdge(bin), center);
     segment->SetLineColor(kBlack);
     segment->SetLineWidth(2);
     segment->Draw("same");
@@ -300,6 +299,17 @@ draw_peak_overview(TCanvas* canvas, const Core fits[4][8], const Core exclusive[
       graph->SetMarkerSize(1.1);
       graph->SetMarkerColor(k == 0 ? kBlue + 1 : kOrange + 7);
       graph->SetLineColor(k == 0 ? kBlue + 1 : kOrange + 7);
+      // Span the whole plane bin at its cached Gaussian center. Adjacent
+      // planes remain independent; the horizontal span is not an uncertainty.
+      for (Int_t p = 0; p < 8; ++p) {
+        if (!peaks[d][k][p].valid) continue;
+        const Double_t center = 1000. * peaks[d][k][p].mean;
+        auto* segment = new TLine(frame->GetXaxis()->GetBinLowEdge(p + 1), center,
+                                  frame->GetXaxis()->GetBinUpEdge(p + 1), center);
+        segment->SetLineColor(graph->GetLineColor());
+        segment->SetLineWidth(2);
+        segment->Draw("same");
+      }
       if (graph->GetN()) graph->Draw("P SAME");
       if (d == 0) legend_graphs[k] = graph;
     }
@@ -324,8 +334,8 @@ draw_peak_overview(TCanvas* canvas, const Core fits[4][8], const Core exclusive[
   legend->SetBorderSize(0);
   legend->SetFillStyle(0);
   legend->SetTextSize(0.018);
-  legend->AddEntry(legend_graphs[0], "D5 fit (hit included)", "p");
-  legend->AddEntry(legend_graphs[1], "Exclusive (hit left out)", "p");
+  legend->AddEntry(legend_graphs[0], "D5 fit (hit included)", "lp");
+  legend->AddEntry(legend_graphs[1], "Exclusive (hit left out)", "lp");
   legend->AddEntry(legend_limit, "Display reference #pm5 #mum", "l");
   legend->Draw();
   TLatex footer;
