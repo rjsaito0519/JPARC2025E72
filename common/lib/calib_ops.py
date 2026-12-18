@@ -553,7 +553,13 @@ def run_dispatch(
         try:
             sys.path.insert(0, str(DISPATCH_SCRIPT.parent))
             import calib_dispatch as cd
-            cd.apply_d5_manual_accept(run, hold_id, subject_sha, user_id=user_id)
+            if hold_id.startswith("final_"):
+                from . import d5_final_review
+                d5_final_review.apply_final_manual_accept(
+                    run, hold_id.removeprefix("final_"), subject_sha, user_id=user_id,
+                )
+            else:
+                cd.apply_d5_manual_accept(run, hold_id, subject_sha, user_id=user_id)
         except SystemExit as exc:
             return False, f"警告付き採用は完了していません (exit={exc.code})。最新QA・入力・worker状態を確認してください"
         except (OSError, ValueError, RuntimeError) as exc:

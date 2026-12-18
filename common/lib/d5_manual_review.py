@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -337,9 +338,23 @@ def _dc(run, particle, roots, folder):
     return result
 
 
+def normalize_reason(reason):
+    """Accept only the native uncertain-position reason and its exact CHECK wrapper."""
+    _require(isinstance(reason, str), "unsupported manual exception reason")
+    wrapper = "step d5_pass EXIT_CHECK (rc=3): "
+    if reason.startswith(wrapper):
+        reason = reason[len(wrapper):]
+    number = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    measurement = rf"dy_[ab]={number}um err={number}um"
+    detail = (rf"{re.escape(REASON)} {measurement}(?:, {measurement})?"
+              rf"; (?:tolerance={number}um; )?no position update")
+    _require(re.fullmatch(detail, reason) is not None, "unsupported manual exception reason")
+    return reason
+
+
 def build(run, particle, reason):
     """Build current immutable review metadata, or raise ValueError; never adopt."""
-    _require(isinstance(reason, str) and reason.startswith(REASON), "unsupported manual exception reason")
+    reason = normalize_reason(reason)
     _require(particle in ("Pi", "K"), "particle must be Pi or K")
     run = int(run)
     tag = f"run{run:05d}"

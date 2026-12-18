@@ -286,11 +286,16 @@ def summary_text(run, *, include_review_targets=False):
             phase, label = phase_of(state)
         current_subject = None
         current_subject_sha = None
+        blocked_d5_final = False
         if phase == "awaiting":
             try:
                 current_subject = calib_approval.build_subject(run, state)
                 current_subject_sha = calib_approval.subject_sha(current_subject)
                 action = failures.get(f"awaiting_final_approval:{current_subject_sha[:8]}")
+                from . import d5_final_review_ui
+                blocked_d5_final = d5_final_review_ui.is_blocked(state, current_subject)
+                if blocked_d5_final:
+                    phase, label = "check", "⚠ 最終QA要確認"
                 if "【中止】" in str((action or {}).get("text") or ""):
                     phase = "awaiting_cancelled"
                     label = "⏸ 処理完了・承認投稿を中止（再開相談待ち）"
@@ -327,10 +332,10 @@ def summary_text(run, *, include_review_targets=False):
                 stamps.append(str(row["at"]))
         if not global_approved and lane in LANES:
             action_key = None
-            if phase == "awaiting" and current_subject_sha and current_subject is not None:
+            if (phase == "awaiting" or blocked_d5_final) and current_subject_sha and current_subject is not None:
                 try:
                     if (calib_approval.is_process_complete(state)
-                            and not calib_approval.subject_missing(current_subject)):
+                            and (blocked_d5_final or not calib_approval.subject_missing(current_subject))):
                         action_key = f"awaiting_final_approval:{current_subject_sha[:8]}"
                 except (OSError, ValueError, TypeError, KeyError):
                     action_key = None
@@ -807,7 +812,9 @@ def _refresh_current_approval_posts(run, parent, states, failures, *, owner_chec
             continue
         subject = calib_approval.build_subject(int(run), state)
         if calib_approval.subject_missing(subject):
-            continue
+            from . import d5_final_review_ui
+            if not d5_final_review_ui.is_blocked(state, subject):
+                continue
         from . import calib_anomaly
         check_reason = calib_anomaly.read_check_reason(int(run))
         if "qa_delivery_failed" in check_reason:

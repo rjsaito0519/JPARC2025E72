@@ -2347,6 +2347,9 @@ def notify_awaiting_slack(
         missing_delivery = ensure_slack_qa_deliveries(
             int(run), subject, pdf_index=pdf_index,
         )
+        from . import d5_final_review_ui
+        if d5_final_review_ui.is_blocked(st, subject):
+            return d5_final_review_ui.notify(int(run), sha, st, subject)
         revalidated_pending = (
             effective_status(st) == STATUS_AWAITING and is_process_complete(st)
             and not subject_missing(subject) and subject_sha(subject) == sha
