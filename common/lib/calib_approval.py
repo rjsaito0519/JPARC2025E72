@@ -724,7 +724,25 @@ def d5_alignment_review(run: int, st: dict[str, Any]) -> dict[str, Any]:
     )
     if payload["schema"] == 5:
         keys += ("position",)
+        from .d5_alignment_proof import TRANSLATION_FIELDS
+        keys += tuple(key for key in TRANSLATION_FIELDS if key in payload)
     return {key: payload.get(key) for key in keys}
+
+
+def _d5_translation_review_current(run, suffix, review):
+    """Keep new approvals bound to current receipt/marker without changing old scope."""
+    from . import d5_alignment_proof
+    fields = d5_alignment_proof.TRANSLATION_FIELDS
+    if not any(key in review for key in fields):
+        return True
+    marker = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}" / "d5_converged.txt"
+    try:
+        current = json.loads(marker.read_text(encoding="utf-8"))
+        saved = d5_alignment_proof.translation_binding(run, suffix, review)
+        live = {key: current[key] for key in fields}
+        return current.get("schema") == 5 and saved is not None and saved == live
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def d5_final_review_warning(run: int, st: dict[str, Any] | None = None) -> str:
@@ -732,11 +750,15 @@ def d5_final_review_warning(run: int, st: dict[str, Any] | None = None) -> str:
         from . import d5_manual_review
         return d5_manual_review.warning(st["d5_manual_review"])
     review = d5_alignment_review(int(run), st or {})
+    translation_notice = (
+        "追加平行移動の評価結果、BLC2を含む全32面のGaussian中心と運動量変化をQAで確認してください。\n"
+        if "translation_policy" in review else ""
+    )
     if review.get("manual_review_required") is not True:
-        return ""
+        return translation_notice.rstrip()
     reason = str(review.get("median_review_reason") or "残差中央値の確認が必要です")
     reason = reason.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return (
+    return translation_notice + (
         "残差中央値が±5 µmのQA目安を超えています。Gaussian fitによる位置収束後の"
         "D5 TM・各chamberのQA図を確認し、この中央値を許容できる場合に最終承認してください。"
         f" 自動完了はできません。\n{reason[:800]}"
@@ -928,6 +950,8 @@ def build_subject(run: int, st: dict[str, Any]) -> dict[str, Any]:
         review = d5_alignment_review(run_i, st)
         if review:
             subject["d5_alignment_review"] = review
+            if not _d5_translation_review_current(run_i, suffix, review):
+                missing.append("d5_translation: current bound response receipt and sealed artifacts required")
     if "d5" in families and isinstance(st.get("d5_manual_review"), dict):
         subject["d5_manual_review"] = copy.deepcopy(st["d5_manual_review"])
         subject["d5_manual_end"] = copy.deepcopy(st.get("d5_manual_end"))

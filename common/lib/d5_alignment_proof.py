@@ -1,4 +1,5 @@
 """Validation of the current mutually consistent D5/DC alignment proof."""
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -123,6 +124,50 @@ def load_position_evidence(run, particle, *, tolerance_mm=POSITION_TOLERANCE_MM)
         raise ValueError("current position evidence unavailable") from error
 
 
+TRANSLATION_FIELDS = (
+    "translation_policy", "translation_receipt_path",
+    "translation_receipt_sha256", "translation_artifacts",
+)
+
+
+def translation_binding(run, particle, payload):
+    """Validate optional new-method evidence; legacy markers keep their old scope.
+
+    The shared receipt validator is pure and does not import calibration scripts.
+    Any partial new metadata fails closed rather than becoming a legacy marker.
+    """
+    if not any(key in payload for key in TRANSLATION_FIELDS):
+        return None
+    from . import d5_residual_translation as translation
+    if any(key not in payload for key in TRANSLATION_FIELDS):
+        raise ValueError("incomplete D5 translation binding")
+    if payload["translation_policy"] != translation.POLICY:
+        raise ValueError("unknown D5 translation policy")
+    path = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}" / f"d5_translation_{particle}.json"
+    declared = Path(payload["translation_receipt_path"])
+    if not declared.is_absolute() or declared.resolve() != path.resolve():
+        raise ValueError("D5 translation receipt path mismatch")
+    encoded = path.read_bytes()
+    expected_sha = payload["translation_receipt_sha256"]
+    if (not isinstance(expected_sha, str) or len(expected_sha) != 64
+            or hashlib.sha256(encoded).hexdigest() != expected_sha):
+        raise ValueError("D5 translation receipt digest mismatch")
+    evidence = json.loads(encoded)
+    if not isinstance(evidence, dict):
+        raise ValueError("invalid D5 translation receipt")
+    artifacts = payload["translation_artifacts"]
+    if (not isinstance(artifacts, dict) or not artifacts
+            or artifacts != evidence.get("artifacts")):
+        raise ValueError("D5 translation artifact binding mismatch")
+    validator = getattr(translation, "validate_current_receipt", None)
+    if not callable(validator) or not validator(int(run), particle, evidence):
+        raise ValueError("D5 translation receipt is stale or invalid")
+    # Do not accept an evidence file changed during validation.
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha:
+        raise ValueError("D5 translation receipt changed during validation")
+    return {key: payload[key] for key in TRANSLATION_FIELDS}
+
+
 def valid(run, particle, *, marker_path=None, current=None, roots=None, automatic=False,
           required_tolerance_mm=POSITION_TOLERANCE_MM):
     """Require schema-5 fixed-position and median QA evidence; fail stale inputs closed."""
@@ -158,6 +203,7 @@ def valid(run, particle, *, marker_path=None, current=None, roots=None, automati
         if any(payload.get(key) != value for key, value in current.items()):
             return False
         _validate_position(payload.get("position"), current, required_tolerance_mm)
+        translation_binding(run, particle, payload)
         for key in ("d5", "bcin", "bcout"):
             keys = (input_check.D5_TRACKING_PARAM_KEYS if key == "d5"
                     else input_check.BC_TRACKING_PARAM_KEYS)
@@ -168,5 +214,5 @@ def valid(run, particle, *, marker_path=None, current=None, roots=None, automati
             ):
                 return False
         return True
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
         return False
