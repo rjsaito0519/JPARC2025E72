@@ -236,13 +236,22 @@ def mark_d5_converged(run, pass_i, kaon=False, median_reason="",
                    run, suffix_of(kaon), tolerance_mm=position_tolerance_mm,
                ),
                **convergence_snapshot(run, kaon)}
+    from common.lib.d5_residual_translation import POLICY
+    import refine_d5_translation
+    receipt = refine_d5_translation.evidence_path(run, suffix_of(kaon))
+    evidence = json.loads(receipt.read_text())
+    if not refine_d5_translation.current_evidence(run, suffix_of(kaon)):
+        raise ValueError("current translation evidence is missing or stale")
+    payload.update(translation_policy=POLICY, translation_receipt_path=str(receipt.resolve()),
+                   translation_receipt_sha256=refine_d5_translation.digest(receipt),
+                   translation_artifacts=evidence["artifacts"])
     staged = path.with_suffix(".tmp")
     staged.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     staged.replace(path)
 
 
 #_____________________________________________________________________________
-def d5_already_converged(run, kaon=False, tolerance_mm=DEFAULT_TOL):
+def d5_already_converged(run, kaon=False, tolerance_mm=DEFAULT_TOL, *, require_translation=False):
     from common.lib import calib_auto, d5_alignment_proof
     import run_d5
 
@@ -254,10 +263,16 @@ def d5_already_converged(run, kaon=False, tolerance_mm=DEFAULT_TOL):
             "bcin": run_d5.chamber_root(run, "BcIn", suffix),
             "bcout": run_d5.chamber_root(run, "BcOut", suffix),
         }
-        return d5_alignment_proof.valid(
+        valid = d5_alignment_proof.valid(
             run, suffix, marker_path=d5_converged_path(run), current=current, roots=roots,
             automatic=calib_auto.enabled(), required_tolerance_mm=tolerance_mm,
         )
+        if not valid or not require_translation:
+            return valid
+        import refine_d5_translation
+        marker = json.loads(d5_converged_path(run).read_text())
+        return (marker.get("translation_policy") == refine_d5_translation.POLICY
+                and refine_d5_translation.current_evidence(run, suffix))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -352,6 +367,72 @@ def require_d5_recheck(a, pass_i, max_pass):
 
 
 #_____________________________________________________________________________
+def close_translation_in_pass(a, runlist, pass_i, max_pass, *, diagnostic_only=False):
+    """Publish fresh canonical native outputs and QA before another stage gate."""
+    import run_d5
+    import calib_convergence as conv
+    from common.lib import calib_anomaly
+    suffix = suffix_of(a.kaon)
+    count = getattr(a, "_translation_closures", 0) + 1
+    a._translation_closures = count
+    diagnostic_only = diagnostic_only or count > a.max_iter
+    rc, _ = runner.sh(ref_cmd(a.run, a.kaon), ok=(runner.EXIT_OK,))
+    normal, reference = require_scratch_runlists(a.run, suffix, dry_run=False)
+    decode_run.run_decode(normal, local=a.local)
+    decode_run.run_decode(reference, local=a.local)
+    decode_run.run_decode(runlist, local=a.local)
+    geometry = run_d5.dcgeo_path(a.run, suffix)
+    before = conv.file_sha256(geometry)
+    command = pos_cmd(a.run, a.kaon, a.tol, a.force) + (" --debug" if diagnostic_only else "")
+    rc, _ = runner.sh(command, ok=(runner.EXIT_OK, runner.EXIT_FAIL, runner.EXIT_NOT_CONVERGED,
+                                  runner.EXIT_CHECK, runner.EXIT_SKIP))
+    after = conv.file_sha256(geometry)
+    if diagnostic_only:
+        calib_anomaly.remember_check_reason(a.run, "write_blocked:d5_translation closure budget; fresh native diagnostic QA delivered")
+        stop_with(STOP_CHECK)
+    if before != after:
+        # A subsequent legacy position correction also needs current QA. Debug
+        # measures and delivers it without another parameter write or approval.
+        return close_translation_in_pass(a, runlist, pass_i, max_pass, diagnostic_only=True)
+    if next_action(rc) != STOP_OK:
+        stop_with(STOP_FAIL if rc == runner.EXIT_FAIL else STOP_CHECK)
+    return finish_converged_pass(a, runlist, pass_i, max_pass)
+
+
+#_____________________________________________________________________________
+def run_d5_position_values(run, suffix):
+    import run_d5
+    path = run_d5.txt_dir(run) / f"d5_pos_review_run{run:05d}_{suffix}.txt"
+    return run_d5.parse_kv(path)
+
+
+def refine_translation(a, pass_i, max_pass):
+    """One bounded response epoch; all existing position/local/manual gates stay active."""
+    import refine_d5_translation
+    from common.lib import calib_anomaly, calib_progress
+    suffix = suffix_of(a.kaon)
+    if refine_d5_translation.current_evidence(a.run, suffix):
+        return False
+    try:
+        result = refine_d5_translation.execute(a.run, suffix, local=a.local, apply=True)
+        calib_progress.note_substage(
+            a.run, "d5_align", f"translation[pass={pass_i}]",
+            rc=runner.EXIT_CHECK if result["state"].startswith("blocked") else runner.EXIT_OK,
+            status=result["state"],
+        )
+        if result["state"].startswith("blocked") or result["state"] == "checked_no_benefit_position_pending":
+            calib_anomaly.remember_check_reason(
+                a.run, f"write_blocked:d5_translation {result['state']}; QA {result.get('qa_pdf', result['work'])}",
+            )
+            stop_with(STOP_CHECK)
+        return result["applied"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        calib_anomaly.remember_check_reason(a.run, f"write_blocked:d5_translation: {error}")
+        runner.warn(f"D5 translation check incomplete: {error}")
+        stop_with(STOP_CHECK)
+
+
+#_____________________________________________________________________________
 def finish_converged_pass(a, runlist, pass_i, max_pass):
     """Confirm BLC1 at the D5 solution; require a fresh D5 pass after any Ofs write."""
     from common.lib import calib_anomaly, calib_progress, dcgeo_scope
@@ -376,6 +457,8 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
             stop_with(STOP_FAIL if rc == runner.EXIT_FAIL else STOP_CHECK)
         after = dcgeo_scope.snapshot(geometry)
         if after != before:
+            if getattr(a, "_translation_closures", 0):
+                return close_translation_in_pass(a, runlist, pass_i, max_pass)
             return require_d5_recheck(a, pass_i, max_pass)
         if bcin_input_token(a.run, a.kaon) != input_before:
             # The layer book includes the BcIn input identity; refresh its QA
@@ -385,6 +468,8 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
                     a.run, "qa_delivery_failed: D5 layer QA after BLC1 verification",
                 )
                 stop_with(STOP_CHECK)
+        if refine_translation(a, pass_i, max_pass):
+            return close_translation_in_pass(a, runlist, pass_i, max_pass)
         median_reason = final_residual_median_check(a.run, a.kaon)
         if median_reason:
             from common.lib import calib_auto
@@ -456,11 +541,18 @@ def _run_locked(a, s):
     if a.only_pass is not None:
         if a.only_pass == 1 and d5_converged_path(a.run).is_file():
             d5_converged_path(a.run).unlink()
-        elif d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol):
+        elif d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol, require_translation=True):
             runner.info(
                 f"d5 already converged; skip pass {a.only_pass} (EXIT_SKIP)"
             )
             sys.exit(runner.EXIT_SKIP)
+
+    if d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol):
+        pass_i = a.only_pass or 1
+        if finish_converged_pass(a, bcin_runlist, pass_i, max(a.max_iter, pass_i)):
+            stop_with(STOP_OK)
+        if a.only_pass is not None:
+            sys.exit(runner.EXIT_OK)
 
     from common.lib import calib_progress
 
@@ -493,6 +585,15 @@ def _run_locked(a, s):
                 stop_with(action)
             return
         if action != DO_NEXT:
+            if action == STOP_CHECK:
+                try:
+                    kv = run_d5_position_values(a.run, s)
+                    if kv.get("position_fit_ok") == "1" and refine_translation(a, i, max_pass):
+                        if close_translation_in_pass(a, bcin_runlist, i, max_pass):
+                            stop_with(STOP_OK)
+                        return
+                except (OSError, ValueError, KeyError):
+                    pass
             calib_progress.note_substage(
                 a.run, "d5_align", f"pos[pass={i}]", rc=rc, status="stopped",
             )
