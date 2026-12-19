@@ -3,8 +3,11 @@
 Only external decodes/fits, ROOT reads, runlist creation, locks and telemetry are
 replaced. Argument parsing, pass order, geometry comparison, median gate and
 convergence marker creation/reuse all execute the production implementation.
+The added external translation response is a current valid no-update fixture;
+its real marker/receipt hash binding still runs.
 """
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -15,6 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calibration/scripts"))
 import iterate_d5_align as align
+import refine_d5_translation as translation
 from common.lib import d5_alignment_proof as proof
 
 
@@ -81,9 +85,52 @@ class D5MainCycleTests(unittest.TestCase):
         self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
         self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
+        # External response measurement is a hermetic valid/no-update fixture.
+        # Keep real orchestration, marker construction and receipt hash checks.
+        self.translation = self.p("refine_d5_translation.execute", side_effect=self.translation_no_update)
+        self.p("refine_d5_translation.source_context", side_effect=self.translation_context)
+        self.p("refine_d5_translation.validate_current_receipt", side_effect=self.valid_translation)
+        self.p("common.lib.d5_residual_translation.validate_current_receipt", side_effect=self.valid_translation)
         self.p("common.lib.calib_progress.note_substage")
         for name in ("info", "warn", "step"):
             self.p("iterate_d5_align.runner." + name)
+
+    def translation_context(self, run, particle):
+        self.assertEqual((run,particle),(1,"K"))
+        return {"identity":{"run":run,"particle":particle,
+                            "geometry":hashlib.sha256(self.geometry.read_bytes()).hexdigest()}}
+
+    def valid_translation(self, run, particle, evidence):
+        if evidence.get("identity") != self.translation_context(run,particle)["identity"]:
+            return False
+        try:
+            proof.load_position_evidence(run,particle,tolerance_mm=.010)
+            return (evidence.get("accepted") is True and
+                    all(hashlib.sha256(Path(path).read_bytes()).hexdigest()==value
+                        for path,value in evidence["artifacts"].items()))
+        except (OSError,ValueError,KeyError):
+            return False
+
+    def translation_no_update(self, run, particle, *, local=False, apply=False, **kwargs):
+        self.assertTrue(self.lock_active)
+        self.assertFalse(local)
+        self.assertTrue(apply)
+        # The existing position measurement must already be current; this
+        # fixture cannot turn an unsuccessful position/DC branch into success.
+        proof.load_position_evidence(run,particle,tolerance_mm=.010)
+        self.events.append(("translation_no_update",self.offset))
+        qa=self.base/"translation_qa.pdf"
+        qa.write_bytes(b"%PDF-hermetic translation QA")
+        evidence={"policy":translation.POLICY,"run":run,"particle":particle,
+                  "identity":self.translation_context(run,particle)["identity"],
+                  "state":"checked_no_benefit","accepted":True,"applied":False,
+                  "improved":False,"evaluated":True,"work":str(self.base),
+                  "baseline_position_passed":True,"budget_s_total_um":0.,
+                  "artifacts":{str(qa.resolve()):hashlib.sha256(qa.read_bytes()).hexdigest()}}
+        receipt=translation.evidence_path(run,particle)
+        receipt.parent.mkdir(parents=True,exist_ok=True)
+        receipt.write_text(json.dumps(evidence))
+        return evidence
 
     @contextmanager
     def run_lock(self, run):
@@ -175,6 +222,7 @@ class D5MainCycleTests(unittest.TestCase):
             ("ref", ".02"), ("decode", "normal", ".02"),
             ("decode", "reference", ".02"), ("pos", ".02"),
             ("decode", "BcIn", ".02"), ("fit", "d5_align_verify", ".02"),
+            ("translation_no_update", ".02"),
             ("median", 1, ".02"), ("median", 2, ".02"),
         ])
         proof = json.loads(self.marker.read_text())

@@ -30,6 +30,9 @@ class JointCycleTests(unittest.TestCase):
         self.layer = self.p("run_d5.layer_qa", return_value=True)
         self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
         self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
+        # This unit isolates DC/median sequencing. The separately tested native
+        # response boundary already has a current valid no-update receipt.
+        self.translation = self.p("refine_d5_translation.current_evidence", return_value=True)
         self.p("common.lib.calib_progress.note_substage")
         self.p("iterate_d5_align.runner.info")
         self.p("iterate_d5_align.runner.warn")
@@ -43,6 +46,7 @@ class JointCycleTests(unittest.TestCase):
     def test_fresh_unchanged_bcin_finishes_only_after_verification(self):
         self.assertTrue(self.run_pass())
         self.verify.assert_called_once()
+        self.translation.assert_called_once_with(1,"K")
         self.decode.assert_not_called()
         self.layer.assert_not_called()
         self.mark.assert_called_once_with(1,2,True,median_reason="",position_tolerance_mm=.005)
@@ -173,20 +177,37 @@ class ConvergenceProofTests(unittest.TestCase):
         self.position_values={"dy_a":.001,"dy_b":.002,"s":.0005,"dy_err":.0001}
         proof.save_position_evidence(1,"K",self.position_values,.005)
 
+    def mark_legacy_converged(self, run, pass_i, kaon=False, median_reason="",
+                              position_tolerance_mm=align.DEFAULT_TOL):
+        """Historical schema5 fixture: no claim that the new stage executed.
+
+        New marker construction now requires response receipts. These tests
+        deliberately exercise the still-supported old DC/position proof scope.
+        """
+        payload={"schema":5,"pass":pass_i,"bcin_verified":True,
+                 "median_policy":"manual_qa","median_checked":True,
+                 "median_tolerance_um":5.0,"median_review_reason":median_reason,
+                 "manual_review_required":bool(median_reason),
+                 "position":proof.load_position_evidence(
+                     run,align.suffix_of(kaon),tolerance_mm=position_tolerance_mm),
+                 **align.convergence_snapshot(run,kaon)}
+        self.marker.write_text(json.dumps(payload))
+
     def test_proof_roundtrip_and_unrelated_hyptpc_change(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
+        self.assertNotIn("translation_policy",json.loads(self.marker.read_text()))
         self.assertTrue(align.d5_already_converged(1,True))
         self.geometry.write_text(self.TEXT.replace("4001 HypTPC 0 0 0","4001 HypTPC 1 2 3"))
         self.assertTrue(align.d5_already_converged(1,True))
         self.assertTrue(all("DCGEO" not in call.kwargs["keys"] for call in self.stale.call_args_list))
 
     def test_changed_blc_geometry_invalidates_proof(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
         self.geometry.write_text(self.TEXT.replace("8 .01","8 .02"))
         self.assertFalse(align.d5_already_converged(1,True))
 
     def test_changed_root_particle_or_inputs_invalidates_proof(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
         self.assertFalse(align.d5_already_converged(1,False))
         self.stale.return_value=["DCTDC changed"]
         self.assertFalse(align.d5_already_converged(1,True))
@@ -195,12 +216,12 @@ class ConvergenceProofTests(unittest.TestCase):
         self.assertFalse(align.d5_already_converged(1,True))
 
     def test_bcout_decode_change_invalidates_final_median_proof(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
         self.bcout.write_text("different BcOut decode")
         self.assertFalse(align.d5_already_converged(1,True))
 
     def test_previous_schema_without_required_median_check_is_not_reused(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
         payload=json.loads(self.marker.read_text());payload["schema"]=2
         self.marker.write_text(json.dumps(payload))
         self.assertFalse(align.d5_already_converged(1,True))
@@ -218,7 +239,7 @@ class ConvergenceProofTests(unittest.TestCase):
 
     def test_schema5_records_position_and_median_review_without_invalidating_fresh_proof(self):
         reason="residual_median_outside: BLC1a/U1=+5.72um"
-        align.mark_d5_converged(1,2,True,median_reason=reason)
+        self.mark_legacy_converged(1,2,True,median_reason=reason)
         payload=json.loads(self.marker.read_text())
         self.assertEqual(payload["schema"],5)
         self.assertEqual(payload["position"]["policy"],proof.POSITION_POLICY)
@@ -233,7 +254,7 @@ class ConvergenceProofTests(unittest.TestCase):
         self.assertFalse(align.d5_already_converged(1,True))
 
     def test_legacy_schema3_and4_cannot_prove_five_um(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
         original=json.loads(self.marker.read_text())
         for schema in (3,4):
             with self.subTest(schema=schema):
@@ -245,10 +266,10 @@ class ConvergenceProofTests(unittest.TestCase):
                 self.assertFalse(align.d5_already_converged(1,True))
 
     def test_stricter_custom_tolerance_does_not_reuse_looser_proof(self):
-        align.mark_d5_converged(1,2,True)
+        self.mark_legacy_converged(1,2,True)
         self.assertFalse(align.d5_already_converged(1,True,tolerance_mm=.003))
         proof.save_position_evidence(1,"K",self.position_values,.003)
-        align.mark_d5_converged(1,2,True,position_tolerance_mm=.003)
+        self.mark_legacy_converged(1,2,True,position_tolerance_mm=.003)
         self.assertTrue(align.d5_already_converged(1,True))
         self.assertTrue(align.d5_already_converged(1,True,tolerance_mm=.003))
         self.assertFalse(align.d5_already_converged(1,True,tolerance_mm=.001))
