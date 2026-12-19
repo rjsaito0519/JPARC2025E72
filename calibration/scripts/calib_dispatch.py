@@ -2353,6 +2353,11 @@ def do_rewind(
             state["index"] = target_index
             state["opts"] = dict((plan_steps[target_index] or {}).get("opts") or {})
             state["rc"] = runner.EXIT_FAIL
+            if lane == calib_lanes.LANE_D5:
+                # The archive retains the previous human exception. A new
+                # calibration must earn fresh evidence rather than inherit it.
+                state.pop("d5_manual_review", None)
+                state.pop("d5_manual_end", None)
             state["steps"] = [
                 row for row in (state.get("steps") or [])
                 if isinstance(row, dict) and isinstance(row.get("index"), int)
