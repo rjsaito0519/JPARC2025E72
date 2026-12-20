@@ -160,6 +160,41 @@ class CalibOpsTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("status ok", msg)
 
+
+    def test_approval_waits_for_native_exit_without_deadline(self):
+        for rc in (0, 7):
+            with self.subTest(returncode=rc):
+                yml = self.ops.session_yml(7)
+                yml.parent.mkdir(parents=True, exist_ok=True)
+                yml.write_text("run: 7\nsteps: []\n", encoding="utf-8")
+                with mock.patch.object(
+                    self.ops.subprocess, "run",
+                    return_value=mock.Mock(returncode=rc, stdout="native result", stderr=""),
+                ) as invoke:
+                    ok, message = self.ops.run_dispatch(
+                        "approve", 7, user_id="U1", subject_sha="viewed-subject",
+                    )
+                self.assertIs(invoke.call_args.kwargs["timeout"], None)
+                self.assertEqual(invoke.call_count, 1)
+                cmd = invoke.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--via") + 1], "slack")
+                self.assertEqual(cmd[cmd.index("--user-id") + 1], "U1")
+                self.assertEqual(cmd[cmd.index("--subject-sha") + 1], "viewed-subject")
+                self.assertEqual(ok, rc == 0)
+                self.assertIn("native result", message)
+
+    def test_nonapproval_dispatch_keeps_deadline(self):
+        yml = self.ops.session_yml(7)
+        yml.parent.mkdir(parents=True)
+        yml.write_text("run: 7\nsteps: []\n", encoding="utf-8")
+        for op in ("status", "revoke", "resume"):
+            with self.subTest(op=op), mock.patch.object(
+                self.ops.subprocess, "run",
+                return_value=mock.Mock(returncode=0, stdout="done", stderr=""),
+            ) as invoke:
+                self.ops.run_dispatch(op, 7, background_resume=False)
+                self.assertEqual(invoke.call_args.kwargs["timeout"], 30.0)
+
     def test_run_dispatch_resume_background(self):
         yml = self.ops.session_yml(8)
         yml.parent.mkdir(parents=True)
@@ -368,6 +403,97 @@ class SlackBotHandlerTests(unittest.TestCase):
         self.assertTrue(ok2)
         self.assertTrue(eph2)
         self.assertIn("dedup", msg2)
+
+
+    def _delayed_native_approval(self, returncode, duplicate=False):
+        import subprocess
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        ops = self.bot.calib_ops
+        yml = ops.session_yml(7)
+        yml.parent.mkdir(parents=True)
+        yml.write_text("run: 7\nsteps: []\n", encoding="utf-8")
+        fixture = self.out / "native_approval.py"
+        saved = self.out / "approval_saved"
+        release = self.out / "ledger_finished"
+        fixture.write_text(
+            "import sys, time\nfrom pathlib import Path\n"
+            "base = Path(__file__).parent\n"
+            "(base / 'approval_saved').write_text('saved')\n"
+            "deadline = time.monotonic() + 5\n"
+            "while not (base / 'ledger_finished').exists():\n"
+            "    if time.monotonic() > deadline: sys.exit(97)\n"
+            "    time.sleep(0.005)\n"
+            "print('native approval complete')\n"
+            f"sys.exit({returncode})\n",
+            encoding="utf-8",
+        )
+        native_run = subprocess.run
+        dispatch = ops.run_dispatch
+        second_entered = Event()
+
+        def short_dispatch(*args, **kwargs):
+            return dispatch(*args, **kwargs, timeout_s=0.02)
+
+        def duplicate_click():
+            second_entered.set()
+            return self.bot.handle_calib_request(
+                self.bot_cfg, "U1", "C1", "approve 7:viewed-subject",
+            )
+
+        with mock.patch.object(ops, "DISPATCH_SCRIPT", fixture), mock.patch.object(
+            ops, "run_dispatch", side_effect=short_dispatch,
+        ), mock.patch.object(
+            ops.subprocess, "run", wraps=native_run,
+        ) as invoke, mock.patch.object(
+            subprocess.Popen, "kill", side_effect=AssertionError("approval was killed"),
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(
+                    self.bot.handle_calib_request,
+                    self.bot_cfg, "U1", "C1", "approve 7:viewed-subject",
+                )
+                try:
+                    deadline = time.monotonic() + 2
+                    while not saved.exists() and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertTrue(saved.exists())
+                    second = pool.submit(duplicate_click) if duplicate else None
+                    if second:
+                        self.assertTrue(second_entered.wait(timeout=1))
+                    # The approval is saved, but its optional ledger sync is still waiting.
+                    time.sleep(0.08)
+                    self.assertFalse(first.done())
+                    if second:
+                        self.assertFalse(second.done())
+                    self.assertFalse(ops.ops_state_path(7).exists())
+                    self.assertEqual(invoke.call_count, 1)
+                finally:
+                    release.write_text("finished")
+                result = first.result(timeout=2)
+                repeated = second.result(timeout=2) if second else None
+            self.assertEqual(invoke.call_count, 1)
+            self.assertIs(invoke.call_args.kwargs["timeout"], None)
+        return result, repeated, ops.ops_state_path(7)
+
+    def test_delayed_approval_keeps_lock_then_records_dedup_without_respawn(self):
+        result, repeated, receipt = self._delayed_native_approval(0, duplicate=True)
+        self.assertTrue(result[0])
+        self.assertFalse(result[2])
+        self.assertIn("native approval complete", result[1])
+        self.assertTrue(repeated[0])
+        self.assertTrue(repeated[2])
+        self.assertIn("dedup", repeated[1])
+        self.assertTrue(receipt.exists())
+
+    def test_delayed_approval_failure_is_not_recorded_as_success(self):
+        result, _, receipt = self._delayed_native_approval(7)
+        self.assertFalse(result[0])
+        self.assertFalse(result[2])
+        self.assertFalse(receipt.exists())
+
 
 
 if __name__ == "__main__":

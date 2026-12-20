@@ -807,9 +807,13 @@ def run_dispatch(
     if command == "resume" and background_resume:
         return _spawn_background(cmd, resume_log_path(run), "resume", run)
 
+    # Approval persists state before the optional ledger sync. Wait for its
+    # native result without killing that transaction; the caller keeps its
+    # per-run lock and records dedup only after successful completion.
+    deadline = None if command == "approve" else timeout_s
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout_s,
+            cmd, capture_output=True, text=True, timeout=deadline,
         )
     except subprocess.TimeoutExpired:
         return False, f"{command} timed out after {timeout_s:.0f}s"
