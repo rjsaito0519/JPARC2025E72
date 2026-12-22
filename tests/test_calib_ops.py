@@ -316,6 +316,136 @@ class CalibOpsTests(unittest.TestCase):
         self.assertIn("no resume", msg)
 
 
+    def _released_waiter_state(self):
+        self._write_held_state(25, "released001")
+        top = self.out / "calib/run00025/calib_dispatch_state.json"
+        state = json.loads(top.read_text())
+        top.unlink()
+        path = top.parent / "lanes/d5/calib_dispatch_state.json"
+        path.parent.mkdir(parents=True)
+        owner = {"host": "other-node", "pid": 4242,
+                 "start_ticks": "123", "boot_id": "old-boot"}
+        ctx = {"run": 25, "lane": "d5", "generation": "generation-a",
+               "execution_id": "execution-a"}
+        state.update(gate_waiter=True, gate_waiter_owner=owner,
+                     worker_execution=ctx)
+        state["hold"].update(step="d5_pass", lane="d5")
+        path.write_text(json.dumps(state))
+        authority = {**ctx, "phase": "stopped", "owner": dict(owner)}
+        return state, authority
+
+    def test_released_remote_waiter_resumes_only_its_lane(self):
+        from common.lib import calib_lanes, calib_recovery
+        state, authority = self._released_waiter_state()
+        cd = self._import_calib_dispatch()
+        for op in ("proceed", "retry"):
+            with self.subTest(op=op), mock.patch.object(
+                cd, "apply_decide", return_value={**state, "status": "stopped"},
+            ), mock.patch.object(
+                calib_lanes, "process_status", return_value="unknown",
+            ), mock.patch.object(
+                calib_recovery, "authority", return_value=authority,
+            ), mock.patch.object(
+                self.ops, "_spawn_background", return_value=(True, "started"),
+            ) as launch:
+                ok, message = self.ops.run_dispatch(op, 25, hold_id="released001")
+            self.assertTrue(ok, message)
+            self.assertEqual(launch.call_count, 1)
+            command = launch.call_args.args[0]
+            self.assertEqual(command[1:3], [str(self.ops.DISPATCH_SCRIPT), "resume"])
+            self.assertEqual(command[-2:], ["--lane", "d5"])
+
+    def test_uncertain_remote_waiter_does_not_resume_without_matching_release(self):
+        from common.lib import calib_lanes, calib_recovery
+        state, authority = self._released_waiter_state()
+        cd = self._import_calib_dispatch()
+        cases = [
+            {}, {**authority, "phase": "active"},
+            {**authority, "phase": "pending"},
+            {**authority, "generation": "different"},
+            {**authority, "execution_id": "different"},
+            {**authority, "run": 26}, {**authority, "lane": "bcin"},
+            {**authority, "owner": {**authority["owner"], "pid": 4243}},
+            {**authority, "owner": {**authority["owner"], "boot_id": "different"}},
+        ]
+        for record in cases:
+            with self.subTest(authority=record), mock.patch.object(
+                cd, "apply_decide", return_value={**state, "status": "stopped"},
+            ), mock.patch.object(
+                calib_lanes, "process_status", return_value="unknown",
+            ), mock.patch.object(
+                calib_recovery, "authority", return_value=record,
+            ), mock.patch.object(self.ops, "_spawn_background") as launch:
+                ok, message = self.ops.run_dispatch("proceed", 25, hold_id="released001")
+            self.assertTrue(ok)
+            self.assertIn("no resume", message)
+            launch.assert_not_called()
+
+    def test_remote_release_context_must_match_selected_hold_lane(self):
+        from common.lib import calib_lanes, calib_recovery
+        state, authority = self._released_waiter_state()
+        state["worker_execution"]["lane"] = "bcout"
+        authority["lane"] = "bcout"
+        cd = self._import_calib_dispatch()
+        with mock.patch.object(
+            cd, "apply_decide", return_value={**state, "status": "stopped"},
+        ), mock.patch.object(
+            calib_lanes, "process_status", return_value="unknown",
+        ), mock.patch.object(
+            calib_recovery, "authority", return_value=authority,
+        ), mock.patch.object(self.ops, "_spawn_background") as launch:
+            ok, message = self.ops.run_dispatch("proceed", 25, hold_id="released001")
+        self.assertTrue(ok)
+        self.assertIn("no resume", message)
+        launch.assert_not_called()
+
+    def test_alive_waiter_keeps_existing_inprocess_continuation(self):
+        from common.lib import calib_lanes, calib_recovery
+        state, authority = self._released_waiter_state()
+        cd = self._import_calib_dispatch()
+        with mock.patch.object(
+            cd, "apply_decide", return_value={**state, "status": "stopped"},
+        ), mock.patch.object(
+            calib_lanes, "process_status", return_value="alive",
+        ), mock.patch.object(calib_recovery, "authority") as inspect, mock.patch.object(
+            self.ops, "_spawn_background",
+        ) as launch:
+            ok, message = self.ops.run_dispatch("proceed", 25, hold_id="released001")
+        self.assertTrue(ok)
+        self.assertIn("in-process waiter", message)
+        inspect.assert_not_called()
+        launch.assert_not_called()
+
+    def test_released_waiter_resume_failure_is_reported(self):
+        from common.lib import calib_lanes, calib_recovery
+        state, authority = self._released_waiter_state()
+        cd = self._import_calib_dispatch()
+        with mock.patch.object(
+            cd, "apply_decide", return_value={**state, "status": "stopped"},
+        ), mock.patch.object(
+            calib_lanes, "process_status", return_value="unknown",
+        ), mock.patch.object(
+            calib_recovery, "authority", return_value=authority,
+        ), mock.patch.object(
+            self.ops, "_spawn_background", return_value=(False, "lease unavailable"),
+        ):
+            ok, message = self.ops.run_dispatch("proceed", 25, hold_id="released001")
+        self.assertFalse(ok)
+        self.assertIn("resume failed", message)
+        self.assertIn("lease unavailable", message)
+
+    def test_released_waiter_missing_identity_or_unreadable_proof_fails_closed(self):
+        from common.lib import calib_recovery
+        state, authority = self._released_waiter_state()
+        for field in ("worker_execution", "gate_waiter_owner"):
+            with self.subTest(field=field):
+                altered = dict(state)
+                altered.pop(field)
+                self.assertFalse(self.ops._gate_waiter_released(25, altered, expected_lane="d5"))
+        with mock.patch.object(calib_recovery, "authority", side_effect=OSError):
+            self.assertFalse(self.ops._gate_waiter_released(25, state, expected_lane="d5"))
+
+
 class SlackBotConfigTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

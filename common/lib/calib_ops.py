@@ -519,6 +519,40 @@ def apply_phc_finish(run, *, hold_id, user_id=None, background_resume=True, time
 
 
 #_____________________________________________________________________________
+def _gate_waiter_released(run, state, *, expected_lane=None):
+    """Recognize a released native execution without inferring remote PID death."""
+    if not isinstance(state, dict):
+        return False
+    ctx = state.get("worker_execution")
+    owner = state.get("gate_waiter_owner")
+    if not isinstance(ctx, dict) or not isinstance(owner, dict):
+        return False
+    lane = ctx.get("lane")
+    if (expected_lane not in ("hodo", "bcin", "bcout", "d5")
+            or lane != expected_lane):
+        return False
+    if (ctx.get("run") != run or lane not in ("hodo", "bcin", "bcout", "d5")
+            or not ctx.get("generation") or not ctx.get("execution_id")):
+        return False
+    identity_keys = ("host", "pid", "start_ticks", "boot_id")
+    if any(not owner.get(key) for key in identity_keys):
+        return False
+    from . import calib_recovery
+    try:
+        authority = calib_recovery.authority(run, lane)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
+    if not isinstance(authority, dict) or authority.get("phase") != "stopped":
+        return False
+    if any(authority.get(key) != ctx.get(key)
+           for key in ("run", "lane", "generation", "execution_id")):
+        return False
+    recorded_owner = authority.get("owner")
+    return isinstance(recorded_owner, dict) and all(
+        recorded_owner.get(key) == owner[key] for key in identity_keys
+    )
+
+
 def run_dispatch(
     command: str,
     run: int,
@@ -750,24 +784,34 @@ def run_dispatch(
             ok_d, msg_d = False, f"{type(exc).__name__}: {exc}"
         if not ok_d:
             return False, f"{command}: decide {action} failed: {msg_d}"
+        resume_lane = (
+            path_h.parent.name if path_h is not None
+            and path_h.parent.parent.name == "lanes" else None
+        )
         if waiter:
             from . import calib_lanes
-            if calib_lanes.process_status((decided or st).get("gate_waiter_owner")) == "unknown":
+            waiter_state = decided or st
+            waiter_status = calib_lanes.process_status(waiter_state.get("gate_waiter_owner"))
+            if waiter_status == "unknown" and not _gate_waiter_released(
+                    run, waiter_state, expected_lane=resume_lane):
                 return True, (
                     f"{command}: decide {action} recorded; worker location/liveness is unverified; "
                     "waiting for a state update (no resume). Check the log if it does not start."
                 )
-            return True, (
-                f"{command}: decide {action}; "
-                f"in-process waiter will continue (no resume)"
-            )
+            if waiter_status == "alive":
+                return True, (
+                    f"{command}: decide {action}; "
+                    f"in-process waiter will continue (no resume)"
+                )
+            # A dead local waiter or matching released native execution cannot
+            # consume this decision. Resume through the usual generation lease;
+            # an overlapping worker still fails closed at native claim time.
         ok_r, msg_r = run_dispatch(
             "resume", run,
             background_resume=background_resume,
             timeout_s=timeout_s,
             user_id=user_id,
-            lane=(path_h.parent.name if path_h is not None
-                  and path_h.parent.parent.name == "lanes" else None),
+            lane=resume_lane,
         )
         if not ok_r:
             return False, f"{command}: decide {action} ok; resume failed: {msg_r}"
