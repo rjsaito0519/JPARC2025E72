@@ -37,6 +37,23 @@ class ManualReasonTests(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaises(ValueError):
                 review.normalize_reason(reason)
 
+    def test_exact_translation_wrapper_is_admitted_but_other_blocks_are_not(self):
+        reason = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+                  "checked_no_benefit_position_pending; QA /work/execution")
+        self.assertEqual(review.normalize_reason(reason), reason)
+        self.assertTrue(review.supports_reason(reason))
+        for changed in (
+            reason.replace("position_pending", "candidate_validation"),
+            reason.replace("rc=3", "rc=1"),
+            reason.replace("step d5_pass", "step dc_ch_resi"),
+            reason + "; stale_input: changed",
+            reason + "\nextra",
+            reason.replace("/work/execution", "relative"),
+            reason.removeprefix("step d5_pass EXIT_CHECK (rc=3): "),
+        ):
+            with self.subTest(reason=changed):
+                self.assertFalse(review.supports_reason(changed))
+
     def test_build_rejects_mixed_reason_before_reading_inputs(self):
         with mock.patch.object(review.d5_alignment_proof, "root_paths") as roots:
             with self.assertRaises(ValueError):

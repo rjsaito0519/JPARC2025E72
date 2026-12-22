@@ -1634,7 +1634,7 @@ def apply_d5_manual_accept(run, hold_id, evidence_sha, *, user_id=None, stop_wai
                 or hold.get("step") != "d5_pass" or state.get("step") != "d5_pass"
                 or hold.get("index") != state.get("index")
                 or state.get("rc") != runner.EXIT_CHECK
-                or "d5_pos_uncertain_outside_tolerance:" not in str(hold.get("reason"))):
+                or not d5_manual_review.supports_reason(hold.get("reason") or "")):
             runner.fail("this hold is not a completed uncertain D5 position measurement")
         if hold.get("decision") not in (None, "stop"):
             runner.fail("another decision has already claimed this D5 hold")

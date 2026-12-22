@@ -115,6 +115,108 @@ class ManualReviewTests(unittest.TestCase):
     def build(self):
         return review.build(self.run, self.particle, self.reason)
 
+    def translation_fixture(self):
+        import hashlib
+        driver = review._translation_driver()
+        identity = {"policy": driver.POLICY, "run": self.run, "particle": self.particle,
+                    "parameters": {"DCGEO": driver.digest(self.geometry)},
+                    "parameter_paths": {"DCGEO": str(self.geometry)},
+                    "binary": driver.digest(self.tracking),
+                    "raw": driver.token(self.roots["reference"])}
+        events = 100
+        key = json.dumps({"identity": identity, "probe_events": events}, sort_keys=True).encode()
+        work = (review.config.SCRATCH_DIR / "d5_translation" / "run03777"
+                / hashlib.sha256(key).hexdigest()[:20])
+        work.mkdir(parents=True)
+        frozen = work / "frozen.param"
+        frozen.write_bytes(self.geometry.read_bytes())
+        context = {"identity": identity, "conf": self.base / "native.conf",
+                   "runlist": self.base / "native.yml", "binary": self.tracking,
+                   "raw": self.roots["reference"]}
+        manifest = {"identity": identity, "source_conf": str(context["conf"]),
+                    "source_runlist": str(context["runlist"]), "binary": str(self.tracking),
+                    "raw": str(self.roots["reference"]),
+                    "files": {"DCGEO": {"source": str(self.geometry),
+                        "source_sha256": driver.digest(self.geometry),
+                        "frozen": str(frozen), "frozen_sha256": driver.digest(frozen)}}}
+        manifest_path = work / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest))
+        artifacts = [manifest_path, self.roots["d5"]]
+        for name in ("baseline_full", "probe0", "probe_minus", "probe_plus"):
+            path = work / (name + ".metrics.json")
+            path.write_text("{}")
+            artifacts.append(path)
+        result = {"identity": identity, "policy": driver.POLICY, "run": self.run,
+                  "particle": self.particle, "work": str(work), "probe_events": events,
+                  "state": "checked_no_benefit_position_pending",
+                  "accepted": False, "applied": False, "improved": False, "evaluated": True,
+                  "baseline_position_passed": False, "weak_dy_suppressed": True,
+                  "native_roots_unchanged_until_candidate_passes": True,
+                  "response": {"predicted_benefit": False}, "budget_s_total_um": 0.,
+                  "artifacts": {str(p.resolve()): driver.digest(p) for p in artifacts}}
+        result_path = work / "result.json"
+        result_path.write_text(json.dumps(result))
+        self.stack.enter_context(patch.object(driver, "source_context", return_value=context))
+        self.stack.enter_context(patch.object(review, "_translation_driver", return_value=driver))
+        self.reason = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+                       "checked_no_benefit_position_pending; QA " + str(work))
+        return driver, context, work, result_path, manifest_path, frozen
+
+    def test_pending_translation_wrapper_retains_original_reason_and_full_review(self):
+        self.translation_fixture()
+        evidence = self.build()
+        self.assertEqual(evidence["reason"], self.reason)
+        self.assertEqual(evidence["translation"]["state"], "checked_no_benefit_position_pending")
+        self.assertTrue(review.valid(self.run, self.particle, evidence))
+        self.assertFalse(evidence["automatic_eligible"])
+        self.assertEqual(evidence["position"]["tolerance_mm"], .010)
+
+    def test_pending_translation_payload_other_states_and_flags_fail_closed(self):
+        _, _, _, result_path, _, _ = self.translation_fixture()
+        original = json.loads(result_path.read_text())
+        changes = [{"state": value} for value in (
+            "prepared", "checked_no_benefit", "applied", "blocked_candidate_validation")]
+        changes += [{"accepted": True}, {"applied": True}, {"improved": True},
+                    {"evaluated": False}, {"baseline_position_passed": True},
+                    {"response": {"predicted_benefit": True}}, {"budget_s_total_um": 6.},
+                    {"run": self.run + 1}, {"particle": "Pi"}]
+        for change in changes:
+            with self.subTest(change=change):
+                result_path.write_text(json.dumps({**original, **change}))
+                with self.assertRaises(ValueError):
+                    self.build()
+        result_path.write_text(json.dumps(original))
+
+    def test_pending_translation_result_artifacts_and_frozen_snapshot_are_pinned(self):
+        _, _, work, result_path, manifest_path, frozen = self.translation_fixture()
+        for path in (result_path, manifest_path, frozen, work / "probe0.metrics.json"):
+            with self.subTest(path=path.name):
+                evidence = self.build()
+                original = path.read_bytes()
+                path.write_bytes(original + b"\nchanged")
+                self.assertFalse(review.valid(self.run, self.particle, evidence))
+                path.write_bytes(original)
+
+    def test_pending_translation_current_identity_and_canonical_path_are_required(self):
+        driver, context, work, result_path, _, _ = self.translation_fixture()
+        with patch.object(driver, "source_context", return_value={
+            **context, "identity": {**context["identity"], "changed": True},
+        }), self.assertRaises(ValueError):
+            self.build()
+        original = self.reason
+        for path in (self.base, work.parent / "arbitrary"):
+            self.reason = original.rsplit("; QA ", 1)[0] + "; QA " + str(path)
+            with self.assertRaises(ValueError):
+                self.build()
+        self.reason = original
+
+    def test_pending_translation_does_not_relax_position_or_dc_guards(self):
+        self.translation_fixture()
+        self.fit.write_text(self.fit.read_text().replace(
+            "dy_b_err_mm 0.00915", "dy_b_err_mm 0.00001"))
+        with self.assertRaises(ValueError):
+            self.build()
+
     def test_eligible_stable_and_explicitly_unconverged(self):
         evidence = self.build()
         self.assertEqual(evidence, self.build())

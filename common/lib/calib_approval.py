@@ -678,11 +678,12 @@ def d5_manual_review_proposal(run, st, evidence):
 
 
 def d5_manual_action_preview(run, step, index, hold_id, *, lane="", reason=""):
-    if (lane != "d5" or step != "d5_pass" or not hold_id
-            or "d5_pos_uncertain_outside_tolerance:" not in reason):
+    if lane != "d5" or step != "d5_pass" or not hold_id:
         return None
     try:
         from . import calib_ops, d5_manual_review
+        if not d5_manual_review.supports_reason(reason):
+            return None
         _path, state = calib_ops._find_held_state(run, hold_id)
         if (not state or state.get("index") != index
                 or (state.get("hold") or {}).get("reason") != reason):
@@ -2031,7 +2032,7 @@ def exit_check_action_blocks(
     detail = exit_check_detail(reason)
     if blocked_reason:
         detail += "\n" + blocked_reason
-    if step_s == "d5_pass":
+    if step_s == "d5_pass" and not blocked_reason:
         detail += (
             "\nこの周回は要確認として記録したまま次の周回へ進めます。"
             "最後の周回なら最終QAに移ります。承認・収束扱いにはしません。"
@@ -2043,12 +2044,14 @@ def exit_check_action_blocks(
             "text": (
                 gate_context(int(run), step_s, int(index), lane=lane)
                 + f"\n【要確認・停止中】\n{detail}"
-                + ("\n次へ進む操作はありません。原因を解決して『手直ししてやり直し』を選んでください。"
-                   if blocked_reason else "")
             ),
         },
     }
     if "qa_delivery_failed:" in reason:
+        if blocked_reason:
+            section["text"]["text"] += (
+                "\n次へ進む操作はありません。原因を解決して『手直ししてやり直し』を選んでください。"
+            )
         resend = _resendable_qa(int(run), hold_s, reason, step_s)
         if not resend:
             return [section, *extra_blocks]
@@ -2074,6 +2077,22 @@ def exit_check_action_blocks(
                 },
             }],
         }]
+
+    # Even a blocked Continue can have a separately validated manual exception.
+    # Keep the QA resend path above cheap and independent of scientific proof.
+    preview = d5_manual_action_preview(run, step_s, int(index), hold_s,
+                                       lane=lane, reason=reason)
+    if blocked_reason:
+        if preview:
+            # The ordinary Continue diagnostic prescribes Refit; the validated
+            # exception adds a second human choice while leaving writes blocked.
+            section["text"]["text"] = section["text"]["text"].replace(
+                "\n" + blocked_reason, "\nパラメータ更新は保留のままです。", 1)
+        section["text"]["text"] += (
+            "\n次へ進む操作はありません。再実行または警告付き採用を選んでください。"
+            if preview else
+            "\n次へ進む操作はありません。原因を解決して『手直ししてやり直し』を選んでください。"
+        )
 
     blocks = [
         section,
@@ -2119,26 +2138,23 @@ def exit_check_action_blocks(
             blocks.append(channel_review_context(int(run), mode))
         else:
             blocks.append(mip_web_link_block(int(run), mode=mode))
-    if not blocked_reason:
-        preview = d5_manual_action_preview(run, step_s, int(index), hold_s,
-                                           lane=lane, reason=reason)
-        if preview:
-            blocks[0]["text"]["text"] += (
-                "\nこの結果で反復を打ち切り、未収束を明記して手動採用することもできます。"
-                "\n" + preview["warning"])
-            blocks[1]["elements"].append({
-                "type": "button", "action_id": "calib_d5_accept_warning",
-                "text": {"type": "plain_text", "text": "警告付きで採用・完了"},
-                "value": f"{run_s}:{hold_s}:{preview['sha']}",
-                "confirm": {
-                    "title": {"type": "plain_text", "text": "未収束のD5を手動採用"},
-                    "text": {"type": "mrkdwn", "text": (
-                        preview["warning"] + "\n表示したQAと現在の定数を採用して反復を終了します。"
-                        "収束扱いにはしません。この操作を最終承認として記録します。")},
-                    "confirm": {"type": "plain_text", "text": "警告を承知して採用"},
-                    "deny": {"type": "plain_text", "text": "戻る"},
-                },
-            })
+    if preview:
+        blocks[0]["text"]["text"] += (
+            "\nこの結果で反復を打ち切り、未収束を明記して手動採用することもできます。"
+            "\n" + preview["warning"])
+        blocks[1]["elements"].append({
+            "type": "button", "action_id": "calib_d5_accept_warning",
+            "text": {"type": "plain_text", "text": "警告付きで採用・完了"},
+            "value": f"{run_s}:{hold_s}:{preview['sha']}",
+            "confirm": {
+                "title": {"type": "plain_text", "text": "未収束のD5を手動採用"},
+                "text": {"type": "mrkdwn", "text": (
+                    preview["warning"] + "\n表示したQAと現在の定数を採用して反復を終了します。"
+                    "収束扱いにはしません。この操作を最終承認として記録します。")},
+                "confirm": {"type": "plain_text", "text": "警告を承知して採用"},
+                "deny": {"type": "plain_text", "text": "戻る"},
+            },
+        })
     blocks.extend(extra_blocks)
     return blocks
 

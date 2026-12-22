@@ -342,6 +342,10 @@ def normalize_reason(reason):
     """Accept only the native uncertain-position reason and its exact CHECK wrapper."""
     _require(isinstance(reason, str), "unsupported manual exception reason")
     wrapper = "step d5_pass EXIT_CHECK (rc=3): "
+    translation = (r"write_blocked:d5_translation "
+                   r"checked_no_benefit_position_pending; QA (/[^\s;]+)")
+    if reason.startswith(wrapper) and re.fullmatch(translation, reason[len(wrapper):]):
+        return reason
     if reason.startswith(wrapper):
         reason = reason[len(wrapper):]
     number = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
@@ -350,6 +354,82 @@ def normalize_reason(reason):
               rf"; (?:tolerance={number}um; )?no position update")
     _require(re.fullmatch(detail, reason) is not None, "unsupported manual exception reason")
     return reason
+
+
+
+def supports_reason(reason):
+    """Syntax-only admission; build() must validate all current evidence."""
+    try:
+        normalize_reason(reason)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _translation_driver():
+    from importlib.util import module_from_spec, spec_from_file_location
+    path = Path(__file__).resolve().parents[2] / "calibration/scripts/refine_d5_translation.py"
+    spec = spec_from_file_location("_manual_review_translation_driver", path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _translation_evidence(run, particle, reason, root):
+    prefix = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+              "checked_no_benefit_position_pending; QA ")
+    if not reason.startswith(prefix):
+        return None
+    driver = _translation_driver()
+    work = Path(reason[len(prefix):]).resolve()
+    base = (Path(config.SCRATCH_DIR) / "d5_translation" / f"run{run:05d}").resolve()
+    _require(work.parent == base and re.fullmatch(r"[0-9a-f]{20}", work.name),
+             "translation QA work is outside its canonical run scope")
+    result_path, manifest_path = work / "result.json", work / "manifest.json"
+    result = json.loads(result_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    context = driver.source_context(run, particle)
+    identity = context["identity"]
+    events = result.get("probe_events")
+    _require(type(events) is int and 0 < events <= 100000, "invalid translation probe scope")
+    key = json.dumps({"identity": identity, "probe_events": events}, sort_keys=True).encode()
+    canonical = (Path(config.SCRATCH_DIR) / "d5_translation" / f"run{run:05d}"
+                 / hashlib.sha256(key).hexdigest()[:20]).resolve()
+    _require(work == canonical and Path(result.get("work", "")).resolve() == work,
+             "translation QA work is not the current canonical execution")
+    _require(result.get("run") == run and result.get("particle") == particle
+             and result.get("policy") == driver.POLICY
+             and result.get("identity") == identity and manifest.get("identity") == identity,
+             "translation result/manifest scope or current identity mismatch")
+    _require(result.get("state") == "checked_no_benefit_position_pending"
+             and result.get("accepted") is False and result.get("applied") is False
+             and result.get("improved") is False and result.get("evaluated") is True
+             and result.get("baseline_position_passed") is False
+             and result.get("weak_dy_suppressed") is True
+             and result.get("native_roots_unchanged_until_candidate_passes") is True
+             and (result.get("response") or {}).get("predicted_benefit") is False,
+             "translation is not an unchanged pending-position check")
+    _require(abs(_finite(result.get("budget_s_total_um"))) <= 5.,
+             "translation budget invalid")
+    _require(all(Path(manifest.get(saved, "")).resolve() == Path(context[current]).resolve()
+                 for saved, current in (("source_conf", "conf"), ("source_runlist", "runlist"),
+                                        ("binary", "binary"), ("raw", "raw"))),
+             "translation manifest input origin mismatch")
+    for key, digest in identity["parameters"].items():
+        row = manifest["files"][key]
+        _require(Path(row["source"]).resolve() == Path(identity["parameter_paths"][key]).resolve()
+                 and row["source_sha256"] == digest, "translation parameter origin mismatch")
+    driver.validate_snapshot(manifest)
+    _require(driver.valid_artifacts(result), "translation artifact changed or missing")
+    required = {str(path.resolve()) for path in (
+        manifest_path, Path(root), work / "baseline_full.metrics.json",
+        work / "probe0.metrics.json", work / "probe_minus.metrics.json",
+        work / "probe_plus.metrics.json",
+    )}
+    _require(required <= set(result["artifacts"]), "translation baseline/manifest evidence incomplete")
+    return {"state": result["state"], "identity": identity,
+            "result": _pin(result_path), "manifest": _pin(manifest_path),
+            "artifacts": result["artifacts"]}
 
 
 def build(run, particle, reason):
@@ -364,16 +444,22 @@ def build(run, particle, reason):
     try:
         before = {key: qa_session.input_token(path) for key, path in roots.items()}
         geometry_pin = _pin(geometry)
+        translation = _translation_evidence(run, particle, reason, roots["d5"])
         params = _inputs(run, particle, roots, geometry)
         fit, position = _position(run, particle, roots, geometry, folder)
         qa = _qa(run, particle, roots, geometry, fit)
         dc = _dc(run, particle, roots, folder)
         _require(before == {key: qa_session.input_token(path) for key, path in roots.items()}
                  and geometry_pin == _pin(geometry), "inputs changed during manual review")
-        return {"schema": 1, "policy": POLICY, "run": run, "particle": particle,
-                "reason": reason, "converged": False, "manual_review_required": True,
-                "automatic_eligible": False, "geometry": geometry_pin, "roots": before,
-                "tracking_params": params, "position": position, "qa": qa, "dc": dc}
+        evidence = {"schema": 1, "policy": POLICY, "run": run, "particle": particle,
+                    "reason": reason, "converged": False, "manual_review_required": True,
+                    "automatic_eligible": False, "geometry": geometry_pin, "roots": before,
+                    "tracking_params": params, "position": position, "qa": qa, "dc": dc}
+        if translation is not None:
+            _require(translation == _translation_evidence(run, particle, reason, roots["d5"]),
+                     "translation evidence changed during manual review")
+            evidence["translation"] = translation
+        return evidence
     except (OSError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RuntimeError) as error:
         raise ValueError("manual D5 review evidence unavailable: " + str(error)) from error
 
