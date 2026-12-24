@@ -206,7 +206,11 @@ def draw_summary(gaussian, medians, output_pdf, *, run, blc, particle):
         rows = [row for row in gaussian["records"] if row["side"] == side]
         ax.axhline(0, color="#333333", linewidth=1.0, label="Absolute zero")
         for limit in (-MEDIAN_TOLERANCE_UM, MEDIAN_TOLERANCE_UM):
-            ax.axhline(limit, color="#777777", linestyle=":", linewidth=1.0)
+            ax.axhline(limit, color="#d55e00", linestyle="--", linewidth=1.5)
+            ax.text(1.01, limit, f"{limit:+g} µm",
+                    transform=ax.get_yaxis_transform(), color="#d55e00",
+                    ha="left", va="bottom" if limit > 0 else "top",
+                    fontsize=10, clip_on=False)
         ax.errorbar([row["plane"] for row in rows],
                     [row["gaussian_center_um"] for row in rows],
                     yerr=[row["gaussian_center_error_um"] for row in rows],
@@ -232,7 +236,7 @@ def draw_summary(gaussian, medians, output_pdf, *, run, blc, particle):
     fig.suptitle(f"run{run:05d}  BLC{blc} residual Gaussian centers ({particle})",
                  y=0.965, fontsize=17)
     handles, labels = axes[0].get_legend_handles_labels()
-    handles.append(plt.Line2D([], [], color="#777777", linestyle=":"))
+    handles.append(plt.Line2D([], [], color="#d55e00", linestyle="--", linewidth=1.5))
     labels.append("Display reference ±5 µm (absolute peak position)")
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.95),
                ncol=3, frameon=False, fontsize=9)
