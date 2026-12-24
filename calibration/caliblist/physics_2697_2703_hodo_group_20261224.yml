@@ -1,0 +1,36 @@
+# Physics Hodo group; representative run 2703.
+# Acquisition duration from comment.txt START/STOP: 1:35:09.
+# Bootstrap/window preparation only until manual representative TDC confirmation.
+# Normal bsub: standard create_runlist queue=s/qmerge=s; manual QA approvals.
+HODO_GROUP:
+  runs: [2697, 2700, 2702, 2703]
+  representative_run: 2703
+  calib_particle: kaon
+  hdphc_iter: 10
+DEFAULT:
+  calib_particle: kaon
+  beam_particle: kaon
+  momentum: 0.715
+  charge: -1
+  hodo: true
+  bcin: true
+  bcout: true
+  d5: true
+  local: false
+  force: false
+  auto: false
+  dry_run: false
+  max_iter: 10
+  hdphc_iter: 10
+  hdphc_patience: 2
+RUN:
+  2697:
+  2700:
+    # Short Physics run: Hodo included; DC/D5 reference 2702 remains planned.
+    # Apply references only after source current manual approvals are verified.
+    hodo: true
+    bcin: false
+    bcout: false
+    d5: false
+  2702:
+  2703:
