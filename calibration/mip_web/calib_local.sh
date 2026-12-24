@@ -1,10 +1,15 @@
 #!/bin/bash
 # WSL launcher for Hodoscope calibration review (ADC and T0): ~/calib.sh [RUN] [--kaon] [--dc-tdc].
 set -euo pipefail
-calib_node="${CALIB_NODE:-cw04.cc.kek.jp}"
-if [[ ! "$calib_node" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
-  echo 'CALIB_NODE must be a hostname' >&2
-  exit 1
+# Follow the normal ssh kek configuration unless a node is explicitly requested.
+calib_node="${CALIB_NODE:-}"
+calib_ssh_opts=()
+if [ -n "$calib_node" ]; then
+  if [[ ! "$calib_node" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+    echo 'CALIB_NODE must be a hostname' >&2
+    exit 1
+  fi
+  calib_ssh_opts=(-o "HostName=${calib_node}")
 fi
 run=""
 particle_arg=""
@@ -34,7 +39,7 @@ fi
 if [ -n "$mode_arg" ]; then
   if [[ "$url" == *"?"* ]]; then url="${url}&mode=dc_tdc"; else url="${url}?mode=dc_tdc"; fi
 fi
-ssh -x -t -o "HostName=${calib_node}" -o ExitOnForwardFailure=yes -L "${port}:localhost:${port}" kek \
+ssh -x -t "${calib_ssh_opts[@]}" -o ExitOnForwardFailure=yes -L "${port}:localhost:${port}" kek \
   "/home/had/sryuta/JPARC2025E72/calibration/mip_web/mip_remote.sh ${run} ${particle_arg} ${mode_arg} --port ${port}" |
 while IFS= read -r line; do
   printf '%s\n' "$line"
