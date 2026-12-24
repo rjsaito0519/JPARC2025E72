@@ -492,6 +492,9 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
             )
         mark_d5_converged(a.run, pass_i, a.kaon, median_reason=median_reason,
                           position_tolerance_mm=getattr(a, "tol", DEFAULT_TOL))
+        calib_progress.note_substage(
+            a.run, "d5_align", f"pos[pass={pass_i}]", rc=runner.EXIT_OK, status="done",
+        )
         return True
     except (OSError, ValueError, KeyError) as error:
         calib_anomaly.remember_check_reason(
@@ -579,9 +582,6 @@ def _run_locked(a, s):
         runner.info(f"run_d5 pos exit={rc} → {action}")
         if action == STOP_OK:
             if finish_converged_pass(a, bcin_runlist, i, max_pass):
-                calib_progress.note_substage(
-                    a.run, "d5_align", f"pos[pass={i}]", rc=rc, status="done",
-                )
                 stop_with(action)
             return
         if action != DO_NEXT:

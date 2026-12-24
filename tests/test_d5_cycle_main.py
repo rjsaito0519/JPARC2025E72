@@ -91,7 +91,7 @@ class D5MainCycleTests(unittest.TestCase):
         self.p("refine_d5_translation.source_context", side_effect=self.translation_context)
         self.p("refine_d5_translation.validate_current_receipt", side_effect=self.valid_translation)
         self.p("common.lib.d5_residual_translation.validate_current_receipt", side_effect=self.valid_translation)
-        self.p("common.lib.calib_progress.note_substage")
+        self.progress = self.p("common.lib.calib_progress.note_substage")
         for name in ("info", "warn", "step"):
             self.p("iterate_d5_align.runner." + name)
 
@@ -210,6 +210,73 @@ class D5MainCycleTests(unittest.TestCase):
         self.assertEqual(error.exception.code, expected)
         self.assertFalse(self.positions, "D5 position checks were not consumed")
         self.assertFalse(self.fits, "BLC1 tuning/checks were not consumed")
+
+
+    def position_successes(self):
+        return [call for call in self.progress.call_args_list
+                if call.args[1] == "d5_align" and call.args[2].startswith("pos[")
+                and call.kwargs == {"rc": 0, "status": "done"}]
+
+    def assert_success_follows_verified_marker(self, run, step, stage, **kwargs):
+        if stage.startswith("pos[") and kwargs.get("status") == "done":
+            self.assertTrue(self.marker.is_file())
+            self.assertTrue(any(e[:2] == ("fit", "d5_align_verify") for e in self.events))
+            self.assertEqual(self.events[-1][:2], ("median", 2))
+
+    def test_position_success_is_once_after_final_verification_and_marker(self):
+        self.progress.side_effect = self.assert_success_follows_verified_marker
+        self.fits = [("d5_align_verify", 0, None)]
+        self.run_main(0, only_pass=2)
+        self.assertEqual(len(self.position_successes()), 1)
+        self.assertEqual(self.position_successes()[0].args[2], "pos[pass=2]")
+
+    def test_translation_closure_emits_success_after_fresh_position_and_verification(self):
+        self.positions = [3, 0]
+        self.fits = [("d5_align_verify", 0, None)]
+        self.progress.side_effect = self.assert_success_follows_verified_marker
+        original = align.refine_translation
+        calls = []
+        def translation_boundary(*args):
+            calls.append(True)
+            return True if len(calls) == 1 else original(*args)
+        with patch.object(align, "run_d5_position_values", return_value={"position_fit_ok": "1"}), \
+             patch.object(align, "refine_translation", side_effect=translation_boundary):
+            self.run_main(0, only_pass=2)
+        self.assertEqual(len(self.position_successes()), 1)
+        self.assertEqual(self.position_successes()[0].args[2], "pos[pass=2]")
+        self.assertEqual([e[0] for e in self.events if e[0] == "pos"], ["pos", "pos"])
+
+    def test_existing_convergence_reverification_emits_its_own_success(self):
+        self.fits = [("d5_align_verify", 0, None)]
+        self.run_main(0, only_pass=2)
+        self.progress.reset_mock()
+        self.events.clear()
+        self.positions = []
+        self.fits = [("d5_align_verify", 0, None)]
+        self.progress.side_effect = self.assert_success_follows_verified_marker
+        self.run_main(0)
+        self.assertEqual(len(self.position_successes()), 1)
+        self.assertEqual(self.position_successes()[0].args[2], "pos[pass=1]")
+        self.assertFalse(any(e[0] == "pos" for e in self.events))
+
+    def test_failed_or_held_verification_never_emits_position_success(self):
+        for rc in (1, 3):
+            with self.subTest(rc=rc):
+                self.progress.reset_mock()
+                self.positions = [0]
+                self.fits = [("d5_align_verify", rc, None)]
+                self.run_main(rc, only_pass=2)
+                self.assertFalse(self.position_successes())
+                self.assertFalse(self.marker.exists())
+
+    def test_failed_translation_closure_position_never_emits_success(self):
+        self.positions = [3, 1]
+        self.fits = []
+        with patch.object(align, "run_d5_position_values", return_value={"position_fit_ok": "1"}), \
+             patch.object(align, "refine_translation", return_value=True):
+            self.run_main(1, only_pass=2)
+        self.assertFalse(self.position_successes())
+        self.assertFalse(self.marker.exists())
 
     def test_not_converged_tunes_then_both_d5_decodes_use_updated_geometry(self):
         self.positions = [2, 0]
