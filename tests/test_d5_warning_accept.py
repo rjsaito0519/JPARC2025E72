@@ -13,6 +13,7 @@ PREPARE = r"""
 # Mock only scientific evidence and process observations; keep state/approval real.
 evidence={"position":"uncertain","warning":"D5 +/-10um not met"}
 manual=types.SimpleNamespace(
+    supports_reason=lambda reason:"d5_pos_uncertain_outside_tolerance:" in reason,
     build=mock.Mock(return_value=evidence),
     valid=mock.Mock(return_value=True),
     warning=lambda e:"D5 +/-10um not met; manual acceptance, not convergence")

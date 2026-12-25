@@ -213,7 +213,7 @@ class ManualReviewTests(unittest.TestCase):
     def test_pending_translation_does_not_relax_position_or_dc_guards(self):
         self.translation_fixture()
         self.fit.write_text(self.fit.read_text().replace(
-            "dy_b_err_mm 0.00915", "dy_b_err_mm 0.00001"))
+            "dy_b_err_mm 0.00915", "dy_b_err_mm 0"))
         with self.assertRaises(ValueError):
             self.build()
 
@@ -261,7 +261,7 @@ class ManualReviewTests(unittest.TestCase):
     def test_invalid_fit_and_updated_position_journal_rejected(self):
         for old, new in (("dy_b_fit_status 0", "dy_b_fit_status 1"),
                          ("dy_b_mm -0.01054", "dy_b_mm nan"),
-                         ("dy_b_err_mm 0.00915", "dy_b_err_mm 0.00001")):
+                         ("dy_b_err_mm 0.00915", "dy_b_err_mm 0")):
             before = self.fit.read_text()
             self.fit.write_text(before.replace(old, new))
             with self.assertRaises(ValueError):

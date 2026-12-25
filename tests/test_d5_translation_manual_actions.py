@@ -24,7 +24,7 @@ class ManualActionsTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.state = {"index": 0, "hold": {"id": "held", "reason": WRAPPER},
-                      "calib_particle": "kaon"}
+                      "calib_particle": "kaon", "opts": {"pass": 7}}
         self.evidence = {"reason": WRAPPER, "position": "bound"}
         self.find = self.stack.enter_context(mock.patch.object(
             calib_ops, "_find_held_state", return_value=(None, self.state)))
@@ -69,7 +69,7 @@ class ManualActionsTests(unittest.TestCase):
         self.assertNotIn("原因を解決して", text)
         self.assertNotIn("Refit してください", text)
         self.assertIn("パラメータ更新は保留のまま", text)
-        self.build.assert_called_once_with(3777, "K", WRAPPER)
+        self.build.assert_called_once_with(3777, "K", WRAPPER, expected_pass=7)
         self.proposal.assert_called_once_with(3777, self.state, self.evidence)
         self.qa.assert_called_once()
 
@@ -107,7 +107,7 @@ class ManualActionsTests(unittest.TestCase):
     def test_direct_existing_reason_remains_supported(self):
         self.state["hold"]["reason"] = DIRECT
         self.assertIsNotNone(self.preview(reason=DIRECT))
-        self.build.assert_called_once_with(3777, "K", DIRECT)
+        self.build.assert_called_once_with(3777, "K", DIRECT, expected_pass=7)
 
     def test_qa_resend_branch_does_not_build_proof(self):
         with mock.patch.object(approval, "_resendable_qa", return_value=("exec", {}, [])):

@@ -592,6 +592,11 @@ def run_dispatch(
                 d5_final_review.apply_final_manual_accept(
                     run, hold_id.removeprefix("final_"), subject_sha, user_id=user_id,
                 )
+            elif hold_id.startswith("gate_"):
+                from . import d5_final_review
+                d5_final_review.apply_gate_manual_accept(
+                    run, hold_id.removeprefix("gate_"), subject_sha, user_id=user_id,
+                )
             else:
                 cd.apply_d5_manual_accept(run, hold_id, subject_sha, user_id=user_id)
         except SystemExit as exc:

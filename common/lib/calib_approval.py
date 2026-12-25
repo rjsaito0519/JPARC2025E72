@@ -651,7 +651,8 @@ def valid_d5_manual_review(run, st):
     try:
         from . import d5_manual_review
         return (st.get("d5_manual_end") == d5_manual_end(st)
-                and d5_manual_review.valid(run, particle_suffix(st)[1], evidence))
+                and d5_manual_review.valid(run, particle_suffix(st)[1], evidence,
+                                          expected_pass=(st.get("opts") or {}).get("pass")))
     except (ImportError, OSError, ValueError, TypeError, KeyError):
         return False
 
@@ -688,7 +689,9 @@ def d5_manual_action_preview(run, step, index, hold_id, *, lane="", reason=""):
         if (not state or state.get("index") != index
                 or (state.get("hold") or {}).get("reason") != reason):
             return None
-        evidence = d5_manual_review.build(run, particle_suffix(state)[1], reason)
+        evidence = d5_manual_review.build(
+            run, particle_suffix(state)[1], reason,
+            expected_pass=(state.get("opts") or {}).get("pass"))
         proposed = d5_manual_review_proposal(run, state, evidence)
         subject = build_subject(run, proposed)
         if subject_missing(subject) or missing_slack_qa_deliveries(run, subject):
@@ -696,6 +699,19 @@ def d5_manual_action_preview(run, step, index, hold_id, *, lane="", reason=""):
         return {"evidence": evidence, "sha": subject_sha(evidence),
                 "warning": d5_manual_review.warning(evidence)}
     except (ImportError, OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def d5_gate_action_preview(run, index, hold_id, *, lane=""):
+    if lane != "d5" or not hold_id:
+        return None
+    try:
+        from . import calib_ops, d5_final_review
+        _path, state = calib_ops._find_held_state(run, hold_id)
+        if not state or state.get("index") != index:
+            return None
+        return d5_final_review.gate_preview(run, state)
+    except (OSError, ValueError, TypeError, KeyError):
         return None
 
 
@@ -1877,6 +1893,23 @@ def step_gate_action_blocks(
             "text": {"type": "plain_text", "text": "最良値を採用して終了"},
             "value": value,
         })
+    if step_s == "d5_pass":
+        review = d5_gate_action_preview(run, int(index), hold_s, lane=lane)
+        if review:
+            blocks[0]["text"]["text"] += "\n" + review["warning"]
+            blocks[1]["elements"].append({
+                "type": "button", "action_id": "calib_d5_accept_warning",
+                "text": {"type": "plain_text", "text": "警告付きで採用・完了"},
+                "value": f"{run_s}:gate_{hold_s}:{review['sha']}",
+                "confirm": {
+                    "title": {"type": "plain_text", "text": "未収束のD5を手動採用"},
+                    "text": {"type": "mrkdwn", "text": review["warning"] + (
+                        "\n表示した現在のQAと定数を採用して残りの反復を終了し、"
+                        "これを本人の最終承認として記録します。収束扱いにはしません。")},
+                    "confirm": {"type": "plain_text", "text": "警告を承知して採用"},
+                    "deny": {"type": "plain_text", "text": "戻る"},
+                },
+            })
     if step_s in ("hodo_hdprm", "hodo_t0"):
         blocks.append(mip_web_link_block(int(run), mode="t0" if step_s == "hodo_t0" else "hdprm"))
     if step_s == "dc_t0":

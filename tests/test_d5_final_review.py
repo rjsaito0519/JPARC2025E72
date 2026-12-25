@@ -177,6 +177,17 @@ class FinalReviewTests(unittest.TestCase):
             self.accept()
         self.cd.write_state.assert_not_called()
 
+    def test_completed_rc0_without_technical_hold_uses_bound_native_pass(self):
+        self.state.update(rc=0, hold={})
+        write_json(self.path, self.state)
+        result = final.preview(3777, self.state)
+        self.assertEqual(result["evidence_sha"], self.evidence_sha)
+        self.assertEqual(self.build.call_args.kwargs["expected_pass"], 10)
+        self.assertEqual(self.build.call_args.args[2], final.d5_manual_review.THRESHOLD_REASON)
+        state, lane = self.accept()
+        self.assertEqual((state["status"], lane), ("approved", "d5"))
+        self.assertEqual(state["rc"], 0)
+
     def test_native_approval_failure_propagates_without_faking_success(self):
         self.cd.do_approve.side_effect = SystemExit(1)
         with self.assertRaises(SystemExit):

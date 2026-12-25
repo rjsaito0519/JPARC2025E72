@@ -18,6 +18,7 @@ from . import config, d5_alignment_proof, dcgeo_scope, dc_residual_summary, inpu
 REASON = "d5_pos_uncertain_outside_tolerance:"
 POLICY = "d5_position_uncertain_human_exception_v1"
 DC_TOLERANCE_MM = 0.005
+THRESHOLD_REASON = "d5_position_threshold_review: completed native QA; no position update"
 
 
 def _require(value, message):
@@ -192,7 +193,7 @@ def _latest_qa(run, particle):
     return {mode: (path, data) for mode, (_, path, data) in selected.items()}
 
 
-def _qa(run, particle, roots, geometry, fit):
+def _qa(run, particle, roots, geometry, fit, expected_pass=None):
     selected = _latest_qa(run, particle)
     pin = qa_session.file_sha256(geometry)
     label = "kaon" if particle == "K" else "pion"
@@ -223,11 +224,14 @@ def _qa(run, particle, roots, geometry, fit):
     pos, plane = selected["pos_review"][1], selected["plane_resi_qa"][1]
     _require(pos["meta"].get("d5_pass") == plane["meta"].get("d5_pass")
              and type(pos["meta"].get("d5_pass")) is int, "QA pass mismatch")
+    if expected_pass is not None:
+        _require(type(expected_pass) is int and pos["meta"]["d5_pass"] == expected_pass,
+                 "QA pass differs from the current native D5 step")
     _require(_time(pos["finished_at"]) <= _time(plane["started_at"]), "layer QA precedes position QA")
     return result
 
 
-def _position(run, particle, roots, geometry, folder):
+def _position(run, particle, roots, geometry, folder, reason=None):
     fit = Path(config.WORK_DIR) / "d5_align" / f"run{run:05d}" / f"d5_pos_review_run{run:05d}_{particle}.txt"
     pairs = [line.split(None, 1) for line in fit.read_text().splitlines()]
     kv = {pair[0]: pair[1] for pair in pairs if len(pair) == 2}
@@ -245,18 +249,20 @@ def _position(run, particle, roots, geometry, folder):
     values["dy_err"] = max(values["dy_err_a"], values["dy_err_b"])
     tol = d5_alignment_proof.POSITION_TOLERANCE_MM
     outside = [key for key in ("dy_a", "dy_b", "s") if abs(values[key]) > tol + 1.e-12]
-    _require(outside and "s" not in outside and all(
-        abs(values[key]) <= 2 * values["dy_err_" + key[-1]] for key in outside),
-        "only uncertain dy excursions are eligible for this manual exception")
+    _require(outside, "native position measurements meet the fixed tolerance")
     fields, detail = _journal(folder / f"d5_pos_{particle}.txt", "BLC1")
     expected = _apply([qa_session.input_token(roots[k]) for k in ("d5", "reference")],
                       {"BLC1a": [values["s"], values["dy_a"]], "BLC1b": [-values["s"], values["dy_b"]]})
     _require(fields[3] == "settled" and detail.get("apply") == expected
              and detail.get("position_policy") == d5_alignment_proof.POSITION_POLICY
-             and detail.get("usable_measurement") == "0"
-             and _finite(detail.get("tol_mm")) == tol, "latest position journal is not a current uncertain check")
+             and detail.get("usable_measurement") in ("0", "1")
+             and _finite(detail.get("tol_mm")) == tol,
+             "latest position journal is not a current unchanged threshold check")
     for key, name in (("dy_a", "dy_a"), ("dy_b", "dy_b"), ("s", "s"), ("dy_err", "err")):
         _require(abs(_finite(detail.get(name)) - values[key]) <= 5.1e-6, "position journal/fit values differ")
+    if reason and reason.startswith("alignment_no_best_improvement:"):
+        _require(reason in fields[4].split(" apply=", 1)[0],
+                 "native no-improvement reason differs from the current journal")
     score = max(abs(values[key]) for key in ("dy_a", "dy_b", "s")) / tol
     _require(math.isclose(_finite(fields[2]), score, rel_tol=1.e-5), "position journal score mismatch")
     return fit, {"values_mm": values, "outside": outside, "tolerance_mm": tol,
@@ -339,7 +345,7 @@ def _dc(run, particle, roots, folder):
 
 
 def normalize_reason(reason):
-    """Accept only the native uncertain-position reason and its exact CHECK wrapper."""
+    """Admit exact threshold diagnostics; build still validates all current QA."""
     _require(isinstance(reason, str), "unsupported manual exception reason")
     wrapper = "step d5_pass EXIT_CHECK (rc=3): "
     translation = (r"write_blocked:d5_translation "
@@ -349,6 +355,11 @@ def normalize_reason(reason):
     if reason.startswith(wrapper):
         reason = reason[len(wrapper):]
     number = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    if reason == THRESHOLD_REASON:
+        return reason
+    if re.fullmatch(rf"alignment_no_best_improvement: [0-9]+ measurements without "
+                    rf"a new best; best={number}um current={number}um", reason):
+        return reason
     measurement = rf"dy_[ab]={number}um err={number}um"
     detail = (rf"{re.escape(REASON)} {measurement}(?:, {measurement})?"
               rf"; (?:tolerance={number}um; )?no position update")
@@ -432,7 +443,7 @@ def _translation_evidence(run, particle, reason, root):
             "artifacts": result["artifacts"]}
 
 
-def build(run, particle, reason):
+def build(run, particle, reason, *, expected_pass=None):
     """Build current immutable review metadata, or raise ValueError; never adopt."""
     reason = normalize_reason(reason)
     _require(particle in ("Pi", "K"), "particle must be Pi or K")
@@ -446,8 +457,8 @@ def build(run, particle, reason):
         geometry_pin = _pin(geometry)
         translation = _translation_evidence(run, particle, reason, roots["d5"])
         params = _inputs(run, particle, roots, geometry)
-        fit, position = _position(run, particle, roots, geometry, folder)
-        qa = _qa(run, particle, roots, geometry, fit)
+        fit, position = _position(run, particle, roots, geometry, folder, reason)
+        qa = _qa(run, particle, roots, geometry, fit, expected_pass=expected_pass)
         dc = _dc(run, particle, roots, folder)
         _require(before == {key: qa_session.input_token(path) for key, path in roots.items()}
                  and geometry_pin == _pin(geometry), "inputs changed during manual review")
@@ -464,13 +475,14 @@ def build(run, particle, reason):
         raise ValueError("manual D5 review evidence unavailable: " + str(error)) from error
 
 
-def valid(run, particle, evidence):
+def valid(run, particle, evidence, *, expected_pass=None):
     """Recompute every binding, including QA; approval itself does not alter it."""
     try:
         return (isinstance(evidence, dict) and type(evidence.get("schema")) is int
                 and evidence["schema"] == 1
                 and json.dumps(evidence, sort_keys=True, allow_nan=False)
-                == json.dumps(build(run, particle, evidence.get("reason")), sort_keys=True, allow_nan=False))
+                == json.dumps(build(run, particle, evidence.get("reason"), expected_pass=expected_pass),
+                              sort_keys=True, allow_nan=False))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
