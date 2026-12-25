@@ -113,5 +113,48 @@ class CommentTests(unittest.TestCase):
                 self.assertNotIn("keep tags", str(update["values"]))
 
 
+class MetadataRefreshTests(unittest.TestCase):
+    def test_metadata_refresh_never_rechecks_or_redates_calibration(self):
+        from unittest.mock import Mock, patch
+        old = {"run": 7, "run_key": "run00007", "sources": {},
+               "fields": {"title": "Physics Run", "date": "2026/12/24"},
+               "snapshot": {"consistent": True, "label": "較正完了", "parent": None, "lanes": {}},
+               "checked_at": "verified-earlier", "attempted_at": "attempted-earlier",
+               "last_success": {"d5": "earlier"}, "issues": []}
+        snapshotter = Mock(side_effect=AssertionError("must not revalidate historical QA"))
+        with patch.object(run_ledger, "hodo_group_memberships",
+                          side_effect=AssertionError("must not revalidate group QA")):
+            result = run_ledger.build_ledger([], {"runs": {"7": old}}, runs=[7],
+                                              now="new-source-check", snapshotter=snapshotter,
+                                              metadata_only=True)
+        record = result["runs"]["7"]
+        self.assertEqual(record["snapshot"], old["snapshot"])
+        self.assertEqual(record["checked_at"], "verified-earlier")
+        self.assertEqual(record["attempted_at"], "attempted-earlier")
+        self.assertEqual(record["metadata_updated_at"], "new-source-check")
+        snapshotter.assert_not_called()
+
+    def test_new_metadata_row_has_no_calibration_verification_time(self):
+        from unittest.mock import patch
+        with patch.object(run_ledger, "hodo_group_memberships", side_effect=AssertionError):
+            result = run_ledger.build_ledger([], runs=[7], now="now", metadata_only=True)
+        record = result["runs"]["7"]
+        self.assertEqual(record["checked_at"], "")
+        self.assertEqual(record["attempted_at"], "")
+        self.assertFalse(record["snapshot"]["consistent"])
+        self.assertEqual(run_ledger.sheet_row(record)["較正状態"], "未連携")
+
+    def test_sheet_calibration_cells_are_preserved_exactly_by_run_key(self):
+        table = {"headers": HEADERS, "rows": {"run00007": {
+            "values": ["prior-"+name for name in HEADERS]}}}
+        records = [{"run_key": "run00007", "開始": "new start", "取得コメント": "new comment",
+                    "較正状態": "do not replace prior status", "ローカル最終確認": "do not advance"}]
+        result = run_ledger.preserve_calibration_cells(records, table)[0]
+        self.assertEqual(result["開始"], "new start")
+        self.assertEqual(result["取得コメント"], "new comment")
+        for name in ("較正状態", "Hodo", "D5", "ローカル最終確認", "要確認"):
+            self.assertEqual(result[name], "prior-"+name)
+
+
 if __name__ == "__main__":
     unittest.main()

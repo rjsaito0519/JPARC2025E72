@@ -413,7 +413,7 @@ class FakeSheets(SheetsClient):
                 index = next((index for index, row in enumerate(self.grid)
                               if column < len(row) and row[column] == item['attached_key']), None)
                 if index is not None:
-                    metadata.append({'metadataId': identifier, 'metadataKey': 'e72_run_key_v1',
+                    metadata.append({'metadataId': identifier, 'metadataKey': item.get('key', 'e72_run_key_v1'),
                                      'metadataValue': item['value'], 'location': {'dimensionRange': {
                                          'sheetId': 0, 'dimension': 'ROWS', 'startIndex': index, 'endIndex': index+1}}})
         return {'sheets': [{'properties': {'sheetId': 0, 'title': 'Test', 'gridProperties': {
@@ -435,7 +435,7 @@ class FakeSheets(SheetsClient):
                     index = item['location']['dimensionRange']['startIndex']
                     column = self.grid[0].index('run_key')
                     identifier = max(self._row_meta, default=0)+1
-                    self._row_meta[identifier] = {'value': item['metadataValue'], 'attached_key': self.grid[index][column]}
+                    self._row_meta[identifier] = {'value': item.get('metadataValue', ''), 'key': item['metadataKey'], 'attached_key': self.grid[index][column]}
                 elif 'deleteDeveloperMetadata' in update:
                     identifier = update['deleteDeveloperMetadata']['dataFilter']['developerMetadataLookup']['metadataId']
                     self._row_meta.pop(identifier, None)

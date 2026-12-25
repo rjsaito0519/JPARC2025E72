@@ -150,6 +150,39 @@ def plan_updates(grid, records, title):
 
 
 #_____________________________________________________________________________
+LEGACY_ROW_METADATA_KEY = 'e72_run_key_v1'
+ROW_METADATA_PREFIX = '~'
+
+
+def row_metadata_key(key):
+    number = int(key[3:])
+    if number <= 0 or key != run_key(number):
+        raise ValueError('Invalid canonical metadata run key')
+    digits = ''
+    while number:
+        number, digit = divmod(number, 36)
+        digits = '0123456789abcdefghijklmnopqrstuvwxyz'[digit] + digits
+    return ROW_METADATA_PREFIX + digits
+
+
+def decode_row_metadata_key(marker):
+    try:
+        number = int(marker[len(ROW_METADATA_PREFIX):], 36)
+        key = run_key(number)
+        return key if row_metadata_key(key) == marker else None
+    except (ValueError, TypeError):
+        return None
+
+
+def metadata_sheet_id(item):
+    location = item.get('location', {})
+    if 'dimensionRange' in location:
+        return location['dimensionRange'].get('sheetId', 0)
+    if 'sheetId' in location or location.get('locationType') == 'SHEET':
+        return location.get('sheetId', 0)
+    return None
+
+
 class SheetsClient:
     def __init__(self, destination, credential_file, *, sources=(), max_requests=30):
         self.destination = spreadsheet_id(destination)
@@ -269,47 +302,72 @@ class SheetsClient:
                 'sheetId': sheet_id, 'rows': pending, 'fields': 'userEnteredValue'}}]})
 
     def row_ids(self, title, keys, sheet_id):
-        # Metadata follows rows during a sort/insert. Verify the initial association before using it.
+        # Compact keys keep the same metadata IDs and sort-safe row association.
+        created = set()
+        pending = None
         for attempt in range(2):
             document = self.request('POST', '/developerMetadata:search', {'dataFilters': [
-                {'developerMetadataLookup': {'metadataKey': 'e72_run_key_v1', 'visibility': 'DOCUMENT'}}]})
+                {'developerMetadataLookup': {'visibility': 'DOCUMENT'}}]})
             table = read_table(self.read(title))
-            found = {}
-            for match in document.get('matchedDeveloperMetadata', []):
-                item = match['developerMetadata']
+            found, formats = {}, {}
+            entries = [match['developerMetadata']
+                       for match in document.get('matchedDeveloperMetadata', [])]
+            for item in entries:
+                marker = item.get('metadataKey', '')
+                compact = marker.startswith(ROW_METADATA_PREFIX)
+                if marker == LEGACY_ROW_METADATA_KEY:
+                    key = item.get('metadataValue')
+                elif compact and not item.get('metadataValue'):
+                    key = decode_row_metadata_key(marker)
+                    if key is None:
+                        continue
+                else:
+                    continue
                 location = item.get('location', {}).get('dimensionRange', {})
-                if item.get('metadataKey') != 'e72_run_key_v1' or location.get('sheetId', 0) != sheet_id:
+                if location.get('sheetId', 0) != sheet_id:
                     continue
                 if location.get('dimension') != 'ROWS' or location.get('endIndex', 0)-location.get('startIndex', 0) != 1:
                     raise RuntimeError('Invalid ledger row metadata')
-                key = item.get('metadataValue')
-                if key in found:
+                schema = 'compact' if compact else 'legacy'
+                if (key, schema) in formats:
                     raise RuntimeError('Duplicate ledger row metadata; no value updates performed')
+                formats[(key, schema)] = item['metadataId']
                 row = table['rows'].get(key)
                 if row is None or row['number'] != location.get('startIndex', 0)+1:
-                    self.request('POST', ':batchUpdate', {'requests': [{'deleteDeveloperMetadata': {
-                        'dataFilter': {'developerMetadataLookup': {'metadataId': item['metadataId']}}}}]})
-                    raise RuntimeError('Row metadata/key association changed; tag removed without value updates; rerun sync')
-                found[key] = item['metadataId']
+                    if not compact or key in created:
+                        self.request('POST', ':batchUpdate', {'requests': [{'deleteDeveloperMetadata': {
+                            'dataFilter': {'developerMetadataLookup': {'metadataId': item['metadataId']}}}}]})
+                    raise RuntimeError('Row metadata/key association changed; no value updates performed; rerun sync')
+                if key not in found or compact:
+                    found[key] = item['metadataId']
             missing = set(keys)-set(found)
             if not missing:
                 return found, table
             if attempt:
-                raise RuntimeError('Row metadata creation unconfirmed; retry sync')
+                reason = f'; {pending}' if pending else ''
+                raise RuntimeError('Row metadata creation unconfirmed; retry sync'+reason)
+            characters = sum(len(item.get('metadataKey', ''))+len(item.get('metadataValue', ''))
+                             for item in entries
+                             if metadata_sheet_id(item) == sheet_id)
+            if characters + sum(len(row_metadata_key(key)) for key in missing) > 30000:
+                raise RuntimeError('Ledger row metadata storage limit reached; no value updates performed')
             requests = []
             for key in sorted(missing):
                 row = table['rows'].get(key)
                 if row is None:
                     raise RuntimeError('Run disappeared before metadata association; retry sync')
                 requests.append({'createDeveloperMetadata': {'developerMetadata': {
-                    'metadataKey': 'e72_run_key_v1', 'metadataValue': key, 'visibility': 'DOCUMENT',
+                    'metadataKey': row_metadata_key(key), 'visibility': 'DOCUMENT',
                     'location': {'dimensionRange': {'sheetId': sheet_id, 'dimension': 'ROWS',
                                                    'startIndex': row['number']-1, 'endIndex': row['number']}}}}})
-            try:
-                self.request('POST', ':batchUpdate', {'requests': requests})
-            except RuntimeError:
-                # The following read resolves lost responses without creating duplicate metadata.
-                pass
+            created.update(missing)
+            for offset in range(0, len(requests), 500):
+                try:
+                    self.request('POST', ':batchUpdate', {'requests': requests[offset:offset+500]})
+                except RuntimeError as error:
+                    # Resolve lost responses before attempting any additional creation.
+                    pending = error
+                    break
         raise RuntimeError('Could not resolve ledger row metadata')
 
     def publish(self, title, plan):

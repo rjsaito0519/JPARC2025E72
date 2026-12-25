@@ -195,6 +195,7 @@ def main(argv=None, *, _skip_queue=False):
     parser.add_argument('--config', type=Path, default=Path.home()/'.config/e72/run-ledger.yml')
     parser.add_argument('--write', action='store_true', help='Write machine-owned cells, then read back by run key')
     parser.add_argument('--local-only', action='store_true', help='Fetch sources and export locally, without Google authentication')
+    parser.add_argument('--metadata-only', action='store_true', help='Refresh runbook/comment metadata while retaining calibration status and verification times')
     parser.add_argument('--tab', help='Override destination tab; use a test tab for the first write')
     parser.add_argument('--runs', help='Comma-separated runs or ranges, e.g. 2489,2977-2978')
     parser.add_argument('--layout-only', action='store_true', help='Remove the separate date column and arrange run datetimes and Hodo group columns')
@@ -203,6 +204,8 @@ def main(argv=None, *, _skip_queue=False):
         parser.error('--write and --local-only are mutually exclusive')
     if args.layout_only and args.local_only:
         parser.error('--layout-only cannot be combined with --local-only')
+    if args.layout_only and args.metadata_only:
+        parser.error('--layout-only cannot be combined with --metadata-only')
     if args.layout_only and args.runs:
         parser.error('--layout-only does not take --runs')
     settings = yaml.safe_load(args.config.expanduser().read_text())
@@ -230,7 +233,7 @@ def main(argv=None, *, _skip_queue=False):
         runs = sorted({run for value in args.runs.split(',') for run in run_ledger.parse_run_cell(value)})
     client = None
     destination_id = run_ledger.spreadsheet_id(destination) if destination else 'local-only'
-    if args.write and runs is not None and not _skip_queue:
+    if args.write and runs is not None and not _skip_queue and not args.metadata_only:
         queue_path = cache/'sheets-sync-pending.json'
         _target_key, request_generation = enqueue_sync_runs(queue_path, destination_id, title, runs)
 
@@ -283,12 +286,13 @@ def main(argv=None, *, _skip_queue=False):
         old_path = cache/'ledger.json'
         previous = json.loads(old_path.read_text()) if old_path.exists() else None
         comments = None
+        metadata_options = {'metadata_only': True} if args.metadata_only else {}
         if settings.get('comment_file'):
             from common.lib.daq_comments import parse_comments, apply_comments
             comment_path = Path(settings['comment_file']).expanduser()
             comments = parse_comments(comment_path.read_text(encoding='utf-8'))
         refreshed = run_ledger.refresh_sources(sources, cache)
-        ledger = run_ledger.build_ledger(refreshed, previous, runs=runs, junk_runs=junk_runs)
+        ledger = run_ledger.build_ledger(refreshed, previous, runs=runs, junk_runs=junk_runs, **metadata_options)
         if comments is not None:
             ledger = apply_comments(ledger, comments)
         # Source/snapshot progress remains usable even when Google authentication or publication fails.
@@ -312,11 +316,14 @@ def main(argv=None, *, _skip_queue=False):
             if runs is None:
                 extra_runs = {int(key[3:]) for key in observed['rows']}-{int(number) for number in ledger['runs']}
                 if extra_runs:
-                    extra = run_ledger.build_ledger(refreshed, ledger, runs=extra_runs, now=ledger['updated_at'], junk_runs=junk_runs)
+                    extra = run_ledger.build_ledger(refreshed, ledger, runs=extra_runs, now=ledger['updated_at'], junk_runs=junk_runs, **metadata_options)
                     ledger = apply_comments(extra, comments) if comments is not None else extra
                     records = [run_ledger.sheet_row(row) for _, row in sorted(ledger['runs'].items(), key=lambda item: int(item[0]))]
                     write_json(old_path, ledger)
                     write_json(cache/'export.json', {'rows': records, 'source_errors': ledger['source_errors'], 'generated_at': ledger['updated_at']})
+            if args.metadata_only:
+                records = run_ledger.preserve_calibration_cells(records, observed)
+                write_json(cache/'export.json', {'rows': records, 'source_errors': ledger['source_errors'], 'generated_at': ledger['updated_at']})
             plan = plan_updates(grid, records, title)
             write_json(cache/'plan.json', {key: value for key, value in plan.items() if key != 'records'})
             layout = ', '.join(f"{move['name']} after {move['after']}" for move in plan.get('column_moves', []))
@@ -332,7 +339,7 @@ def main(argv=None, *, _skip_queue=False):
             from common.lib.run_ledger_style import apply_style
             receipt['style_changed'] = apply_style(client, title)
             receipt['requests'] = client.requests
-            receipt.update(ok=True, at=run_ledger.utc_now(), tab=title)
+            receipt.update(ok=True, at=run_ledger.utc_now(), tab=title, metadata_only=args.metadata_only)
             write_json(cache/'last_publish.json', receipt)
             write_json(cache/'last_publish_success.json', receipt)
             _safe_print(f"Verified {len(records)} runs by key; API calls: {client.requests}")

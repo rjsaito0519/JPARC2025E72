@@ -419,7 +419,7 @@ def _d5_coordinator_context(run, snapshot, evidence):
 
 
 #_____________________________________________________________________________
-def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapshot.snapshot_run, now=None, junk_runs=()):
+def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapshot.snapshot_run, now=None, junk_runs=(), metadata_only=False):
     now = now or utc_now()
     previous = previous or {'runs': {}}
     old_runs = previous.get('runs') or {}
@@ -438,7 +438,7 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
     output = dict(old_runs)
     partial_errors = [result['source']['name'] for result in sources if not result['ok']]
     calibration_candidates = prephysics_runs(sources)
-    hodo_groups = hodo_group_memberships()
+    hodo_groups = {} if metadata_only else hodo_group_memberships()
     for run in sorted(all_runs):
         old = old_runs.get(str(run)) or {}
         observations = dict(old.get('sources') or {})
@@ -466,6 +466,20 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
                   '元シートに不在' if presence and all(value == 'absent' for value in presence) else
                   '範囲行を展開' if any(record['is_range'] for row in observations.values() for record in row['records']) else
                   '取得済み' if presence else '元情報未確認')
+        if metadata_only:
+            # Acquisition metadata does not constitute a new calibration check.
+            record = dict(old) if old else {
+                'snapshot': {'consistent': False, 'label': '未連携', 'parent': None, 'lanes': {}},
+                'checked_at': '', 'attempted_at': '', 'last_success': {}, 'issues': [],
+            }
+            record.update(run=run, run_key=run_key(run), source_status=status,
+                          sources=observations, fields=fields, conflicts=conflicts,
+                          source_value_state=source_value_state, metadata_updated_at=now)
+            record['usage'], record['usage_reason'] = classify_usage(
+                run, fields['title'], calibration_candidates, junk_runs,
+            )
+            output[str(run)] = record
+            continue
         snapshot = snapshotter(run)
         d5_bcin_provenance = calib_d5_provenance.derive(run, snapshot)
         display_input = calib_d5_provenance.display_view(snapshot, d5_bcin_provenance)
@@ -647,6 +661,30 @@ def sheet_row(record):
         else:
             result[column] = (state['label'] + f" [{state.get('particle', '?')}] {state.get('step') or ''}") if state else '未連携'
     return result
+
+
+# Source-only refreshes preserve every existing calibration/status cell by key.
+METADATA_HEADERS = {
+    'run_key', 'run番号', '元情報', '開始', '終了', '所要時間', '粒子',
+    '運動量(原文)', 'タイトル', '元シートメモ', '元情報最終成功', '出典',
+    '用途', '分類根拠', '取得コメント', '取得記録',
+}
+
+
+def preserve_calibration_cells(records, table):
+    preserved = []
+    headers = table['headers']
+    for original in records:
+        record = dict(original)
+        row = table['rows'].get(record['run_key'])
+        if row:
+            for name in MACHINE_HEADERS:
+                if name in METADATA_HEADERS or name not in headers:
+                    continue
+                column = headers.index(name)
+                record[name] = str(row['values'][column]) if column < len(row['values']) else ''
+        preserved.append(record)
+    return preserved
 
 
 #_____________________________________________________________________________
