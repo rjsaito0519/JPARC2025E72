@@ -1,5 +1,8 @@
 import datetime
 import fcntl
+import os
+import secrets
+import stat
 import shutil
 import sys
 import time
@@ -58,6 +61,31 @@ def backup_file(path):
     shutil.copy2(path, dst)
     print(f"backup: {dst}")
     return dst
+
+
+def _atomic_parameter_bytes(path, data, *, mode=None):
+    """Publish only a fully written file; a quota failure leaves the old target intact."""
+    path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    staged = path.with_name("." + path.name + ".write_" + secrets.token_hex(8))
+    fd = None
+    try:
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as stream:
+            fd = None
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if staged.exists():
+            staged.unlink()
 
 
 class ParamFile:
@@ -166,12 +194,16 @@ class ParamFile:
         if target_path is None:
             target_path = self.path
         backup_file(target_path)
-        with open(target_path, 'w') as f:
-            f.write(self.serialized_text())
+        _atomic_parameter_bytes(target_path, self.serialized_text().encode("utf-8"))
 
     @staticmethod
     def create_from_template(template_path: Path, target_path: Path):
+        template_path, target_path = Path(template_path), Path(target_path)
         if not target_path.exists():
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(template_path, target_path)
+            data = template_path.read_bytes()
+            if not data.strip():
+                raise ValueError(f"Empty parameter template: {template_path.name}")
+            _atomic_parameter_bytes(
+                target_path, data, mode=stat.S_IMODE(template_path.stat().st_mode),
+            )
         return ParamFile(target_path)
