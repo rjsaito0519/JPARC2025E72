@@ -247,15 +247,15 @@ draw_peak_overview(TCanvas* canvas, const Core fits[4][8], const Core exclusive[
   panels->Draw();
   panels->Divide(2, 2, 0.008, 0.008);
   TGraph* legend_graphs[2] = {nullptr, nullptr};
-  TLine* legend_limit = nullptr;
+  TLine* legend_limits[2] = {nullptr, nullptr};
   for (std::size_t d = 0; d < kDets.size(); ++d) {
     panels->cd(d + 1);
     gPad->SetLeftMargin(0.14);
-    gPad->SetRightMargin(0.04);
+    gPad->SetRightMargin(0.13);
     gPad->SetBottomMargin(0.15);
     gPad->SetTopMargin(0.23);
     gPad->SetGridy();
-    Double_t extent = 7.5;
+    Double_t extent = 12.5;
     Int_t valid[2] = {0, 0}, outside[2] = {0, 0};
     for (Int_t k = 0; k < 2; ++k)
       for (Int_t p = 0; p < 8; ++p) {
@@ -284,13 +284,23 @@ draw_peak_overview(TCanvas* canvas, const Core fits[4][8], const Core exclusive[
     auto* zero = new TLine(-0.5, 0., 7.5, 0.);
     zero->SetLineColor(kGray + 2);
     zero->Draw("same");
-    for (const Double_t limit : {-tolerance, tolerance}) {
-      auto* line = new TLine(-0.5, limit, 7.5, limit);
-      line->SetLineColor(kRed + 1);
-      line->SetLineStyle(2);
-      line->SetLineWidth(2);
-      line->Draw("same");
-      legend_limit = line;
+    for (Int_t reference = 0; reference < 2; ++reference) {
+      const Double_t guide = reference == 0 ? tolerance : 10.;
+      const Color_t color = reference == 0 ? kRed + 1 : kViolet + 1;
+      for (const Double_t limit : {-guide, guide}) {
+        auto* line = new TLine(-0.5, limit, 7.5, limit);
+        line->SetLineColor(color);
+        line->SetLineStyle(reference == 0 ? 2 : 3);
+        line->SetLineWidth(2);
+        line->Draw("same");
+        legend_limits[reference] = line;
+        TLatex label;
+        label.SetTextFont(42);
+        label.SetTextSize(0.032);
+        label.SetTextAlign(12);
+        label.SetTextColor(color);
+        label.DrawLatex(7.65, limit, Form("%+g #mum", limit));
+      }
     }
     for (Int_t k = 0; k < 2; ++k) {
       auto* graph = peak_graph(peaks[d][k], 1000., k == 0 ? -0.08 : 0.08);
@@ -329,21 +339,22 @@ draw_peak_overview(TCanvas* canvas, const Core fits[4][8], const Core exclusive[
       info.DrawLatex(0.14, 0.78, "Exclusive unavailable: " + unavailable_planes(peaks[d][1]));
   }
   canvas->cd();
-  auto* legend = new TLegend(0.12, 0.895, 0.92, 0.94);
-  legend->SetNColumns(3);
+  auto* legend = new TLegend(0.12, 0.89, 0.92, 0.945);
+  legend->SetNColumns(2);
   legend->SetBorderSize(0);
   legend->SetFillStyle(0);
   legend->SetTextSize(0.018);
   legend->AddEntry(legend_graphs[0], "D5 fit (hit included)", "lp");
   legend->AddEntry(legend_graphs[1], "Exclusive (hit left out)", "lp");
-  legend->AddEntry(legend_limit, "Display reference #pm5 #mum", "l");
+  legend->AddEntry(legend_limits[0], "Display reference #pm5 #mum", "l");
+  legend->AddEntry(legend_limits[1], "Display reference #pm10 #mum", "l");
   legend->Draw();
   TLatex footer;
   footer.SetNDC();
   footer.SetTextFont(42);
   footer.SetTextSize(0.014);
   footer.DrawLatex(0.06, 0.023,
-      "Native DC Gaussian centers; unavailable: no point. Display #pm5 #mum; D5 position correction criterion: 10 #mum.");
+      "Native DC Gaussian centers; unavailable: no point. Display #pm5 and #pm10 #mum; D5 position correction criterion: 10 #mum.");
   canvas->Print(pdf, "Title:D5 residual peak overview");
 }
 
