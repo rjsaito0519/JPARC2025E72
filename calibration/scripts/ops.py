@@ -59,7 +59,7 @@ def parse_args():
         "command",
         choices=(
             "status", "stop", "resume", "rewind", "recover", "refresh-qa", "hold",
-            "decide", "approve", "revoke", "reconcile", "refresh-parent", "repair-worker",
+            "decide", "approve", "revoke", "reconcile", "refresh-parent", "repair-worker", "repair-hodo",
         ),
     )
     p.add_argument("run", type=int, help="run number")
@@ -107,6 +107,28 @@ def main():
     a = parse_args()
     if a.run < 1:
         runner.fail("run must be >= 1")
+
+    if a.command == "repair-hodo":
+        import json
+        from common.lib import calib_abandoned_hodo
+        if a.lane != "hodo" or not a.reason:
+            runner.fail("repair-hodo requires --lane hodo and --reason")
+        try:
+            if a.dry_run:
+                result = calib_abandoned_hodo.inspect(a.run)
+            else:
+                if a.repair_pin is None:
+                    runner.fail("repair-hodo requires --repair-pin from a dry inspection")
+                receipt = json.loads(a.repair_pin.read_text())
+                if receipt.get("run") != a.run:
+                    raise ValueError("Inspection receipt targets another run")
+                result = calib_abandoned_hodo.repair(
+                    a.run, expected_pin=receipt["pin"], reason=a.reason,
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            runner.fail(str(error))
+        print(json.dumps(result, sort_keys=True))
+        return
 
     if a.command == "repair-worker":
         import json

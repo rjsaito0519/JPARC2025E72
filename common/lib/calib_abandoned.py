@@ -53,7 +53,7 @@ def _read(path):
 
 
 def _paths(run, lane):
-    if type(run) is not int or run <= 0 or lane not in ("bcin", "bcout", "d5"):
+    if type(run) is not int or run <= 0 or lane not in ("bcin", "bcout", "d5", "hodo"):
         raise ValueError("A positive run and a batch DC/D5 lane are required")
     base = Path(config.OUTPUT_DIR)/"calib"/f"run{run:05d}"/"lanes"/lane
     return base, base/"calib_dispatch_state.json", base/"worker_authority.json"
@@ -167,6 +167,8 @@ def _snapshot(run, lane):
 
 
 def _eligible(run, lane, state, authority):
+    if lane == "hodo":
+        raise ValueError("Use boot-change-only calib_abandoned_hodo API")
     if ((state.get("plan") or {}).get("local") is not False
             or (state.get("plan") or {}).get("auto") is True
             or state.get("approval_mode") == "auto"):
