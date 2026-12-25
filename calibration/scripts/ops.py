@@ -59,7 +59,7 @@ def parse_args():
         "command",
         choices=(
             "status", "stop", "resume", "rewind", "recover", "refresh-qa", "hold",
-            "decide", "approve", "revoke", "reconcile", "refresh-parent",
+            "decide", "approve", "revoke", "reconcile", "refresh-parent", "repair-worker",
         ),
     )
     p.add_argument("run", type=int, help="run number")
@@ -95,6 +95,8 @@ def parse_args():
                    help="recover: explicit obsolete runmanager_local attempt directory")
     p.add_argument("--resume-after-recovery", action="store_true",
                    help="recover: rewind the interrupted stage and resume with manual gates")
+    p.add_argument("--repair-pin", type=Path,
+                   help="repair-worker: private JSON receipt from the dry inspection")
     p.add_argument("--note", default=None, help="decide/approve note")
     p.add_argument("--reason", default=None, help="hold/revoke reason")
     return p.parse_args()
@@ -105,6 +107,30 @@ def main():
     a = parse_args()
     if a.run < 1:
         runner.fail("run must be >= 1")
+
+    if a.command == "repair-worker":
+        import json
+        from common.lib import calib_abandoned
+        if not a.lane or not a.reason:
+            runner.fail("repair-worker requires --lane and --reason; preserves all undecided QA")
+        try:
+            if a.dry_run:
+                result = calib_abandoned.inspect(a.run, a.lane)
+            else:
+                if a.repair_pin is None:
+                    runner.fail("repair-worker requires --repair-pin from a dry inspection")
+                receipt = json.loads(a.repair_pin.read_text())
+                if receipt.get("run") != a.run or receipt.get("lane") != a.lane:
+                    raise ValueError("Inspection receipt targets another lane")
+                result = calib_abandoned.repair(
+                    a.run, a.lane, expected_pin=receipt["pin"],
+                    child_identities=receipt["child_identities"],
+                    children_complete=receipt["children_complete"], reason=a.reason,
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            runner.fail(str(error))
+        print(json.dumps(result, sort_keys=True))
+        return
 
     if a.command == "refresh-parent":
         from common.lib import calib_coordinator_reconcile
