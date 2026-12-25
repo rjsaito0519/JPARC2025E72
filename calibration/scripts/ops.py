@@ -59,7 +59,7 @@ def parse_args():
         "command",
         choices=(
             "status", "stop", "resume", "rewind", "recover", "refresh-qa", "hold",
-            "decide", "approve", "revoke", "reconcile", "refresh-parent", "repair-worker", "repair-hodo",
+            "decide", "approve", "revoke", "reconcile", "refresh-parent", "repair-worker", "repair-hodo", "repair-d5-decode",
         ),
     )
     p.add_argument("run", type=int, help="run number")
@@ -107,6 +107,30 @@ def main():
     a = parse_args()
     if a.run < 1:
         runner.fail("run must be >= 1")
+
+    if a.command == "repair-d5-decode":
+        import json
+        from common.lib import d5_translation_recovery
+        if a.lane != "d5" or not a.reason:
+            runner.fail("repair-d5-decode requires --lane d5 and --reason")
+        _, saved_cfg = resolve_cfg(a.run)
+        particle = "K" if saved_cfg.get("kaon") else "Pi"
+        try:
+            if a.dry_run:
+                result = d5_translation_recovery.inspect(a.run, particle)
+            else:
+                if a.repair_pin is None:
+                    runner.fail("repair-d5-decode requires --repair-pin from dry inspection")
+                receipt = json.loads(a.repair_pin.read_text())
+                if receipt.get("run") != a.run or receipt.get("particle") != particle:
+                    raise ValueError("Inspection receipt targets another run/particle")
+                result = d5_translation_recovery.retire(
+                    a.run, particle, expected_pin=receipt["pin"], reason=a.reason,
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            runner.fail(str(error))
+        print(json.dumps(result, sort_keys=True))
+        return
 
     if a.command == "repair-hodo":
         import json
