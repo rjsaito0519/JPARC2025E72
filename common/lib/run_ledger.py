@@ -22,8 +22,8 @@ from .calib_state_io import write_json
 
 MACHINE_HEADERS = ['run_key', 'run番号', '元情報', '開始', '終了', '所要時間', '粒子', '運動量(原文)', 'タイトル',
                    '元シートメモ', '較正状態', 'Hodo', 'BcIn', 'BcOut', 'D5',
-                   '解析状態', '承認照合', '対象版', '前回成功', 'ローカル最終確認', '元情報最終成功', '出典', '要確認', '用途', '分類根拠', 'ローカル最終試行', '工程別最終確認', 'Hodoグループ', '較正完了記録']
-OPTIONAL_HEADERS = ['用途', '分類根拠', 'ローカル最終試行', '工程別最終確認', 'Hodoグループ', '較正完了記録']
+                   '解析状態', '承認照合', '対象版', '前回成功', 'ローカル最終確認', '元情報最終成功', '出典', '要確認', '用途', '分類根拠', 'ローカル最終試行', '工程別最終確認', 'Hodoグループ', '較正完了記録', '取得コメント', '取得記録']
+OPTIONAL_HEADERS = ['用途', '分類根拠', 'ローカル最終試行', '工程別最終確認', 'Hodoグループ', '較正完了記録', '取得コメント', '取得記録']
 HUMAN_HEADERS = ['メモ', 'タグ']
 FIELDS = ['date', 'start', 'end', 'duration', 'title', 'particle', 'momentum', 'source_memo']
 LAYOUTS = {
@@ -619,7 +619,7 @@ def sheet_row(record):
             calibration_label += f" / {group_summary}"
     result.update({'run_key': record['run_key'], 'run番号': str(record['run']), '元情報': record['source_status'],
                    '開始': timestamp_label(fields['date'], fields['start']),
-                   '終了': timestamp_label(fields['date'], fields['end'], day_offset),
+                   '終了': timestamp_label(fields.get('end_date', fields['date']), fields['end'], 0 if fields.get('end_date') else day_offset),
                    '所要時間': fields['duration'],
                    'タイトル': fields['title'], '粒子': fields['particle'], '運動量(原文)': fields['momentum'],
                    '元シートメモ': fields['source_memo'], '較正状態': calibration_label, '解析状態': '未連携',
@@ -638,6 +638,8 @@ def sheet_row(record):
                    '用途': record.get('usage', '不明'), '分類根拠': record.get('usage_reason', '未分類')})
     hodo_group = record.get('hodo_group')
     result['Hodoグループ'] = hodo_group.get('display', '') if hodo_group else ''
+    result['取得コメント'] = record.get('daq_comment', {}).get('comment', '')
+    result['取得記録'] = record.get('daq_comment', {}).get('detail', '記録なし')
     for lane, column in [('hodo', 'Hodo'), ('bcin', 'BcIn'), ('bcout', 'BcOut'), ('d5', 'D5')]:
         state = states.get(lane)
         if lane == 'hodo' and hodo_group:

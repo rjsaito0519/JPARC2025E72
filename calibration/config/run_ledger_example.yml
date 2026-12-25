@@ -3,6 +3,8 @@ destination: YOUR_PERSONAL_SPREADSHEET_ID
 credential_file: ~/.config/e72/google-sheets-service-account.json
 tab: E72_Test
 cache_dir: ~/.cache/e72/run-ledger
+# Optional read-only DAQ log; only the derived personal summary is updated.
+# comment_file: /path/to/comment.txt
 sources:
   - name: 2025-11
     spreadsheet_id: YOUR_READ_ONLY_SOURCE_ID_1

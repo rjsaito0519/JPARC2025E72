@@ -208,7 +208,7 @@ def main(argv=None, *, _skip_queue=False):
     settings = yaml.safe_load(args.config.expanduser().read_text())
     if not isinstance(settings, dict):
         raise ValueError('Config must be a mapping')
-    unknown = set(settings)-{'destination', 'credential_file', 'tab', 'cache_dir', 'sources', 'junk_runs'}
+    unknown = set(settings)-{'destination', 'credential_file', 'tab', 'cache_dir', 'sources', 'junk_runs', 'comment_file'}
     if unknown:
         raise ValueError('Unknown config keys: '+', '.join(sorted(unknown)))
     sources = settings.get('sources')
@@ -282,8 +282,15 @@ def main(argv=None, *, _skip_queue=False):
             return 0
         old_path = cache/'ledger.json'
         previous = json.loads(old_path.read_text()) if old_path.exists() else None
+        comments = None
+        if settings.get('comment_file'):
+            from common.lib.daq_comments import parse_comments, apply_comments
+            comment_path = Path(settings['comment_file']).expanduser()
+            comments = parse_comments(comment_path.read_text(encoding='utf-8'))
         refreshed = run_ledger.refresh_sources(sources, cache)
         ledger = run_ledger.build_ledger(refreshed, previous, runs=runs, junk_runs=junk_runs)
+        if comments is not None:
+            ledger = apply_comments(ledger, comments)
         # Source/snapshot progress remains usable even when Google authentication or publication fails.
         write_json(old_path, ledger)
         records = [run_ledger.sheet_row(row) for number, row in sorted(ledger['runs'].items(), key=lambda item: int(item[0]))
@@ -306,7 +313,7 @@ def main(argv=None, *, _skip_queue=False):
                 extra_runs = {int(key[3:]) for key in observed['rows']}-{int(number) for number in ledger['runs']}
                 if extra_runs:
                     extra = run_ledger.build_ledger(refreshed, ledger, runs=extra_runs, now=ledger['updated_at'], junk_runs=junk_runs)
-                    ledger = extra
+                    ledger = apply_comments(extra, comments) if comments is not None else extra
                     records = [run_ledger.sheet_row(row) for _, row in sorted(ledger['runs'].items(), key=lambda item: int(item[0]))]
                     write_json(old_path, ledger)
                     write_json(cache/'export.json', {'rows': records, 'source_errors': ledger['source_errors'], 'generated_at': ledger['updated_at']})
