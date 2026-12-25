@@ -57,6 +57,12 @@ def prepare_stage(run, bcin, kaon, stage, *, local, dry_run):
         return runlist
     if not runlist.is_file():
         runner.fail(f"runlist missing after create_runlist: {runlist}")
+    # Existing per-run ROOTs may contain only the other chamber's old fit.
+    # Restore absent standard seed graphs before the decoder needs IsGood().
+    from common.lib import dcdrft_seed
+    seed = dcdrft_seed.ensure_for_run(run, bcin=bcin, kaon=kaon)
+    if seed["repaired"]:
+        runner.info(f"DCDRFT standard initial seed: restored {len(seed['missing'])} missing graphs")
     decode_run.run_decode(runlist, local=local)
     return runlist
 
