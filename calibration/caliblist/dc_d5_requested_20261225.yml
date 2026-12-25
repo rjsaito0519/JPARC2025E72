@@ -1,0 +1,68 @@
+# BcIn/BcOut/D5 only; native s/qmerge=s with manual QA approvals.
+# Existing D5 2691/3851 and active D5 2692 are deliberately omitted.
+# Confirm representative TDC windows and share only within the private batch plan before starting.
+DEFAULT:
+  calib_particle: kaon
+  beam_particle: kaon
+  charge: -1
+  hodo: false
+  bcin: true
+  bcout: true
+  d5: true
+  local: false
+  auto: false
+  force: false
+  dry_run: false
+  write_table: false
+  max_iter: 10
+RUN:
+  2709:
+    momentum: 0.755
+  2710:
+    momentum: 0.755
+  2822:
+    momentum: 0.79
+  2823:
+    momentum: 0.79
+  3007:
+    momentum: 0.665
+  3019:
+    momentum: 0.665
+  3027:
+    momentum: 0.665
+  3832:
+    momentum: 0.902
+  3833:
+    momentum: 0.902
+  3834:
+    momentum: 0.902
+  3852:
+    momentum: 0.933
+  3853:
+    momentum: 0.933
+  3855:
+    momentum: 0.933
+  4448:
+    momentum: 0.87
+  4449:
+    momentum: 0.87
+  4490:
+    momentum: 0.685
+  4491:
+    momentum: 0.685
+  4530:
+    momentum: 0.645
+  4531:
+    momentum: 0.645
+  4552:
+    momentum: 0.814
+  4553:
+    momentum: 0.814
+  4572:
+    momentum: 0.842
+  4573:
+    momentum: 0.842
+  4586:
+    momentum: 0.735
+  4587:
+    momentum: 0.735
