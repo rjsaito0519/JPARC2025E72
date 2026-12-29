@@ -13,7 +13,8 @@
 //          dip factor sqrt(1+dz^2) < kMaxDipFactor.
 //   value: dE per kOuterPadLength of path (track_cluster_de / pathhit_cor), divided by the pion
 //          Bethe-Bloch ratio between the track momentum and kRefMom.
-// Factors
+// With an explicit target both regions use target / MPV. The track ratio is QA only.
+// Default factors (no target)
 //   pad:   the MPV of the value is equalized within each region (inner layers <= kLastInnerLayer, outer
 //          layers): factor = (median pad MPV of the region) / (pad MPV). Pads need >= min_hits hits and
 //          an MPV in (kMpvMin, kMpvMax). Outer pads keep the current overall level.
@@ -101,7 +102,7 @@ inline Double_t Median(std::vector<Double_t> v) {
 
 // Peak of a Landau-like spectrum: parabola fit to the log of the counts within +-20% of the (3-bin smoothed)
 // maximum. Returns <= 0 if it cannot be determined.
-inline Double_t PeakMpv(const TH1D* h) {
+inline Double_t PeakMpv(const TH1D* h, Bool_t strict = kFALSE) {
   const Int_t nb = h->GetNbinsX();
   std::vector<Double_t> sm(nb + 2, 0.0);
   for (Int_t i = 1; i <= nb; ++i) {
@@ -127,19 +128,21 @@ inline Double_t PeakMpv(const TH1D* h) {
     T0 += ly; T1 += x * ly; T2 += x * x * ly;
     ++n;
   }
-  if (n < 4) return c0;
+  if (n < 4) return strict ? 0.0 : c0;
   // Solve the 3x3 normal equations for ly = A + B x + C x^2.
   const Double_t M[3][3] = {{S0, S1, S2}, {S1, S2, S3}, {S2, S3, S4}};
   const Double_t det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
                        M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
-  if (std::fabs(det) < 1e-300) return c0;
+  if (std::fabs(det) < 1e-300) return strict ? 0.0 : c0;
   const Double_t detB = M[0][0] * (T1 * M[2][2] - M[1][2] * T2) - T0 * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
                         M[0][2] * (M[1][0] * T2 - T1 * M[2][0]);
   const Double_t detC = M[0][0] * (M[1][1] * T2 - T1 * M[2][1]) - M[0][1] * (M[1][0] * T2 - T1 * M[2][0]) +
                         T0 * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
   const Double_t B = detB / det, C = detC / det;
-  if (!(C < 0)) return c0;
-  return c0 - B / (2.0 * C);
+  if (!(C < 0)) return strict ? 0.0 : c0;
+  const Double_t peak = c0 - B / (2.0 * C);
+  if (strict && !(peak > 0.8 * c0 && peak < 1.2 * c0)) return 0.0;
+  return peak;
 }
 
 inline Double_t TruncatedMean(std::vector<Double_t> v) {
@@ -178,7 +181,9 @@ struct Result {
 };
 
 // Returns kFALSE if the tree or a branch is missing.
-inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
+inline Bool_t Run(TFile* f, Int_t min_hits, Result& res, Double_t target = 0.0) {
+  const Bool_t absolute = target != 0.0;
+  if (absolute && (!std::isfinite(target) || target <= 0 || min_hits < 1)) return kFALSE;
   TTree* tree = dynamic_cast<TTree*>(f->Get("tpc"));
   if (!tree) {
     std::cerr << "Error: tree 'tpc' not found in " << f->GetName() << std::endl;
@@ -204,6 +209,7 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
   std::vector<Trk> trks;
   // selected hits for the pad MPVs
   std::vector<Int_t> hit_trk, hit_key;
+  std::vector<Long64_t> hit_event;
   std::vector<Float_t> hit_val;
   // all hits of the tracks used for the inner / outer ratio
   std::vector<Int_t> rt_trk, rt_off;
@@ -236,6 +242,13 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
       Int_t n_in = 0, n_out = 0;
       for (Int_t ih = 0; ih < nh; ++ih) {
         if (!(path[ih] > 0) || !(de[ih] > 0)) continue;
+        if (absolute) {
+          if (!(ly[ih] >= 0 && ly[ih] < tpc::NumOfLayersTPC && ly[ih] == std::floor(ly[ih]))) continue;
+          const auto layer = static_cast<Int_t>(ly[ih]);
+          if (!(row[ih] >= 0 && row[ih] < tpc::padParameter[layer][tpc::kNumOfPad] &&
+                row[ih] == std::floor(row[ih]))) continue;
+          if (!std::isfinite(de[ih] + path[ih] + td[ih] + y[ih] + dzf)) continue;
+        }
         const Int_t L = static_cast<Int_t>(ly[ih]);
         (IsInner(L) ? n_in : n_out)++;
         if (static_cast<Int_t>(cs[ih]) != 1) continue;
@@ -243,6 +256,7 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
                                0.5 * TMath::Pi();
         if (std::fabs(alpha) >= (IsInner(L) ? kAlphaInner : kAlphaOuter)) continue;
         if (std::fabs(y[ih]) >= kMaxAbsY || dzf >= kMaxDipFactor) continue;
+        if (absolute) hit_event.push_back(iev);
         hit_trk.push_back(itrk);
         hit_key.push_back(L * 1000 + static_cast<Int_t>(row[ih]));
         hit_val.push_back(static_cast<Float_t>(de[ih] / path[ih] * norm));
@@ -267,6 +281,10 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
       sc.push_back(t.dedx / BetheP10(kPionMass, t.p));
   }
   res.dedx_scale = Median(sc);
+  if (absolute && !(std::isfinite(res.dedx_scale) && res.dedx_scale > 0)) {
+    std::cerr << "Missing pion reference sample" << std::endl;
+    return kFALSE;
+  }
   std::vector<Bool_t> pass(trks.size(), kFALSE);
   for (size_t i = 0; i < trks.size(); ++i) {
     const Double_t e_pi = res.dedx_scale * BetheP10(kPionMass, trks[i].p);
@@ -275,9 +293,20 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
     if (pass[i]) ++res.n_tracks_pass;
   }
 
+  // Discard ambiguous pad entries within one event after track selection.
+  if (absolute) {
+    std::map<Int_t, size_t> first;
+    for (size_t i = 0; i < hit_trk.size(); ++i) {
+      if (i == 0 || hit_event[i] != hit_event[i - 1]) first.clear();
+      if (!pass[hit_trk[i]]) continue;
+      const auto [it, unique] = first.emplace(hit_key[i], i);
+      if (!unique) hit_key[it->second] = hit_key[i] = -1;
+    }
+  }
   // pad MPVs
   for (size_t i = 0; i < hit_val.size(); ++i) {
     if (!pass[hit_trk[i]]) continue;
+    if (absolute && hit_key[i] < 0) continue;
     const PadKey key{hit_key[i] / 1000, hit_key[i] % 1000};
     TH1D*& h = res.pad_hist[key];
     if (!h) {
@@ -293,17 +322,24 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
   std::vector<Double_t> mpv_in, mpv_out;
   for (const auto& kv : res.pad_hist) {
     if (kv.second->GetEntries() < min_hits) continue;
-    const Double_t m = PeakMpv(kv.second);
+    if (absolute && (tpc::IsPadOnCenterFrame(kv.first.first, kv.first.second) ||
+                     kv.second->Integral() < min_hits)) continue;
+    const Double_t m = PeakMpv(kv.second, absolute);
     if (!(m > kMpvMin && m < kMpvMax)) continue;
     res.pad_mpv[kv.first] = m;
     (IsInner(kv.first.first) ? mpv_in : mpv_out).push_back(m);
   }
   res.median_mpv_inner = Median(mpv_in);
   res.median_mpv_outer = Median(mpv_out);
+  if (absolute && (mpv_in.empty() || mpv_out.empty())) {
+    std::cerr << "No reliable MPV in one or both regions. Fitted inner/outer: "
+              << mpv_in.size() << "/" << mpv_out.size() << std::endl;
+    return kFALSE;
+  }
   std::map<PadKey, Double_t> pad_factor;
   for (const auto& kv : res.pad_mpv) {
     const Double_t ref = IsInner(kv.first.first) ? res.median_mpv_inner : res.median_mpv_outer;
-    pad_factor[kv.first] = ref / kv.second;
+    pad_factor[kv.first] = (absolute ? target : ref) / kv.second;
   }
 
   // inner / outer truncated mean on the same track
@@ -330,7 +366,7 @@ inline Bool_t Run(TFile* f, Int_t min_hits, Result& res) {
   res.ratio_before_v = ratios(1.0, kFALSE);
   res.ratio_before = Median(res.ratio_before_v);
   res.ratio_pads = Median(ratios(1.0, kTRUE));
-  res.inner_scale = (res.ratio_pads > 0) ? 1.0 / res.ratio_pads : 1.0;
+  res.inner_scale = (!absolute && res.ratio_pads > 0) ? 1.0 / res.ratio_pads : 1.0;
   res.ratio_after_v = ratios(res.inner_scale, kTRUE);
   res.ratio_after = Median(res.ratio_after_v);
   res.n_ratio_tracks = static_cast<Long64_t>(res.ratio_after_v.size());

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -411,15 +412,16 @@ static void PrintUsage(const char* prog) {
   std::cerr << "Usage: " << prog
             << " <input.root> <run> [--threshold N] [--target-mpv M] [--rebin N] [--de-source all|pion] "
                "[--replace] [--ave] [--debug]\n"
-               "       " << prog << " <helix.root> <run> --tree [--threshold N] [--ave] [--debug]\n"
+               "       " << prog << " <helix.root> <run> --tree [--target-mpv M] [--threshold N] [--ave] [--debug]\n"
                "  <run>        run number (auto-detected from the tpc tree or file name if omitted)\n"
                "  --threshold  minimum entries in a pad histogram to fit (default 20; --tree: 80)\n"
-               "  --target-mpv dE MPV the gains are scaled to (default 200)\n"
+               "  --target-mpv histogram default 200. With --tree, explicitly set 200 to target both regions\n"
+               "               after path and momentum normalization. No extra inner rescaling or --ave.\n"
                "  --rebin      rebin factor of the dE histograms before fitting (default 1)\n"
                "  --de-source  pion: pion-tagged dE only (default), all: every cluster\n"
                "  --tree       pion-beam Helix DST: pion sample from the tpc tree, dE per path normalized to\n"
-               "               1 GeV/c pions, pads equalized within the inner / outer layers, inner layers matched\n"
-               "               to the outer ones on the track dE/dx (see tpc_gain_tree.h)\n"
+               "               1 GeV/c pions. Without --target-mpv, equalize within regions and match inner\n"
+               "               to outer using track dE/dx (see tpc_gain_tree.h)\n"
                "  --replace    write target/MPV as the gain instead of multiplying the current gain\n"
                "  --ave        fill unfitted pads from row neighbours / (layer, AsAd) median of fitted pads\n"
                "  --debug      do not write the parameter file"
@@ -443,6 +445,7 @@ int main(Int_t argc, char** argv) {
   Bool_t replace_mode = kFALSE;
   Bool_t use_neighbor_mean_fill = kFALSE;  // --ave: fill unfitted pads (tpc_fill::FillUnfittedPads)
   Bool_t use_tree = kFALSE;
+  Bool_t target_given = kFALSE;
   Bool_t threshold_given = kFALSE;
   Bool_t hist_option_given = kFALSE;  // an option of the histogram mode only
 
@@ -461,8 +464,13 @@ int main(Int_t argc, char** argv) {
       return EXIT_FAILURE;
     }
     if (arg == "--target-mpv") {
-      target_mpv = std::atof(argv[++i]);
-      hist_option_given = kTRUE;
+      char* end = nullptr;
+      target_mpv = std::strtod(argv[++i], &end);
+      if (*end || !std::isfinite(target_mpv) || target_mpv <= 0) {
+        std::cerr << "Invalid --target-mpv" << std::endl;
+        return EXIT_FAILURE;
+      }
+      target_given = kTRUE;
     } else if (arg == "--threshold") {
       threshold = std::atoi(argv[++i]);
       threshold_given = kTRUE;
@@ -489,11 +497,16 @@ int main(Int_t argc, char** argv) {
   }
 
   if (use_tree && hist_option_given) {
-    std::cerr << "Error: --target-mpv, --rebin, --de-source and --replace do not apply to --tree." << std::endl;
+    std::cerr << "Error: --rebin, --de-source and --replace do not apply to --tree." << std::endl;
     PrintUsage(argv[0]);
     return EXIT_FAILURE;
   }
   if (use_tree && !threshold_given) threshold = 80;
+  const Bool_t absolute_tree = use_tree && target_given;
+  if (absolute_tree && (threshold < 1 || use_neighbor_mean_fill)) {
+    std::cerr << "Absolute tree calibration requires positive threshold and no --ave." << std::endl;
+    return EXIT_FAILURE;
+  }
 
   TFile* f = TFile::Open(input_root.Data());
   if (!f || f->IsZombie()) {
@@ -534,6 +547,11 @@ int main(Int_t argc, char** argv) {
 
   TString input_param_path = run_param_path;
   if (!fs::exists(run_param_path.Data())) {
+    if (absolute_tree && !debug_mode) {
+      std::cerr << "Absolute tree calibration needs an existing run parameter file." << std::endl;
+      f->Close();
+      return EXIT_FAILURE;
+    }
     input_param_path = template_path;
     std::cout << "Input param file not found in e72, using template: " << template_path << std::endl;
   } else {
@@ -611,7 +629,7 @@ int main(Int_t argc, char** argv) {
   gStyle->SetOptStat(1111);
   gStyle->SetOptFit(1111);
   const TString img_dir = ana_helper::get_img_dir(OUTPUT_DIR, run_number);
-  const TString pdf_path =
+  const TString pdf_path = absolute_tree ? img_dir + "/tpc_gain_calib_tree_target.pdf" :
       use_tree ? img_dir + "/tpc_gain_calib_tree.pdf" : img_dir + Form("/tpc_gain_calib_%s.pdf", de_source.Data());
 
   GainFitConfig fit_cfg;
@@ -653,7 +671,8 @@ int main(Int_t argc, char** argv) {
 
   if (use_tree) {
     tpc_gain_tree::Result tres;
-    if (!tpc_gain_tree::Run(f, threshold, tres)) {
+    if (!tpc_gain_tree::Run(f, threshold, tres, absolute_tree ? target_mpv : 0.0)) {
+      canvas->Print(pdf_path + "]");
       f->Close();
       delete hGainScale;
       delete hMPV;
@@ -662,6 +681,8 @@ int main(Int_t argc, char** argv) {
       delete canvas;
       return EXIT_FAILURE;
     }
+    if (absolute_tree)
+      std::cout << "Inner and outer pad MPV target: " << target_mpv << " (track ratio for QA only)" << std::endl;
     Int_t n_fit_inner = 0, n_fit_outer = 0;
     for (const auto& kv : tres.pad_mpv) (tpc_gain_tree::IsInner(kv.first.first) ? n_fit_inner : n_fit_outer)++;
     std::cout << Form("Tree sample: dE/dx scale %.1f, tracks %lld read / %lld in the pion window, %lld hits used",
@@ -712,7 +733,8 @@ int main(Int_t argc, char** argv) {
       pt->AddText(Form("median pad MPV: inner %.1f, outer %.1f", tres.median_mpv_inner, tres.median_mpv_outer));
       pt->AddText(Form("inner/outer trunc. mean: %.3f -> %.3f -> %.3f", tres.ratio_before, tres.ratio_pads,
                        tres.ratio_after));
-      pt->AddText(Form("inner scale: %.4f", tres.inner_scale));
+      if (absolute_tree) pt->AddText(Form("Both regions: target MPV %.1f, ratio for QA only", target_mpv));
+      else pt->AddText(Form("inner scale: %.4f", tres.inner_scale));
       pt->Draw();
       page_owned_draw.push_back(pt);
     }
