@@ -120,7 +120,7 @@ MODES = {
         "root_prefix": "TPC",
         "yml_prefix": "tpchit",
         "bin": "./bin/TPCHit",
-        "unit": 500,
+        "unit": 2500,
         "option": "",
         "allowed_suffixes": None,
         "suffix_help": None,
