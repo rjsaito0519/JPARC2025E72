@@ -28,6 +28,8 @@ class JointCycleTests(unittest.TestCase):
         self.retune = self.p("iterate_d5_align.refine_bcin", return_value=0)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
         self.layer = self.p("run_d5.layer_qa", return_value=True)
+        self.p("run_d5.d5_qa_slack.current_qa_pair", return_value=True)
+        self.p("run_d5.do_qa", return_value=0)
         self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
         self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
         # This unit isolates DC/median sequencing. The separately tested native
