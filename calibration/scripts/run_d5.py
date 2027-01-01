@@ -293,6 +293,62 @@ def measure(run, s):
     return r
 
 
+def inclusive_d5fit_observation(run, s, label=""):
+    """Measure the normal D5Fit inclusive all32 objective for one decoded ROOT."""
+    import hashlib
+    import json
+    import subprocess
+    import awkward as ak
+    import numpy as np
+    import uproot
+    from common.lib import d5_minimax_policy
+
+    root = d5_root(run, s)
+    command = [str(BIN_DIR / "d5_residual_metrics"), str(root), beam_flag(s)]
+    cp = subprocess.run(command, cwd=config.ANALYZER_DIR, text=True, capture_output=True)
+    if cp.returncode != 0:
+        raise ValueError(f"d5_residual_metrics failed ({cp.returncode}): {cp.stderr[-800:]}")
+    centers = {}
+    for line in cp.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 8 and fields[0] == "CENTER" and fields[2] == "D5Fit":
+            detector, plane = fields[1], int(fields[3]) + 1
+            key = d5_minimax_policy.center_key(detector, plane)
+            centers[key] = float(fields[4])
+    d5_minimax_policy.validate_centers(centers)
+
+    with uproot.open(root, handler=uproot.source.file.MemmapSource) as source:
+        tree = source["d5"]
+        events = np.asarray(tree["event_number"].array(library="np"))
+        beam = np.asarray(tree["beam_flag"].array(library="np"))
+        rank = np.asarray(ak.any(tree["d5_pair_rank"].array(library="ak") == 0, axis=1))
+    if len(events) == 0 or not np.array_equal(events, np.arange(len(events), dtype=events.dtype)):
+        raise ValueError("D5 candidate event window is empty or not contiguous from event 0")
+    mask = (beam == (2 if s == "K" else 1)) & rank
+    selection_sha = hashlib.sha256(np.asarray(mask, dtype=np.uint8).tobytes()).hexdigest()
+    from common.lib import dcgeo_scope
+    geometry = dcgeo_path(run, s)
+    snapshot = dcgeo_scope.snapshot(geometry)
+    blc2_bytes = json.dumps(snapshot["BcOut"], sort_keys=True, separators=(",", ":")).encode()
+    blc2_sha = hashlib.sha256(blc2_bytes).hexdigest()
+    conf = CONF_DIR / f"analyzer_{run_tag(run)}_d5_{s}.conf"
+    fields = {f[0].rstrip(":"): f[1] for line in conf.read_text().splitlines()
+              if len(f := line.split()) >= 2 and not f[0].startswith("#")}
+    tm_path = Path(fields["D5MTX"])
+    if not tm_path.is_absolute():
+        tm_path = config.ANALYZER_DIR / tm_path
+    context = {
+        "run": int(run), "event_window": [int(events[0]), int(events[-1])],
+        "selection_mask_sha256": selection_sha, "normal_res1": True,
+        "blc2_geometry_sha256": blc2_sha, "d5_tm_sha256": conv.file_sha256(tm_path),
+    }
+    score = d5_minimax_policy.score_centers(centers)
+    return {"label": label or str(root), "geometry_sha256": conv.file_sha256(geometry),
+            "root_path": str(root.resolve()), "root_sha256": conv.file_sha256(root),
+            "selected_events": int(mask.sum()),
+            "context": context, "centers_um": centers, "score": score}
+
+
 def pos_score(r, tol):
     """Largest correction divided by the hard tolerance; errors never widen it."""
     values = [r.get("dy_a"), r.get("dy_b"), r.get("dy_err"), r.get("s"), tol]
@@ -407,14 +463,26 @@ def fmt(v, f="{:+.4f}"):
     return "n/a" if v is None else f.format(v)
 
 
-def summary_table(rows, s, tol):
-    """rows: {run: measurement or None}. Position and median criteria are distinct."""
+def summary_table(rows, s, tol, *, minimax_qa=False):
+    """Show native position and optionally separate normal-Res1 all32 QA."""
     lines = ["run      dy_a[mm]  dy_b[mm]  err[mm]   s[mm]     ddxu[%]   dv[mrad]  state"]
+    if minimax_qa:
+        lines.append("         normal-Res1 D5Fit inclusive: max|center|[um], over10, worst plane")
     for run, r in rows.items():
         r = r or {}
         state = r.get("state") or ("n/a" if not r else "yes" if pos_score(r, tol) <= 1.0 else "no")
         lines.append(f"{run:05d}    {fmt(r.get('dy_a'))}   {fmt(r.get('dy_b'))}   {fmt(r.get('dy_err'))}   "
                      f"{fmt(r.get('s'))}   {fmt(r.get('ddxu'))}   {fmt(r.get('dv'))}   {state}")
+        if minimax_qa:
+            objective = r.get("d5fit_minimax")
+            if objective is None:
+                lines.append("         D5Fit all32: unavailable")
+            else:
+                score = objective["score"]
+                objective_state = "target_met" if score["max_abs_um"] <= score["target_um"] else "target_not_met"
+                lines.append(f"         D5Fit all32: {objective_state} max={score['max_abs_um']:.3f}um "
+                             f"over10={score['over_target_count']} worst={score['worst_plane']} "
+                             f"{score['worst_center_um']:+.3f}um selected={objective['selected_events']}")
         if r.get("check_reason"):
             lines.append(f"         CHECK: {r['check_reason']}")
     return "\n".join(lines) + (
@@ -423,11 +491,12 @@ def summary_table(rows, s, tol):
     )
 
 
-def write_summary(rows, s, tol):
+def write_summary(rows, s, tol, *, minimax_qa=False):
     SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
     path = SUMMARY_DIR / f"d5_pos_summary_{runs_label(list(rows), s)}.txt"
-    path.write_text(summary_table(rows, s, tol))
-    print(summary_table(rows, s, tol), end="")
+    text = summary_table(rows, s, tol, minimax_qa=minimax_qa)
+    path.write_text(text)
+    print(text, end="")
     runner.info(f"summary: {path}")
 
 
@@ -567,7 +636,19 @@ def do_pos(args, s):
         qa_session.attach_params(session, [dcgeo_path(run, s)], role="fit_input")
         pos_sessions[run] = session
     rows = {run: measure(run, s) for run in args.runs}
+    if getattr(args, "minimax_qa", False):
+        for run, row in rows.items():
+            if row is None:
+                continue
+            try:
+                row["d5fit_minimax"] = inclusive_d5fit_observation(run, s)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                runner.warn(f"run{run:05d}: inclusive all32 D5Fit objective unavailable: {error}")
+                row["d5fit_minimax"] = None
     failed = [run for run, r in rows.items() if r is None]
+    minimax_failed = [run for run, r in rows.items()
+                      if getattr(args, "minimax_qa", False)
+                      and r is not None and r.get("d5fit_minimax") is None]
     delivery_failed = []
     for run, r in rows.items():
         # A failed measurement can still leave useful diagnostic plots. Always
@@ -576,7 +657,7 @@ def do_pos(args, s):
         layers_delivered = layer_qa(run, s)
         if not (delivered and layers_delivered):
             delivery_failed.append(run)
-    if not (failed or delivery_failed or args.debug):
+    if not (failed or minimax_failed or delivery_failed or args.debug):
         for run, r in rows.items():
             r["state"] = judge_pos(run, r, s, args.tol)
             if r["state"] == conv.CONVERGED:
@@ -586,9 +667,12 @@ def do_pos(args, s):
                     r["state"] = conv.SETTLED
                     r["check_reason"] = f"d5_position_evidence_failed: {error}"
                     calib_anomaly.remember_check_reason(run, r["check_reason"])
-    write_summary(rows, s, args.tol)
+    write_summary(rows, s, args.tol, minimax_qa=getattr(args, "minimax_qa", False))
     if failed:
         runner.fail(f"measurement failed for {failed} (n/a); nothing written")
+    if minimax_failed:
+        runner.warn(f"inclusive all32 D5Fit QA failed for {minimax_failed}; native position was not judged and nothing was written")
+        sys.exit(runner.EXIT_CHECK)
     if delivery_failed:
         runner.warn(f"QA delivery failed for {delivery_failed}; nothing written")
         sys.exit(runner.EXIT_CHECK)
@@ -657,6 +741,8 @@ def do_pos(args, s):
 def main():
     parser = runner.base_parser(__doc__, ["ref", "pos"])
     parser.add_argument("--factor", type=float, default=1000.0, help="ref: BLC1 Res multiplier (default 1000)")
+    parser.add_argument("--minimax-qa", action="store_true",
+                        help="also require/report normal-Res1 inclusive D5Fit centers for all32 planes")
     parser.add_argument("--tol", type=float, default=DEFAULT_TOL,
                         help=f"pos: hard position tolerance [mm] (default {DEFAULT_TOL}, {DEFAULT_TOL*1e3:g} um)")
     args = parser.parse_args()

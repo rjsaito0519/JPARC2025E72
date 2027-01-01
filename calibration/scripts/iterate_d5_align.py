@@ -3,7 +3,7 @@
 
 Usage: iterate_d5_align.py <run> [--kaon] [--max-iter N] [--tol T]
                            [--bcin-runlist PATH] [--mom P] [--dry-run] [--force]
-                           [--local]
+                           [--local] [--minimax-qa]
 
 Order:
   create_runlist --d5 RUN {Pi|K} --mom …
@@ -111,8 +111,10 @@ def ref_cmd(run, kaon):
 
 
 #_____________________________________________________________________________
-def pos_cmd(run, kaon, tol, force):
+def pos_cmd(run, kaon, tol, force, minimax_qa=False):
     parts = ["python3", str(RUN_D5), str(run), "pos", f"--tol={tol}"]
+    if minimax_qa:
+        parts.append("--minimax-qa")
     if kaon:
         parts.append("--kaon")
     if force:
@@ -178,6 +180,8 @@ def parse_args():
                    help="passed through to run_d5 pos and run_dcprm resi")
     p.add_argument("--local", action="store_true",
                    help="myrun --local (default: bsub)")
+    p.add_argument("--minimax-qa", action="store_true",
+                   help="rank measured normal-Res1 all32 candidates on one selection; stop before another update on worsening")
     p.add_argument(
         "--only-pass", type=int, default=None,
         help="run a single outer pass (1-based; fine-grained dispatch)",
@@ -544,13 +548,15 @@ def _run_locked(a, s):
     if a.only_pass is not None:
         if a.only_pass == 1 and d5_converged_path(a.run).is_file():
             d5_converged_path(a.run).unlink()
-        elif d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol, require_translation=True):
+        elif (not getattr(a, "minimax_qa", False)
+              and d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol, require_translation=True)):
             runner.info(
                 f"d5 already converged; skip pass {a.only_pass} (EXIT_SKIP)"
             )
             sys.exit(runner.EXIT_SKIP)
 
-    if d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol):
+    if (not getattr(a, "minimax_qa", False)
+            and d5_already_converged(a.run, a.kaon, tolerance_mm=a.tol)):
         pass_i = a.only_pass or 1
         if finish_converged_pass(a, bcin_runlist, pass_i, max(a.max_iter, pass_i)):
             stop_with(STOP_OK)
@@ -575,11 +581,67 @@ def _run_locked(a, s):
         p_norm, p_tag = require_scratch_runlists(a.run, s, dry_run=False)
         decode_run.run_decode(p_norm, local=a.local)
         decode_run.run_decode(p_tag, local=a.local)
+        if getattr(a, "minimax_qa", False):
+            try:
+                import run_d5
+                from common.lib import d5_minimax_policy
 
-        rc, _ = runner.sh(pos_cmd(a.run, a.kaon, a.tol, a.force), ok=ok_driver)
+                observations = getattr(a, "_d5_minimax_observations", [])
+                observation = run_d5.inclusive_d5fit_observation(a.run, s, label=f"pass-{i}")
+                observations.append(observation)
+                a._d5_minimax_observations = observations
+                ranked = d5_minimax_policy.rank_measured_candidates(observations)
+                current = observation["score"]
+                best = ranked["best"]["score"]
+                status = (f"D5Fit all32 current={current['max_abs_um']:.3f}um "
+                          f"over10={current['over_target_count']} worst={current['worst_plane']} "
+                          f"{current['worst_center_um']:+.3f}um; best={ranked['best']['label']} "
+                          f"{best['max_abs_um']:.3f}um over10={best['over_target_count']} "
+                          f"root={ranked['best'].get('root_sha256')} path={ranked['best'].get('root_path')}")
+                runner.info(status)
+                calib_progress.note_substage(
+                    a.run, "d5_align", f"minimax_qa[pass={i}]: {status}",
+                    rc=runner.EXIT_OK, status=ranked["state"],
+                )
+                if ranked["best"]["label"] != observation["label"]:
+                    reason = ("D5Fit inclusive all32 worsened against the best measured same-selection "
+                              f"candidate; retained ROOT={ranked['best'].get('root_path')}; no further update")
+                    from common.lib import calib_anomaly
+                    runner.warn(reason)
+                    calib_anomaly.remember_check_reason(a.run, "write_blocked:" + reason)
+                    stop_with(STOP_CHECK)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                reason = f"D5Fit inclusive minimax comparison unavailable; no further update: {error}"
+                from common.lib import calib_anomaly
+                runner.warn(reason)
+                calib_anomaly.remember_check_reason(a.run, "write_blocked:" + reason)
+                stop_with(STOP_CHECK)
+
+        rc, _ = runner.sh(pos_cmd(a.run, a.kaon, a.tol, a.force, False), ok=ok_driver)
         last_rc = rc
         action = next_action(rc)
         runner.info(f"run_d5 pos exit={rc} → {action}")
+        if action == STOP_OK and getattr(a, "minimax_qa", False):
+            try:
+                latest = a._d5_minimax_observations[-1]
+                score = latest["score"]
+                if score["max_abs_um"] > score["target_um"]:
+                    reason = (f"D5Fit inclusive all32 target not met: max={score['max_abs_um']:.3f}um "
+                              f"over10={score['over_target_count']}; native position convergence is not D5 convergence")
+                    runner.warn(reason)
+                    calib_progress.note_substage(
+                        a.run, "d5_align", f"minimax_qa[pass={i}]: {reason}",
+                        rc=runner.EXIT_CHECK, status="target_not_met",
+                    )
+                    from common.lib import calib_anomaly
+                    calib_anomaly.remember_check_reason(a.run, "write_blocked:" + reason)
+                    stop_with(STOP_CHECK)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+                reason = f"D5Fit inclusive all32 target status unavailable; no convergence: {error}"
+                from common.lib import calib_anomaly
+                runner.warn(reason)
+                calib_anomaly.remember_check_reason(a.run, "write_blocked:" + reason)
+                stop_with(STOP_CHECK)
         if action == STOP_OK:
             if finish_converged_pass(a, bcin_runlist, i, max_pass):
                 stop_with(action)
