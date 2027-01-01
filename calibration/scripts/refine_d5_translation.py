@@ -305,16 +305,14 @@ def position(run,particle,normal,reference,m,work,label):
     command([BIN/"d5_pos_review",str(run),"--kaon" if particle=="K" else "--pion",
              "--d5",normal,"--d5ref",reference,"--dcgeo",work/"candidate"/"geometry",
              "--mtx",m["files"]["D5MTX"]["frozen"],"--txt",output,"-o",pdf],work/(label+".position.log"))
-    kv=run_d5.parse_kv(output)
-    valid=kv.get("position_fit_ok")=="1"
-    for key in ("dy_a","dy_b","ddxu"):
-        valid=valid and kv.get(key+"_fit_ok")=="1" and kv.get(key+"_fit_status") in ("0","4000")
-    values={key:float(kv[name]) for key,name in
-            (("dy_a","dy_a_mm"),("dy_b","dy_b_mm"),("s","blc1_ab_opposite_shift_s_mm"),
-             ("dy_err_a","dy_a_err_mm"),("dy_err_b","dy_b_err_mm"))}
-    valid=valid and all(math.isfinite(x) for x in values.values())
-    valid=valid and values["dy_err_a"]>0 and values["dy_err_b"]>0
-    values["dy_err"]=max(values["dy_err_a"],values["dy_err_b"])
+    from common.lib.d5.measurement import Profile, parse_position
+
+    measurement=parse_position(output.read_text(),profile=Profile.CANDIDATE)
+    values={"dy_a":measurement.dy_a_mm,"dy_b":measurement.dy_b_mm,
+            "s":measurement.shift_s_mm,"dy_err_a":measurement.dy_a_err_mm,
+            "dy_err_b":measurement.dy_b_err_mm}
+    values["dy_err"]=measurement.common_dy_error_mm
+    valid=measurement.valid
     score=run_d5.pos_score(values,0.010)
     return {"passed":valid and score<=1.,"values":{k:v if math.isfinite(v) else None for k,v in values.items()},
             "score":score if math.isfinite(score) else None,"tol_mm":0.010,"txt":str(output),"pdf":str(pdf)}

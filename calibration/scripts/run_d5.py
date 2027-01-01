@@ -242,27 +242,23 @@ def measure(run, s):
                       f"--txt {shlex.quote(str(txt))}", capture=True, check=False)
     if rc != 0 or not txt.exists():
         return None
-    kv = parse_kv(txt)
-    status_keys = {"position_fit_ok"} | {
-        f"{core}_fit_{suffix}" for core in ("dy_a", "dy_b", "ddxu")
-        for suffix in ("ok", "status")
-    }
-    if any(k in kv for k in status_keys):
-        valid = (kv.get("position_fit_ok") == "1"
-                 and all(kv.get(f"{core}_fit_ok") == "1"
-                         and fit_validity.root_fit_status_ok(kv.get(f"{core}_fit_status"))
-                         for core in ("dy_a", "dy_b", "ddxu")))
-        if not valid:
-            runner.warn(f"{txt}: invalid native position fit status; no geometry update")
-            calib_anomaly.remember_check_reason(run, f"d5 pos invalid native fit status ({s})")
-            return None
-    keys = {"dy_a": "dy_a_mm", "dy_b": "dy_b_mm", "dy_err_a": "dy_a_err_mm", "dy_err_b": "dy_b_err_mm",
-            "s": "blc1_ab_opposite_shift_s_mm", "ddxu": "ddxu_mean_percent", "dv": "dv_mean_mrad"}
-    try:
-        r = {k: float(kv[v]) for k, v in keys.items()}
-    except (KeyError, ValueError):
-        runner.warn(f"{txt}: missing or bad values")
+    from common.lib.d5.measurement import Profile, parse_position
+
+    measurement = parse_position(txt.read_text(), profile=Profile.STANDARD)
+    if not measurement.valid:
+        runner.warn(f"{txt}: invalid position measurement ({', '.join(measurement.missing_reasons)})")
+        calib_anomaly.remember_check_reason(run, f"d5 pos invalid measurement ({s})")
         return None
+    r = {
+        "dy_a": measurement.dy_a_mm,
+        "dy_b": measurement.dy_b_mm,
+        "dy_err_a": measurement.dy_a_err_mm,
+        "dy_err_b": measurement.dy_b_err_mm,
+        "dy_err": measurement.common_dy_error_mm,
+        "s": measurement.shift_s_mm,
+        "ddxu": measurement.ddxu_percent,
+        "dv": measurement.dv_mrad,
+    }
     # Check each side's uncertainty before max(): max(finite, nan) would
     # discard the NaN and look like a valid measurement.
     err_a = r["dy_err_a"]
