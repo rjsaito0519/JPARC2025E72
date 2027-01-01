@@ -241,6 +241,27 @@ def user_channel_allowed(
 
 
 #_____________________________________________________________________________
+def slack_action_thread_is_current(run: int, channel_id: str, message: dict) -> bool:
+    """Accept an interactive action only from the currently recorded run thread."""
+    from . import slack_notify
+
+    thread_ts = str(message.get("thread_ts") or message.get("ts") or "")
+    if not thread_ts or not channel_id:
+        return False
+    state = slack_notify.load_state(int(run))
+    pending = state.get("thread_rotation_pending")
+    if (isinstance(pending, dict)
+            and str(pending.get("old_thread_ts") or "") == thread_ts):
+        return False
+    rotating, _reason = slack_notify._rotation_requested(state, thread_ts)
+    return (
+        str(state.get("channel_id") or "") == str(channel_id)
+        and str(state.get("thread_ts") or "") == thread_ts
+        and not rotating
+    )
+
+
+#_____________________________________________________________________________
 def check_dedup(
     run: int, op: str, user_id: str, *, window_s: int = DEDUP_SECONDS, request_key: str = "",
 ) -> tuple[bool, str]:

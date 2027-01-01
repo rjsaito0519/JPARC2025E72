@@ -71,8 +71,8 @@ def handle_calib_request(bot_cfg, user_id, channel_id, text):
     import json
     request_key = hashlib.sha256(json.dumps(extras, sort_keys=True).encode()).hexdigest()
     lock_context = (
-        calib_ops.locked_path(calib_ops.ops_state_path(run))
-        if op in ("resume", "approve", "revoke", "d5-again", "d5-accept") else nullcontext()
+        nullcontext() if op == "status"
+        else calib_ops.locked_path(calib_ops.ops_state_path(run))
     )
     with lock_context:
         dup, dup_msg = calib_ops.check_dedup(
@@ -106,8 +106,8 @@ def handle_calib_request(bot_cfg, user_id, channel_id, text):
 
 
 #_____________________________________________________________________________
-def handle_qa_resend(bot_cfg, user_id, channel_id, value):
-    """Resend one held stage's sealed PDF; post choices only after delivery succeeds."""
+def handle_qa_resend(bot_cfg, user_id, channel_id, value, message=None):
+    """Resend sealed QA only from the current run thread and current held execution.""
     from common.lib import calib_approval, qa_delivery, slack_notify
 
     try:
@@ -116,6 +116,8 @@ def handle_qa_resend(bot_cfg, user_id, channel_id, value):
         return False, str(exc)
     if not calib_ops.user_channel_allowed(bot_cfg, user_id, channel_id):
         return False, "not allowed for this user/channel"
+    if not isinstance(message, dict):
+        return False, "QA resend requires the latest review message"
     parts = str(value or "").split(":", 2)
     if len(parts) != 3:
         return False, "invalid QA resend request; use the latest review message"
@@ -124,15 +126,33 @@ def handle_qa_resend(bot_cfg, user_id, channel_id, value):
     except ValueError:
         return False, "invalid run number in QA resend request"
     hold_id, exec_id = parts[1], parts[2]
-    valid, message, state, lane, bundle = qa_delivery.held_qa_resend(run, hold_id, exec_id)
-    if not valid or state is None or bundle is None:
-        return False, message
-    manifest, paths = bundle
+    if not calib_ops.slack_action_thread_is_current(run, channel_id, message):
+        return False, "this review message is no longer the current run thread"
+    active_cfg, config_status = slack_notify.load_slack_config()
+    if (config_status != "ok" or active_cfg is None
+            or str(active_cfg.get("channel_id") or "") != str(channel_id)):
+        return False, "the configured Slack channel changed; resend was stopped"
+    current_thread = slack_notify.load_state(run)
+    pending_rotation = current_thread.get("thread_rotation_pending")
+    if (isinstance(pending_rotation, dict)
+            and str(pending_rotation.get("old_thread_ts") or "")
+            == str(current_thread.get("thread_ts") or "")):
+        return False, "a thread transition is pending; use the latest review after it completes"
     try:
         slack_bot_ensure.assert_instance_owner()
     except slack_bot_ensure.OwnershipLostError as exc:
         return False, str(exc)
-    with slack_notify.outbound_transaction():
+    with slack_notify.outbound_transaction(), calib_ops.locked_path(slack_notify.state_path(run)):
+        if not calib_ops.slack_action_thread_is_current(run, channel_id, message):
+            return False, "the current run thread changed; use its latest review message"
+        active_cfg, config_status = slack_notify.load_slack_config()
+        if (config_status != "ok" or active_cfg is None
+                or str(active_cfg.get("channel_id") or "") != str(channel_id)):
+            return False, "the configured Slack channel changed; resend was stopped"
+        valid, result_message, state, lane, bundle = qa_delivery.held_qa_resend(run, hold_id, exec_id)
+        if not valid or state is None or bundle is None:
+            return False, result_message
+        manifest, paths = bundle
         posted, post_message = qa_delivery.post_sealed_qa(run, manifest, paths)
         if not posted:
             return False, f"QA PDF再送失敗: {post_message}。次へ進む操作は出していません。"
@@ -247,6 +267,16 @@ def build_app(bot_cfg):
                 if isinstance(action_text, dict):
                     clicked_label = str(action_text.get("text") or "")
             text = f"{op} {value}".strip()
+            parsed_op, parsed_run, parse_error, _extras = calib_ops.parse_calib_text(text)
+            action_message = body.get("message")
+            if (not parse_error and parsed_run is not None
+                    and not calib_ops.slack_action_thread_is_current(
+                        parsed_run, channel_id,
+                        action_message if isinstance(action_message, dict) else {},
+                    )):
+                respond(text="この操作メッセージは古いため実行しません。最新の較正threadを確認してください。",
+                        response_type="ephemeral")
+                return
             ok, message, ephemeral = handle_calib_request(
                 bot_cfg, user_id, channel_id, text,
             )
@@ -329,7 +359,9 @@ def build_app(bot_cfg):
         channel_id = str(channel.get("id") or "") if isinstance(channel, dict) else str(channel or "")
         actions = body.get("actions") or []
         value = str(actions[0].get("value") or "") if actions and isinstance(actions[0], dict) else ""
-        ok, message = handle_qa_resend(bot_cfg, user_id, channel_id, value)
+        ok, message = handle_qa_resend(
+            bot_cfg, user_id, channel_id, value, body.get("message"),
+        )
         if ok:
             respond(text=message, replace_original=True)
         else:

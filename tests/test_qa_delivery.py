@@ -2,6 +2,7 @@
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -87,6 +88,9 @@ class QADeliveryTests(unittest.TestCase):
         self.assertIn("DCDRFT", blocks[0]["text"]["text"])
 
     def test_resend_failure_does_not_post_decision_buttons(self):
+        thread_ts = f"{time.time():.6f}"
+        write_json(qa_delivery.slack_notify.state_path(self.run),
+                   {"channel_id": "C1", "thread_ts": thread_ts})
         import importlib.util
         script = REPO / "calibration/scripts/calib_slack_bot.py"
         spec = importlib.util.spec_from_file_location("calib_slack_bot_qa_failure_test", script)
@@ -96,6 +100,8 @@ class QADeliveryTests(unittest.TestCase):
                  "hold": {"id": "hold-1", "step": "dc_drift", "index": 2,
                           "reason": f"qa_delivery_failed: timeout; qa_exec_id={self.exec_id}"}}
         with mock.patch.object(bot.calib_ops, "user_channel_allowed", return_value=True), \
+             mock.patch.object(qa_delivery.slack_notify, "load_slack_config",
+                               return_value=({"channel_id": "C1"}, "ok")), \
              mock.patch.object(qa_delivery, "held_qa_resend",
                                return_value=(True, "ok", state, "bcout", (self.manifest, [self.pdf]))), \
              mock.patch.object(qa_delivery, "post_sealed_qa", return_value=(False, "upload failed")), \
@@ -103,12 +109,37 @@ class QADeliveryTests(unittest.TestCase):
             ok, message = bot.handle_qa_resend(
                 {"allowed_user_ids": ["U1"], "allowed_channel_ids": ["C1"]},
                 "U1", "C1", f"{self.run}:hold-1:{self.exec_id}",
+                {"thread_ts": thread_ts, "ts": f"{time.time() + 0.1:.6f}"},
             )
         self.assertFalse(ok)
         self.assertIn("次へ進む操作は出していません", message)
         notify.assert_not_called()
 
+    def test_resend_rejects_stale_thread_without_upload_or_controls(self):
+        write_json(qa_delivery.slack_notify.state_path(self.run),
+                   {"channel_id": "C1", "thread_ts": "current-root"})
+        import importlib.util
+        script = REPO / "calibration/scripts/calib_slack_bot.py"
+        spec = importlib.util.spec_from_file_location("calib_slack_bot_qa_stale_test", script)
+        bot = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bot)
+        with mock.patch.object(bot.calib_ops, "user_channel_allowed", return_value=True), \
+             mock.patch.object(qa_delivery, "held_qa_resend") as held, \
+             mock.patch.object(qa_delivery, "post_sealed_qa") as post:
+            ok, message = bot.handle_qa_resend(
+                {"allowed_user_ids": ["U1"], "allowed_channel_ids": ["C1"]},
+                "U1", "C1", f"{self.run}:hold-1:{self.exec_id}",
+                {"thread_ts": "old-root", "ts": "old-reply"},
+            )
+        self.assertFalse(ok)
+        self.assertIn("no longer the current run thread", message)
+        held.assert_not_called()
+        post.assert_not_called()
+
     def test_resend_handler_posts_pdf_before_a_separate_decision_message(self):
+        thread_ts = f"{time.time():.6f}"
+        write_json(qa_delivery.slack_notify.state_path(self.run),
+                   {"channel_id": "C1", "thread_ts": thread_ts})
         import importlib.util
         script = REPO / "calibration/scripts/calib_slack_bot.py"
         spec = importlib.util.spec_from_file_location("calib_slack_bot_qa_test", script)
@@ -122,6 +153,8 @@ class QADeliveryTests(unittest.TestCase):
         blocks = [{"type": "section", "text": {"text": "review"}},
                   {"type": "actions", "elements": [{"action_id": "calib_step_proceed"}]}]
         with mock.patch.object(bot.calib_ops, "user_channel_allowed", return_value=True), \
+             mock.patch.object(qa_delivery.slack_notify, "load_slack_config",
+                               return_value=({"channel_id": "C1"}, "ok")), \
              mock.patch.object(qa_delivery, "held_qa_resend",
                                return_value=(True, "ok", state, "bcout", (manifest, paths))), \
              mock.patch.object(qa_delivery, "post_sealed_qa",
@@ -133,6 +166,7 @@ class QADeliveryTests(unittest.TestCase):
             ok, message = bot.handle_qa_resend(
                 {"allowed_user_ids": ["U1"], "allowed_channel_ids": ["C1"]},
                 "U1", "C1", f"{self.run}:hold-1:{self.exec_id}",
+                {"thread_ts": thread_ts, "ts": f"{time.time() + 0.1:.6f}"},
             )
         self.assertTrue(ok, message)
         self.assertEqual(order, ["pdf", "actions"])

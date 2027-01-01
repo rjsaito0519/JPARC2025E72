@@ -2,6 +2,7 @@
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,6 +27,22 @@ class CalibOpsTests(unittest.TestCase):
 
     def tearDown(self):
         self.cfg_mod.OUTPUT_DIR = self._old_out
+
+    def test_slack_action_requires_the_recorded_current_thread(self):
+        state_path = self.ops.ops_state_path(2977).parent / "slack_thread.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        thread_ts = f"{time.time():.6f}"
+        state_path.write_text(json.dumps({"channel_id": "C1", "thread_ts": thread_ts}))
+        self.assertTrue(self.ops.slack_action_thread_is_current(
+            2977, "C1", {"thread_ts": thread_ts, "ts": f"{time.time() + 0.1:.6f}"},
+        ))
+        self.assertFalse(self.ops.slack_action_thread_is_current(
+            2977, "C1", {"thread_ts": "99.2", "ts": "99.3"},
+        ))
+        self.assertFalse(self.ops.slack_action_thread_is_current(
+            2977, "C2", {"thread_ts": "100.2"},
+        ))
+        self.assertFalse(self.ops.slack_action_thread_is_current(2977, "C1", {}))
 
     def test_parse_calib_text(self):
         op, run, err, extras = self.ops.parse_calib_text("status 3774")
