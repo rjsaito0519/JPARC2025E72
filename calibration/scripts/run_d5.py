@@ -265,8 +265,8 @@ def measure(run, s):
         return None
     # Check each side's uncertainty before max(): max(finite, nan) would
     # discard the NaN and look like a valid measurement.
-    err_a = r.pop("dy_err_a")
-    err_b = r.pop("dy_err_b")
+    err_a = r["dy_err_a"]
+    err_b = r["dy_err_b"]
     for key, err in (("dy_err_a", err_a), ("dy_err_b", err_b)):
         if not fit_validity.is_finite_number(err) or float(err) <= 0.0:
             runner.warn(
