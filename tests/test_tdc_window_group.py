@@ -1,5 +1,7 @@
 """Shared Hodo windows write atomically to members from the representative UI."""
+import datetime
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -13,6 +15,7 @@ from common.lib import calib_runlist, config
 REPO = fixture.REPO
 sys.path.insert(0, str(REPO / "calibration/tdc_window_web"))
 import tdc_window_web as web
+from calibration.tdc_window_web import userparam_history as history
 
 
 class SharedTdcWindowTests(unittest.TestCase):
@@ -239,6 +242,67 @@ class GroupPermissionGuardTests(unittest.TestCase):
         output.chmod(0o644)
         with self.assertRaisesRegex(PermissionError, "mode 0640"):
             web._require_group_file(output)
+
+
+class TdcCliHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.root = fixture.Path(self.temp.name) / "group-root"
+        self.root.mkdir()
+        os.chown(self.root, os.getuid(), history.GROUP_GID)
+        self.root.chmod(0o2750)
+
+        current = self.root
+        parts = ("Users", "sryuta", "JPARC2025E72", "myanalysis", "results", "calib",
+                 "tdc_window_web", "userparam_history")
+        for index, part in enumerate(parts):
+            current = current / part
+            current.mkdir()
+            os.chown(current, os.getuid(), history.GROUP_GID)
+            current.chmod(0o755 if index < 5 else 0o2750)
+        self.history_base = current
+        self.source = fixture.Path(self.temp.name) / "UserParam_run00001"
+        self.source.write_bytes(b"TDC_TDC 1 9\nOther 7\n")
+        self.source.chmod(0o600)
+
+    def test_cli_writer_archives_exclusive_group_read_copy_before_publish(self):
+        updated = "TDC_TDC 2 8\nOther 7\n"
+        when = datetime.datetime(2027, 1, 1, 20, 30, 20, 123456)
+        archived = history.publish_userparam(
+            self.source, updated, history_base=self.history_base, group_root=self.root,
+            group_gid=history.GROUP_GID, now=when,
+        )
+
+        self.assertEqual(
+            self.history_base / "20270101" / "203020_123456" / self.source.name,
+            archived,
+        )
+        self.assertEqual(b"TDC_TDC 1 9\nOther 7\n", archived.read_bytes())
+        self.assertEqual(b"TDC_TDC 2 8\nOther 7\n", self.source.read_bytes())
+        self.assertEqual(0o600, self.source.stat().st_mode & 0o777)
+        self.assertEqual(0o640, archived.stat().st_mode & 0o777)
+        self.assertEqual(history.GROUP_GID, archived.stat().st_gid)
+        for directory in (archived.parent.parent, archived.parent):
+            self.assertEqual(0o2750, directory.stat().st_mode & 0o7777)
+            self.assertEqual(history.GROUP_GID, directory.stat().st_gid)
+            history._check_managed_directory(directory, self.root, history.GROUP_GID)
+        history._check_managed_file(archived, history.GROUP_GID)
+
+    def test_cli_and_web_use_the_same_canonical_history_root(self):
+        self.assertEqual(web.BACKUP_BASE, history.HISTORY_BASE)
+
+    def test_history_preflight_failure_leaves_userparam_unchanged(self):
+        before = self.source.read_bytes()
+        self.history_base.chmod(0o755)
+        with self.assertRaisesRegex(PermissionError, "mode 2750"):
+            history.publish_userparam(
+                self.source, "TDC_TDC 2 8\n", history_base=self.history_base,
+                group_root=self.root, group_gid=history.GROUP_GID,
+                now=datetime.datetime(2027, 1, 1, 20, 30, 20, 123456),
+            )
+        self.assertEqual(before, self.source.read_bytes())
+        self.assertEqual([], list(self.history_base.iterdir()))
 
 
 if __name__ == "__main__":

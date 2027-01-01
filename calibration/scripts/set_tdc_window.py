@@ -21,6 +21,7 @@ sys.path.append(str(project_root))
 
 from common.lib import config
 from common.lib.param import ParamFile
+from calibration.tdc_window_web.userparam_history import publish_userparam
 
 parser = argparse.ArgumentParser(
     prog="set_tdc_window",
@@ -126,7 +127,8 @@ def on_key(event):
             except ValueError as error:
                 print(colored(f"\nError: {error}", "red"))
                 sys.exit(1)
-            pfile.write()
+            history = publish_userparam(target_file, pfile.serialized_text())
+            print(f"TDC UserParam history: {history}")
             
             print(f"==========\nUpdated {target_file.name}:")
             for k, v in updated_params.items():
