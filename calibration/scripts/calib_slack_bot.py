@@ -107,7 +107,7 @@ def handle_calib_request(bot_cfg, user_id, channel_id, text):
 
 #_____________________________________________________________________________
 def handle_qa_resend(bot_cfg, user_id, channel_id, value, message=None):
-    """Resend sealed QA only from the current run thread and current held execution.""
+    """Resend sealed QA only from the current run thread and current held execution."""
     from common.lib import calib_approval, qa_delivery, slack_notify
 
     try:
