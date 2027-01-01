@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+from common.lib.residual_tolerance import outside_tolerance as shared_outside_tolerance
+
 PLANE_NAMES = ("U1", "UP1", "V1", "VP1", "U2", "UP2", "V2", "VP2")
 MEDIAN_TOLERANCE_UM = 5.0
 
@@ -164,10 +166,8 @@ def read_gaussian_centers(fit_root_path, input_root_path, *, run, blc, particle,
 
 #_____________________________________________________________________________
 def outside_tolerance(value):
-    """Treat only floating-point roundoff at the five-micrometre boundary as equal."""
-    return abs(float(value)) > MEDIAN_TOLERANCE_UM and not math.isclose(
-        abs(float(value)), MEDIAN_TOLERANCE_UM, rel_tol=0.0, abs_tol=1.e-9,
-    )
+    """Use the shared roundoff allowance at the five-micrometre boundary."""
+    return shared_outside_tolerance(value, MEDIAN_TOLERANCE_UM)
 
 
 #_____________________________________________________________________________

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import math
 from typing import Mapping, Optional, Sequence
 
+from common.lib.residual_tolerance import outside_tolerance
+
 
 @dataclass(frozen=True)
 class PolicyDecision:
@@ -129,7 +131,7 @@ def evaluate_final_residual(metrics: Mapping[str, Sequence[Mapping]], mode: str)
                 else:
                     number = float(value)
                     values.append((label, number))
-                    if abs(number) > 5.0:
+                    if outside_tolerance(number, 5.0):
                         reasons.append("median_outside")
                         targets.append(label)
         if len(rows) != 16 or actual != wanted:
