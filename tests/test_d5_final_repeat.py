@@ -17,7 +17,15 @@ from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path.cwd() / 'calibration/scripts'))
 import calib_dispatch as cd
-from common.lib import calib_approval as approval, calib_ops as ops, calib_lanes
+from common.lib import calib_approval as approval, calib_ops as ops, calib_lanes, slack_notify
+slack_test_state = {}
+slack_notify.load_state = lambda run: dict(slack_test_state)
+def slack_button(value, label, *, thread_ts="100.1", channel="C"):
+    slack_test_state.clear()
+    slack_test_state.update(channel_id=channel, thread_ts="100.1")
+    return {"user":{"id":"U"}, "channel":{"id":channel},
+            "actions":[{"value":value,"text":{"text":label}}],
+            "message":{"thread_ts":thread_ts,"ts":"100.2"}}
 run = 1
 cfg = {'run':run, 'kaon':True, 'force':False, 'local':True, 'max_iter':3, 'auto':True,
        'steps':[{'d5_pass':{'pass':i,'allow_skip':True}} for i in [1,2,3]]}
@@ -265,14 +273,44 @@ fn.__globals__['handle_calib_request']=mock.Mock(return_value=(True,'accepted',F
 from common.lib import slack_notify
 slack_notify.colored_notice=lambda text,blocks:{'blocks':blocks}
 respond=mock.Mock()
-fn(mock.Mock(),{'user':{'id':'U'},'channel':{'id':'C'},
- 'actions':[{'value':'1:subject','text':{'text':'D5 再度iter'}}]},respond)
+fn(mock.Mock(),slack_button('1:subject','D5 再度iter'),respond)
 request=fn.__globals__['handle_calib_request'].call_args.args[-1]
 assert request=='d5-again 1:subject'
 assert '新しいQA' in respond.call_args.kwargs['text']
 assert respond.call_args.kwargs['replace_original'] is True
 """)
 
+
+    def test_slack_d5_actions_refuse_stale_rotating_and_missing_threads(self):
+        self.check(r"""
+class App:
+    def __init__(self,**kw):self.handlers={}
+    def use(self,middleware):self.middleware=middleware
+    def command(self,name):return lambda fn:fn
+    def action(self,name):
+        def deco(fn):self.handlers[name]=fn;return fn
+        return deco
+    def view(self,name):return lambda fn:fn
+sys.modules['slack_bolt']=types.SimpleNamespace(App=App)
+bot=runpy.run_path('calibration/scripts/calib_slack_bot.py')
+fn=bot['build_app']({'token':'fake'}).handlers['calib_d5_again']
+handler=mock.Mock(return_value=(True,'accepted',False))
+fn.__globals__['handle_calib_request']=handler
+from common.lib import slack_notify
+slack_notify.colored_notice=lambda text,blocks:{'blocks':blocks}
+for payload, rotating in ((slack_button('1:subject','D5 again',thread_ts='99.1'),False),
+                          (slack_button('1:subject','D5 again'),True),
+                          (slack_button('1:subject','D5 again',thread_ts=''),False)):
+    if rotating:
+        slack_test_state['thread_rotation_pending']={'old_thread_ts':'100.1'}
+    else:
+        slack_test_state.pop('thread_rotation_pending',None)
+    respond=mock.Mock()
+    fn(mock.Mock(),payload,respond)
+    respond.assert_called_once()
+    assert respond.call_args.kwargs['response_type']=='ephemeral'
+handler.assert_not_called()
+""")
 
     def test_real_run_steps_reaches_new_manual_qa_then_approval(self):
         self.check(INTEGRATION+r"""

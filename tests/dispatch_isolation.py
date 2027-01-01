@@ -87,7 +87,11 @@ def populate_dispatch_lib(
         "        data = json.loads(path.read_text())\n"
         "    except (OSError, json.JSONDecodeError):\n"
         "        return {}\n"
-        "    return data if isinstance(data, dict) else {}\n",
+        "    return data if isinstance(data, dict) else {}\n"
+        "def _rotation_requested(state, thread_ts):\n"
+        "    pending = state.get('thread_rotation_pending')\n"
+        "    rotating = isinstance(pending, dict) and str(pending.get('old_thread_ts') or '') == str(thread_ts)\n"
+        "    return rotating, ('pending rotation' if rotating else '')\n",
         encoding="utf-8",
     )
     (lib / "slack_bot_ensure.py").write_text(

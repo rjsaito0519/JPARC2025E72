@@ -175,8 +175,7 @@ slack_notify.colored_notice=lambda text,blocks:{"blocks":blocks}
 accepted=cd.read_state(run,lane="d5");accepted.update(status="approved",approval={"subject_sha":"finalsha"})
 cd.write_state(run,accepted,lane="d5")
 respond=mock.Mock()
-fn(mock.Mock(),{"user":{"id":"U"},"channel":{"id":"C"},
- "actions":[{"value":"1:hold1:"+evidence_sha,"text":{"text":"警告付きで採用・完了"}}]},respond)
+fn(mock.Mock(),slack_button("1:hold1:"+evidence_sha,"警告付きで採用・完了"),respond)
 assert fn.__globals__["handle_calib_request"].call_args.args[-1]=="d5-accept 1:hold1:"+evidence_sha
 kw=respond.call_args.kwargs
 assert kw["replace_original"] is True
