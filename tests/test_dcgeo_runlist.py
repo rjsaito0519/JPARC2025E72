@@ -32,7 +32,7 @@ class DcgeoRunlistTests(unittest.TestCase):
         self.phc_template=paths['PARAM_DIR']/'HDPHC/example/HodoPHCParam_e72_example'
         self.phc_template.parent.mkdir(parents=True)
         self.phc_template.write_text('initial correction\n')
-        for mode in ('bcin','bcout','d5'):
+        for mode in ('hodo','bcin','bcout','d5','d5g4'):
             runlist = paths['ANALYZER_DIR']/f"runmanager/runlist/{create.MODES[mode]['tpl_yml']}"
             runlist.parent.mkdir(parents=True, exist_ok=True)
             runlist.write_text('DEFAULT: {}\nRUN:\n')
@@ -40,6 +40,39 @@ class DcgeoRunlistTests(unittest.TestCase):
         transfer_template.parent.mkdir(parents=True)
         transfer_template.write_text('CentralMomentum: 0.735\n')
         self.target = paths['PARAM_DIR']/'DCGEO/e72/DCGeomParam_run00012_K'
+
+    def test_requested_default_units_are_written_and_d5_modes_split_identically(self):
+        expected = {
+            'hodo': (350000, ''),
+            'bcin': (450000, '-n 2'),
+            'bcout': (600000, '-n 2'),
+            'd5': (125000, '-n 2'),
+            'd5g4': (125000, '-n 2'),
+        }
+        for mode, (unit, option) in expected.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(create.MODES[mode]['unit'], unit)
+                target = create.config.ANALYZER_DIR/'runmanager/runlist'/f'unit_{mode}.yml'
+                info = {'label': f'run00012_K_unit_{mode}:', 'bin': create.MODES[mode]['bin'],
+                        'conf': 'private.conf', 'data': 'private.dat',
+                        'root': f'/scratch/run00012_{mode}.root', 'unit': unit, 'option': option}
+                create.write_runlist(target, create.MODES[mode], [info])
+                text = target.read_text()
+                self.assertIn(f'    unit: {unit}\n', text)
+                if create.MODES[mode].get('with_option'):
+                    self.assertIn(f'    option: {option}\n', text)
+                else:
+                    self.assertNotIn('    option:', text)
+        unit = create.MODES['d5']['unit']
+        self.assertEqual(unit, create.MODES['d5g4']['unit'])
+        for events, expected_segments, expected_tail in ((1,1,1),(125000,1,125000),(125001,2,1),(1000000,8,125000),(1000001,9,1)):
+            with self.subTest(events=events):
+                d5_segments=(events-1)//unit+1
+                d5g4_segments=(events-1)//create.MODES['d5g4']['unit']+1
+                d5_tail=events-(d5_segments-1)*unit
+                d5g4_tail=events-(d5g4_segments-1)*create.MODES['d5g4']['unit']
+                self.assertEqual((d5_segments,d5_tail),(expected_segments,expected_tail))
+                self.assertEqual((d5g4_segments,d5g4_tail),(expected_segments,expected_tail))
 
     def setup_run(self, mode='bcin', stage='resi', ref=None):
         create.setup_calibration_run(12, create.MODES[mode], ['K_'+stage], ref, None)
