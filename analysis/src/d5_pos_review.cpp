@@ -151,6 +151,8 @@ struct D5Tree
 {
   TFile* file = nullptr;
   TTree* tree = nullptr;
+  TString source;
+  Int_t run_number = 0;
   Int_t beam_flag = 0;
   std::vector<Double_t> *x1 = nullptr, *u1 = nullptr, *y1 = nullptr, *v1 = nullptr;
   std::vector<Double_t> *x2 = nullptr, *u2 = nullptr, *y2 = nullptr, *v2 = nullptr;
@@ -158,24 +160,105 @@ struct D5Tree
   std::vector<Double_t>* delta = nullptr;
   std::vector<Int_t> *rank = nullptr, *trk1 = nullptr, *trk2 = nullptr;
 
-  Bool_t open(const TString& path)
+  Bool_t entry_error(Int_t run, Long64_t entry, const char* branch,
+                     const std::string& detail) const
   {
+    std::cerr << "invalid D5 input run=" << run << " entry=" << entry
+              << " source=" << source << " branch=" << branch
+              << " " << detail << std::endl;
+    return kFALSE;
+  }
+
+  template <typename T>
+  Bool_t bind(const char* name, T* address)
+  {
+    if (!tree->GetBranch(name)) {
+      std::cerr << "D5 input run=" << run_number << " source=" << source
+                << " missing required branch=" << name << std::endl;
+      return kFALSE;
+    }
+    const Int_t status = tree->SetBranchAddress(name, address);
+    if (status != TTree::kMatch) {
+      std::cerr << "D5 input run=" << run_number << " source=" << source << " branch=" << name
+                << " has incompatible type (SetBranchAddress status=" << status << ")" << std::endl;
+      return kFALSE;
+    }
+    return kTRUE;
+  }
+
+  Bool_t open(const TString& path, Int_t run)
+  {
+    source = path;
+    run_number = run;
     file = TFile::Open(path);
     if (!file || file->IsZombie()) return kFALSE;
     tree = dynamic_cast<TTree*>(file->Get("d5"));
     if (!tree) return kFALSE;
-    tree->SetBranchAddress("beam_flag", &beam_flag);
-    tree->SetBranchAddress("blc1_x", &x1); tree->SetBranchAddress("blc1_u", &u1);
-    tree->SetBranchAddress("blc1_y", &y1); tree->SetBranchAddress("blc1_v", &v1);
-    tree->SetBranchAddress("blc2_x", &x2); tree->SetBranchAddress("blc2_u", &u2);
-    tree->SetBranchAddress("blc2_y", &y2); tree->SetBranchAddress("blc2_v", &v2);
-    tree->SetBranchAddress("d5_fit_x0", &fx); tree->SetBranchAddress("d5_fit_u0", &fu);
-    tree->SetBranchAddress("d5_fit_y0", &fy); tree->SetBranchAddress("d5_fit_v0", &fv);
-    tree->SetBranchAddress("d5_delta", &delta);
-    tree->SetBranchAddress("d5_pair_rank", &rank);
-    tree->SetBranchAddress("d5_blc1_trk", &trk1);
-    tree->SetBranchAddress("d5_blc2_trk", &trk2);
+    return bind("beam_flag", &beam_flag)
+      && bind("blc1_x", &x1) && bind("blc1_u", &u1)
+      && bind("blc1_y", &y1) && bind("blc1_v", &v1)
+      && bind("blc2_x", &x2) && bind("blc2_u", &u2)
+      && bind("blc2_y", &y2) && bind("blc2_v", &v2)
+      && bind("d5_fit_x0", &fx) && bind("d5_fit_u0", &fu)
+      && bind("d5_fit_y0", &fy) && bind("d5_fit_v0", &fv)
+      && bind("d5_delta", &delta)
+      && bind("d5_pair_rank", &rank)
+      && bind("d5_blc1_trk", &trk1)
+      && bind("d5_blc2_trk", &trk2);
+  }
+
+  Bool_t read_entry(Int_t run, Long64_t entry, const char* role)
+  {
+    if (tree->GetEntry(entry) <= 0)
+      return entry_error(run, entry, "<entry>", std::string(role) + " GetEntry failed");
+    const std::pair<const char*, const void*> vectors[] = {
+      {"blc1_x", x1}, {"blc1_u", u1}, {"blc1_y", y1}, {"blc1_v", v1},
+      {"blc2_x", x2}, {"blc2_u", u2}, {"blc2_y", y2}, {"blc2_v", v2},
+      {"d5_fit_x0", fx}, {"d5_fit_u0", fu}, {"d5_fit_y0", fy}, {"d5_fit_v0", fv},
+      {"d5_delta", delta}, {"d5_pair_rank", rank},
+      {"d5_blc1_trk", trk1}, {"d5_blc2_trk", trk2},
+    };
+    for (const auto& item : vectors)
+      if (!item.second) return entry_error(run, entry, item.first, "vector is null");
+
+    const std::size_t pairs = rank->size();
+    const std::pair<const char*, std::size_t> pair_vectors[] = {
+      {"d5_fit_x0", fx->size()}, {"d5_fit_u0", fu->size()},
+      {"d5_fit_y0", fy->size()}, {"d5_fit_v0", fv->size()},
+      {"d5_delta", delta->size()}, {"d5_blc1_trk", trk1->size()},
+      {"d5_blc2_trk", trk2->size()},
+    };
+    for (const auto& item : pair_vectors) {
+      if (item.second != pairs)
+        return entry_error(run, entry, item.first,
+          "length=" + std::to_string(item.second) + " expected=" + std::to_string(pairs));
+    }
+    const std::pair<const char*, std::size_t> blc1_vectors[] = {
+      {"blc1_u", u1->size()}, {"blc1_y", y1->size()}, {"blc1_v", v1->size()},
+    };
+    for (const auto& item : blc1_vectors) {
+      if (item.second != x1->size())
+        return entry_error(run, entry, item.first,
+          "length=" + std::to_string(item.second) + " expected=" + std::to_string(x1->size()));
+    }
+    const std::pair<const char*, std::size_t> blc2_vectors[] = {
+      {"blc2_u", u2->size()}, {"blc2_y", y2->size()}, {"blc2_v", v2->size()},
+    };
+    for (const auto& item : blc2_vectors) {
+      if (item.second != x2->size())
+        return entry_error(run, entry, item.first,
+          "length=" + std::to_string(item.second) + " expected=" + std::to_string(x2->size()));
+    }
     return kTRUE;
+  }
+
+  Bool_t valid_rank0_index(Int_t run, Long64_t entry, std::size_t pair,
+                           Int_t index, const char* branch, std::size_t track_count) const
+  {
+    if (index >= 0 && static_cast<std::size_t>(index) < track_count) return kTRUE;
+    return entry_error(run, entry, branch,
+      "pair_index=" + std::to_string(pair) + " index=" + std::to_string(index)
+      + " length=" + std::to_string(track_count));
   }
 };
 
@@ -241,8 +324,8 @@ main(Int_t argc, char** argv)
   const Double_t k_s = ddu_ddelta_slope * (-2000.0 / (z_b - z_a)); // [%/mm]
 
   D5Tree ref, nor;
-  if (!ref.open(path_ref)) { std::cerr << "cannot read d5 tree of " << path_ref << std::endl; return 1; }
-  if (!nor.open(path_d5)) { std::cerr << "cannot read d5 tree of " << path_d5 << std::endl; return 1; }
+  if (!ref.open(path_ref, run)) { std::cerr << "cannot read d5 tree of " << path_ref << std::endl; return 1; }
+  if (!nor.open(path_d5, run)) { std::cerr << "cannot read d5 tree of " << path_d5 << std::endl; return 1; }
 
   gROOT->SetBatch(kTRUE);
   gStyle->SetOptStat(1110);
@@ -257,11 +340,20 @@ main(Int_t argc, char** argv)
   auto* p_yb_delta = new TProfile("p_yb_delta", "BLC1b r_{y} vs #delta (|r_{y}|<10); d5_delta [%]; r_{y} [mm]", 30, -5, 10);
   Long64_t n_ref = 0;
   for (Long64_t e = 0, ne = ref.tree->GetEntries(); e < ne; ++e) {
-    ref.tree->GetEntry(e);
+    if (!ref.read_entry(run, e, "reference")) return 1;
     if (beam.flag >= 0 && ref.beam_flag != beam.flag) continue;
+    Int_t rank0_pairs = 0;
     for (std::size_t k = 0; k < ref.rank->size(); ++k) {
       if ((*ref.rank)[k] != 0) continue;
+      if (++rank0_pairs > 1) {
+        ref.entry_error(run, e, "d5_pair_rank",
+                        "multiple rank0 pairs; pair_index=" + std::to_string(k)
+                        + " length=" + std::to_string(ref.rank->size()));
+        return 1;
+      }
       const Int_t a = (*ref.trk1)[k];
+      if (!ref.valid_rank0_index(run, e, k, a, "d5_blc1_trk", ref.x1->size())
+          || !ref.valid_rank0_index(run, e, k, (*ref.trk2)[k], "d5_blc2_trk", ref.x2->size())) return 1;
       const Double_t rya = ((*ref.fy)[k] + (*ref.fv)[k] * z_a) - ((*ref.y1)[a] + (*ref.v1)[a] * z_a);
       const Double_t ryb = ((*ref.fy)[k] + (*ref.fv)[k] * z_b) - ((*ref.y1)[a] + (*ref.v1)[a] * z_b);
       h_ya->Fill(rya);
@@ -290,11 +382,20 @@ main(Int_t argc, char** argv)
   auto* p_dv_delta = new TProfile("p_dv_delta", "#Deltav vs #delta; d5_delta [%]; #Deltav [mrad]", 40, -5, 10);
   Long64_t n_nor = 0;
   for (Long64_t e = 0, ne = nor.tree->GetEntries(); e < ne; ++e) {
-    nor.tree->GetEntry(e);
+    if (!nor.read_entry(run, e, "normal")) return 1;
     if (beam.flag >= 0 && nor.beam_flag != beam.flag) continue;
+    Int_t rank0_pairs = 0;
     for (std::size_t k = 0; k < nor.rank->size(); ++k) {
       if ((*nor.rank)[k] != 0) continue;
+      if (++rank0_pairs > 1) {
+        nor.entry_error(run, e, "d5_pair_rank",
+                        "multiple rank0 pairs; pair_index=" + std::to_string(k)
+                        + " length=" + std::to_string(nor.rank->size()));
+        return 1;
+      }
       const Int_t a = (*nor.trk1)[k], b = (*nor.trk2)[k];
+      if (!nor.valid_rank0_index(run, e, k, a, "d5_blc1_trk", nor.x1->size())
+          || !nor.valid_rank0_index(run, e, k, b, "d5_blc2_trk", nor.x2->size())) return 1;
       const Double_t x1 = (*nor.x1)[a], u1 = (*nor.u1)[a], y1 = (*nor.y1)[a], v1 = (*nor.v1)[a];
       const Double_t x2z = (*nor.x2)[b] + (*nor.u2)[b] * mtx.z_out;
       const Double_t y2z = (*nor.y2)[b] + (*nor.v2)[b] * mtx.z_out;
