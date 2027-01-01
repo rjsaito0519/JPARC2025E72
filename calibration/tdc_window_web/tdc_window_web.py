@@ -13,6 +13,7 @@ Usage: tdc_window_web.py [run] [--port 8765] [--trial]
 import argparse
 import datetime
 import gzip
+import grp
 import json
 import math
 from importlib import resources
@@ -21,7 +22,9 @@ import tempfile
 from contextlib import ExitStack
 import re
 import shutil
+import subprocess
 import sys
+import stat
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,8 +40,13 @@ from common.lib.calib_state_io import locked_path  # noqa: E402
 from common.lib.param import ParamFile  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-BACKUP_BASE = Path("/group/had/sks/Users/sryuta/backup")
-TRIAL_DIR = Path("/group/had/sks/Users/sryuta/tmp/tdc_window_web")
+BACKUP_BASE = Path(
+    "/group/had/sks/Users/sryuta/JPARC2025E72/myanalysis/results/calib/"
+    "tdc_window_web/userparam_history"
+)
+TRIAL_DIR = Path("/group/had/sks/Users/sryuta/JPARC2025E72/myanalysis/results/calib/tdc_window_web/trial")
+GROUP_ROOT = Path("/group/had/sks").resolve()
+GROUP_GID = grp.getgrnam("had_sks").gr_gid
 
 
 def _read_plotly_js():
@@ -138,28 +146,138 @@ def current_windows(path):
     return {k: [float(v[0]), float(v[1])] for k, v in data.items() if k.endswith(("_TDC", "_TDC_Pi")) and len(v) >= 2}
 
 
+def _effective_acl(path):
+    result = subprocess.run(
+        ["getfacl", "-cp", "-n", "--", str(path)],
+        check=False, capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise PermissionError(f"cannot verify effective ACL: {path}")
+    entries = {}
+    for line in result.stdout.splitlines():
+        if line.startswith(("user::", "group::", "mask::", "other::")):
+            fields = line.split(":", 2)
+            if len(fields) == 3 and fields[1] == "":
+                entries[fields[0]] = fields[2]
+    return entries
+
+
+def _require_group_directory(path):
+    """Fail closed unless every managed group path has safe effective group access."""
+    resolved = Path(path).resolve(strict=True)
+    try:
+        relative = resolved.relative_to(GROUP_ROOT)
+    except ValueError as error:
+        raise PermissionError(f"group output is outside {GROUP_ROOT}: {path}") from error
+    directories = [GROUP_ROOT]
+    current = GROUP_ROOT
+    for part in relative.parts:
+        current = current / part
+        directories.append(current)
+    for directory in directories:
+        info = directory.stat()
+        if not directory.is_dir() or info.st_gid != GROUP_GID:
+            raise PermissionError(f"group owner mismatch: {directory}")
+        acl = _effective_acl(directory)
+        group = acl.get("group", "")
+        mask = acl.get("mask", group)
+        if not all(flag in group and flag in mask for flag in "rx"):
+            raise PermissionError(f"group directory must be effectively rx for had_sks: {directory}")
+    leaf_info = resolved.stat()
+    leaf_mode = stat.S_IMODE(leaf_info.st_mode)
+    if leaf_mode not in (0o750, 0o2750) or leaf_info.st_mode & 0o007:
+        raise PermissionError(f"managed group output directory must use 0750 or 2750 and be closed to other: {resolved}")
+
+
+def _require_group_file(path):
+    path = Path(path)
+    info = path.stat()
+    if info.st_gid != GROUP_GID:
+        raise PermissionError(f"group owner mismatch: {path}")
+    if stat.S_IMODE(info.st_mode) != 0o640:
+        raise PermissionError(f"group output file must use mode 0640: {path}")
+    acl = _effective_acl(path)
+    group = acl.get("group", "")
+    mask = acl.get("mask", group)
+    if "r" not in group or "r" not in mask or acl.get("other") != "---":
+        raise PermissionError(f"group file must be effectively readable by had_sks and closed to other: {path}")
+
+
+def _preflight_new_group_directory(parent):
+    _require_group_directory(parent)
+    info = Path(parent).stat()
+    if not (info.st_mode & stat.S_ISGID or os.getegid() == GROUP_GID):
+        raise PermissionError(f"cannot guarantee had_sks ownership for new directory under {parent}")
+
+
+def _write_new_group_file(path, content):
+    """Create a non-overwriting 0640 file and verify its effective group class."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o640)
+    try:
+        os.fchmod(fd, 0o640)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+    _require_group_file(path)
+    if Path(path).read_bytes() != content:
+        raise OSError(f"group file content verification failed: {path}")
+
+
+def _backup_directory(backups):
+    existing = backups.get("__directory__")
+    if existing:
+        return Path(existing)
+    _require_group_directory(BACKUP_BASE)
+    now = datetime.datetime.now()
+    day = BACKUP_BASE / now.strftime("%Y%m%d")
+    if not day.exists():
+        _preflight_new_group_directory(BACKUP_BASE)
+        day.mkdir(mode=0o2750)
+    _require_group_directory(day)
+    session = day / f"{now:%H%M%S}_{now.microsecond:06d}"
+    _preflight_new_group_directory(day)
+    session.mkdir(mode=0o2750)
+    _require_group_directory(session)
+    backups["__directory__"] = str(session)
+    return session
+
+
 def ensure_target(run, real):
-    """Like set_tdc_window: if the target is missing, copy the template (or real, in trial)."""
+    """Create a missing UserParam as a group-readable file after path preflight."""
     target = target_param(run, real)
+    if not real:
+        if not target.parent.exists():
+            _preflight_new_group_directory(target.parent.parent)
+            target.parent.mkdir(mode=0o2750)
+        _require_group_directory(target.parent)
     if target.exists():
+        if not real:
+            _require_group_file(target)
         return target
     src = real_param(run) if (not real and real_param(run).exists()) else user_param_template()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, target)
+    if real:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+    else:
+        _write_new_group_file(target, src.read_bytes())
     print(f"[userparam] copied {src} -> {target}")
     return target
 
 
 def prepare_target(run, real, backups):
-    """Ensure the target exists; back up the real file once per run and session before write."""
+    """Ensure the target exists and safely back up the real file before changing it."""
     target = target_param(run, real)
     existed = target.exists()
     ensure_target(run, real)
     if existed and real and run not in backups:
-        backup = BACKUP_BASE / f"userparam_tdcwin_{datetime.datetime.now():%Y%m%d_%H%M%S}"
-        backup.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(target, backup / target.name)
-        backups[run] = str(backup)
+        backup_dir = _backup_directory(backups)
+        backup_file = backup_dir / target.name
+        _write_new_group_file(backup_file, target.read_bytes())
+        backups[run] = str(backup_dir)
     return target
 
 
@@ -220,6 +338,10 @@ def write_window(run, real, backups, req):
         try:
             for target, text in prepared.items():
                 _write_text_atomic(target, text)
+            if not real:
+                for target in prepared:
+                    _require_group_directory(target.parent)
+                    _require_group_file(target)
         except BaseException:
             for target, content in originals.items():
                 if target.read_bytes() != content:

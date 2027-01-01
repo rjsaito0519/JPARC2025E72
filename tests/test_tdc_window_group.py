@@ -1,6 +1,7 @@
 """Shared Hodo windows write atomically to members from the representative UI."""
 import json
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -22,12 +23,17 @@ class SharedTdcWindowTests(unittest.TestCase):
             override = patch.object(web, name, value)
             override.start()
             self.addCleanup(override.stop)
+        web.BACKUP_BASE.mkdir(parents=True, exist_ok=True)
         self.runs = list(range(2208, 2214))
         self.group = {"runs": self.runs, "representative_run": 2208, "name": "six_runs"}
         override = patch.object(web.hodo_group, "group_for_run",
                                 side_effect=lambda run: self.group if run in self.runs else None)
         override.start()
         self.addCleanup(override.stop)
+        # These tests use isolated temporary paths, so production group-path checks are stubbed.
+        permission_check = patch.object(web, "_require_group_directory")
+        permission_check.start()
+        self.addCleanup(permission_check.stop)
         for run in self.runs:
             self.seed(run)
         self.request = {"det": "BHT", "lo": 10, "hi": 90, "sep": 45}
@@ -44,6 +50,7 @@ class SharedTdcWindowTests(unittest.TestCase):
 
     def test_representative_save_updates_all_members_and_retains_other_fields(self):
         backups = {}
+        web.real_param(2208).chmod(0o600)
         result = web.write_window(2208, True, backups, self.request)
         self.assertEqual(self.runs, result["runs"])
         self.assertEqual(18, result["updated_rows"])
@@ -52,7 +59,17 @@ class SharedTdcWindowTests(unittest.TestCase):
             self.assertEqual(["10", "90"], values["BHT_TDC"])
             self.assertEqual(["45", "90"], values["BHT_TDC_K"])
             self.assertEqual([str(run)], values["Other"])
-            self.assertTrue((fixture.Path(backups[run])/web.real_param(run).name).exists())
+            backup = fixture.Path(backups[run]) / web.real_param(run).name
+            self.assertTrue(backup.exists())
+            self.assertEqual(0o640, backup.stat().st_mode & 0o777)
+        self.assertEqual(0o600, web.real_param(2208).stat().st_mode & 0o777)
+
+    def test_backup_creation_refuses_same_name_without_overwriting(self):
+        collision = web.BACKUP_BASE / "existing"
+        collision.write_bytes(b"preserve")
+        with self.assertRaises(FileExistsError):
+            web._write_new_group_file(collision, b"replacement")
+        self.assertEqual(b"preserve", collision.read_bytes())
 
     def test_saved_windows_pass_the_group_resume_consistency_check(self):
         web.write_window(2208, True, {}, self.request)
@@ -92,7 +109,28 @@ class SharedTdcWindowTests(unittest.TestCase):
         self.assertEqual(before, self.originals())
         self.assertEqual(6, len(result["targets"]))
         for run in self.runs:
-            self.assertEqual(["10", "90"], ParamFile(web.target_param(run, False)).get_data_dict()["BHT_TDC"])
+            target = web.target_param(run, False)
+            self.assertEqual(["10", "90"], ParamFile(target).get_data_dict()["BHT_TDC"])
+            self.assertEqual(0o640, target.stat().st_mode & 0o777)
+
+    def test_backup_preflight_failure_leaves_every_parameter_unchanged(self):
+        before = self.originals()
+        with patch.object(web, "_require_group_directory", side_effect=PermissionError("unsafe history path")):
+            with self.assertRaisesRegex(PermissionError, "unsafe history path"):
+                web.write_window(2208, True, {}, self.request)
+        self.assertEqual(before, self.originals())
+
+    def test_trial_preflight_failure_does_not_create_target_or_change_live_files(self):
+        before = self.originals()
+        trial_root = web.TRIAL_DIR.resolve()
+        def reject_trial(path):
+            if fixture.Path(path).resolve() == trial_root:
+                raise PermissionError("unsafe trial path")
+        with patch.object(web, "_require_group_directory", side_effect=reject_trial):
+            with self.assertRaisesRegex(PermissionError, "unsafe trial path"):
+                web.write_window(2208, False, {}, self.request)
+        self.assertEqual(before, self.originals())
+        self.assertFalse(web.target_param(2208, False).exists())
 
     def test_single_run_still_updates_only_itself(self):
         self.seed(2300)
@@ -164,6 +202,43 @@ class SharedTdcWindowTests(unittest.TestCase):
             server.server_close()
             thread.join(5)
         self.assertEqual(before, self.originals())
+
+
+class GroupPermissionGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.root = fixture.Path(self.temp.name) / "group-root"
+        self.root.mkdir(mode=0o750)
+        self.root.chmod(0o750)
+        self.parent = self.root / "parent_other_rx"
+        self.parent.mkdir(mode=0o755)
+        self.parent.chmod(0o755)
+        self.managed = self.parent / "managed"
+        self.managed.mkdir(mode=0o750)
+        self.managed.chmod(0o750)
+
+    def check_path(self, path):
+        with patch.object(web, "GROUP_ROOT", self.root):
+            web._require_group_directory(path)
+
+    def test_existing_0755_parent_is_allowed_when_had_sks_has_rx(self):
+        self.check_path(self.managed)
+
+    def test_managed_directory_with_other_rx_is_rejected(self):
+        open_dir = self.parent / "managed_other_rx"
+        open_dir.mkdir(mode=0o755)
+        open_dir.chmod(0o755)
+        with patch.object(web, "GROUP_ROOT", self.root):
+            with self.assertRaisesRegex(PermissionError, "managed group output directory"):
+                web._require_group_directory(open_dir)
+
+    def test_managed_file_with_other_access_is_rejected(self):
+        output = self.managed / "UserParam_run00001"
+        output.write_text("fixture\n")
+        output.chmod(0o644)
+        with self.assertRaisesRegex(PermissionError, "mode 0640"):
+            web._require_group_file(output)
 
 
 if __name__ == "__main__":
