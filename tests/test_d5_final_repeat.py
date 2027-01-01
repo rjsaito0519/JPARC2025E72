@@ -107,7 +107,7 @@ class D5FinalRepeatTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         populate_dispatch_lib(REPO, self.root)
         for name in ("calib_ops.py", "calib_recovery.py", "d5_alignment_proof.py",
-                     "dcgeo_scope.py", "dc_residual_summary.py"):
+                     "dcgeo_scope.py", "dc_residual_summary.py", "residual_tolerance.py"):
             shutil.copy2(REPO / "common/lib" / name, self.root / "common/lib")
         shutil.copy2(REPO / "calibration/scripts/calib_slack_bot.py", self.root / "calibration/scripts")
         for name in ["local_notify_config.py", "phc_range_gate.py"]:
