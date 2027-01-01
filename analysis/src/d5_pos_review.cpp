@@ -432,6 +432,11 @@ main(Int_t argc, char** argv)
 
   // --- text (key value) ---
   std::ofstream ofs(path_txt.Data());
+  if (!ofs.is_open()) {
+    std::cerr << "cannot open D5 position output run=" << run
+              << " path=" << path_txt << std::endl;
+    return 1;
+  }
   ofs << "run " << run << "\n"
       << "beam_flag " << beam.label << "\n"
       << "d5_root " << path_d5 << "\n"
@@ -468,6 +473,11 @@ main(Int_t argc, char** argv)
       ofs << Form("ddxu_vs_delta %.2f %.5f %.5f %.0f\n", p_dd_delta->GetBinCenter(i), p_dd_delta->GetBinContent(i),
                   p_dd_delta->GetBinError(i), p_dd_delta->GetBinEntries(i));
   ofs.close();
+  if (ofs.fail()) {
+    std::cerr << "failed to finish D5 position output run=" << run
+              << " path=" << path_txt << std::endl;
+    return 1;
+  }
 
   // --- PDF ---
   auto* c = new TCanvas("c", "c", 1600, 1130);

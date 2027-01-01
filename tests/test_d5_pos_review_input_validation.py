@@ -71,7 +71,8 @@ class D5PositionInputValidationTests(unittest.TestCase):
         if scratch and scratch.exists():
             shutil.rmtree(scratch)
 
-    def run_fixture(self, ref_mode="valid", normal_mode="valid", expected_branch=None):
+    def run_fixture(self, ref_mode="valid", normal_mode="valid", expected_branch=None,
+                    text_path=None, pdf_path=None, expect_entry=True):
         case_dir = Path(tempfile.mkdtemp(prefix="case_", dir=self.tmp_root))
         os.chmod(case_dir, 0o750)
         old_umask = os.umask(0o027)
@@ -85,14 +86,15 @@ class D5PositionInputValidationTests(unittest.TestCase):
         self.assert_group_mode(case_dir, 0o750)
         self.assert_group_mode(ref, 0o640)
         self.assert_group_mode(normal, 0o640)
+        output_pdf = Path(pdf_path) if pdf_path else case_dir / "review.pdf"
         result = subprocess.run([
             str(self.binary), "1", "--kaon", "--d5", str(normal), "--d5ref", str(ref),
             "--mtx", str(self.matrix), "--dcgeo", str(self.geometry),
-            "-o", str(case_dir / "review.pdf"), "--txt", str(case_dir / "review.txt"),
+            "-o", str(output_pdf), "--txt", str(text_path or case_dir / "review.txt"),
         ], text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("run=1", result.stderr)
-        if ref_mode not in ("missing_branch", "wrong_type"):
+        if expect_entry and ref_mode not in ("missing_branch", "wrong_type"):
             self.assertIn("entry=0", result.stderr)
         if expected_branch:
             self.assertIn(f"branch={expected_branch}", result.stderr)
@@ -112,6 +114,16 @@ class D5PositionInputValidationTests(unittest.TestCase):
     def test_pair_array_length_mismatch(self):
         message = self.run_fixture(ref_mode="length_mismatch", expected_branch="d5_delta")
         self.assertIn("length=0 expected=1", message)
+
+    def test_text_output_open_failure_returns_nonzero_before_pdf(self):
+        case_dir = Path(tempfile.mkdtemp(prefix="write_failure_", dir=self.tmp_root))
+        os.chmod(case_dir, 0o750)
+        blocked_path = case_dir / "is_a_directory"
+        blocked_path.mkdir(mode=0o750)
+        output_pdf = case_dir / "review.pdf"
+        result = self.run_fixture(text_path=blocked_path, pdf_path=output_pdf, expect_entry=False)
+        self.assertIn("cannot open D5 position output", result)
+        self.assertFalse(output_pdf.exists())
 
     def test_duplicate_rank0_pair(self):
         message = self.run_fixture(ref_mode="duplicate_rank0", expected_branch="d5_pair_rank")
