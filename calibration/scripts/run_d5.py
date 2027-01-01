@@ -397,8 +397,12 @@ def pos_uncertain_components(r, tol):
 
 def judge_pos(run, r, s, tol):
     """Apply a hard point threshold; uncertain outliers remain CHECK, not success."""
+    from common.lib.d5.policy import evaluate_position
+
     path = pos_hist_path(run, s)
-    score = pos_score(r, tol)
+    base_decision = evaluate_position(r, (), {"tolerance_mm": tol,
+                                               "boundary_epsilon_mm": POSITION_BOUNDARY_EPS_MM})
+    score = base_decision.value_map().get("score", math.inf)
     tolerance_tag = repr(float(tol)) if fit_validity.is_finite_number(tol) else repr(tol)
     policy = (f"position_policy={POSITION_POLICY} tol_mm={tolerance_tag} "
               + conv.alignment_progress_tags(tol, POSITION_ITERATION_SCOPE, within=score <= 1.0))
@@ -411,10 +415,11 @@ def judge_pos(run, r, s, tol):
         conv.record(path, "BLC1", 1.0e9, conv.SETTLED, extra)
         r.update(score=math.inf, hist_path=path, details_extra=extra, check_reason=reason)
         return conv.SETTLED
-    uncertain = pos_uncertain_components(r, tol)
+    uncertain = pos_uncertain_components(r, tol) if "uncertain_outside_tolerance" in base_decision.reason_codes else []
     extra = (f"{policy} usable_measurement={int(not uncertain)} "
              f"dy_a={r['dy_a']:+.5f} dy_b={r['dy_b']:+.5f} "
-             f"err={r['dy_err']:.5f} s={r['s']:+.5f}")
+             f"err={r['dy_err']:.5f} s={r['s']:+.5f} "
+             + practical_detail_string(r))
     apply_key = pos_apply_key(run, r, s)
     r.update(score=score, apply_key=apply_key, hist_path=path, details_extra=extra)
     if uncertain:
@@ -442,9 +447,21 @@ def judge_pos(run, r, s, tol):
         current_input=apply_key.split("+corr=", 1)[0],
         required_tags={"position_policy": POSITION_POLICY, "usable_measurement": "1"},
     )
-    state, progress_reason = conv.decide_alignment(
-        score * tol, score <= 1.0, [value * tol for value in previous], tol,
+    decision = evaluate_position(
+        r, previous,
+        {"tolerance_mm": tol, "boundary_epsilon_mm": POSITION_BOUNDARY_EPS_MM},
     )
+    decision_values = decision.value_map()
+    score = decision_values.get("score", math.inf)
+    state = ({"converged": conv.CONVERGED, "continue": conv.WRITTEN,
+              "check": conv.SETTLED}.get(decision.outcome, conv.SETTLED))
+    progress_reason = ""
+    if "no_best_improvement" in decision.reason_codes:
+        progress_reason = (
+            f"alignment_no_best_improvement: {int(decision_values['without_best'])} measurements without "
+            f"a new best; best={decision_values['best_score'] * tol * 1e3:.6g}um "
+            f"current={score * tol * 1e3:.6g}um"
+        )
     if progress_reason:
         r["check_reason"] = progress_reason
         calib_anomaly.remember_check_reason(run, progress_reason)

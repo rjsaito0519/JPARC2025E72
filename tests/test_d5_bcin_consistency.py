@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calibration/script
 import iterate_d5_align as align
 import run_d5
 from common.lib import dcgeo_scope, d5_alignment_proof as proof
+from common.lib.d5.policy import PolicyDecision
 
 
 class JointCycleTests(unittest.TestCase):
@@ -24,7 +25,10 @@ class JointCycleTests(unittest.TestCase):
         self.decode = self.p("iterate_d5_align.decode_run.run_decode")
         self.verify = self.p("iterate_d5_align.verify_bcin", return_value=0)
         self.mark = self.p("iterate_d5_align.mark_d5_converged")
-        self.median = self.p("iterate_d5_align.final_residual_median_check", return_value="")
+        self.median = self.p(
+            "iterate_d5_align.final_residual_evaluation",
+            return_value=PolicyDecision("pass", (), (), ()),
+        )
         self.retune = self.p("iterate_d5_align.refine_bcin", return_value=0)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
         self.layer = self.p("run_d5.layer_qa", return_value=True)
@@ -94,15 +98,22 @@ class JointCycleTests(unittest.TestCase):
         self.mark.assert_not_called()
 
     def test_outside_medians_require_human_review_without_retuning(self):
-        for reason in ("residual_median_outside: BLC1a/U1=+5.72um",
-                       "residual_median_outside: BLC2a/U1=-6.00um",
-                       "residual_median_outside: BLC1a/U1=+5.72um; tolerance=+/-5um; "
-                       "residual_median_outside: BLC2a/U1=-6.00um; tolerance=+/-5um"):
-            with self.subTest(reason=reason):
+        cases = (
+            (("BLC1a/U1", 5.72),),
+            (("BLC2a/U1", -6.00),),
+            (("BLC1a/U1", 5.72), ("BLC2a/U1", -6.00)),
+        )
+        for outside in cases:
+            with self.subTest(outside=outside):
                 self.scope.side_effect=[self.geometry,self.geometry]
                 self.token.side_effect=["old","old"]
                 self.mark.reset_mock()
-                self.median.return_value=reason
+                reason = "residual_median_outside: " + ", ".join(
+                    f"{name}={value:+.2f}um" for name, value in outside
+                ) + "; tolerance=+/-5um"
+                targets = tuple(name for name, _ in outside)
+                values = tuple(outside)
+                self.median.return_value=PolicyDecision("manual_review",("median_outside",),values,targets)
                 self.assertTrue(self.run_pass())
                 self.mark.assert_called_once_with(1,2,True,median_reason=reason,position_tolerance_mm=.005)
         self.retune.assert_not_called()
@@ -111,7 +122,8 @@ class JointCycleTests(unittest.TestCase):
 
     def test_automatic_mode_holds_finite_outside_median_without_retuning(self):
         self.auto.return_value=True
-        self.median.return_value="residual_median_outside: BLC1a/U1=+5.72um"
+        self.median.return_value=PolicyDecision(
+            "stop", ("median_outside",), (("BLC1a/U1", 5.72),), ("BLC1a/U1",))
         with self.assertRaises(SystemExit) as error:self.run_pass()
         self.assertEqual(error.exception.code,3)
         self.retune.assert_not_called()
@@ -120,21 +132,24 @@ class JointCycleTests(unittest.TestCase):
         self.assertIn("residual_median_outside:",self.reason.call_args.args[1])
 
     def test_unknown_or_partly_unavailable_median_remains_check(self):
-        for reason in ("unknown median state", "tolerance=+/-5um",
-                       "residual_median_outside: BLC1a/U1=+5.72um; unknown median state",
-                       "residual_median_outside: BLC1a/U1=+5.72um; "
-                       "residual_median_unavailable: BcOut"):
-            with self.subTest(reason=reason):
+        cases = (
+            PolicyDecision("stop", ("median_unavailable",), (), ("BLC1",)),
+            PolicyDecision("stop", ("median_outside", "median_unavailable"),
+                           (("BLC1a/U1", 5.72),), ("BLC1a/U1", "BLC2")),
+        )
+        for decision in cases:
+            with self.subTest(decision=decision):
                 self.scope.side_effect=[self.geometry,self.geometry]
                 self.token.side_effect=["old","old"]
-                self.median.return_value=reason
+                self.median.return_value=decision
                 with self.assertRaises(SystemExit) as error:self.run_pass()
                 self.assertEqual(error.exception.code,3)
         self.retune.assert_not_called()
         self.mark.assert_not_called()
 
     def test_unmeasured_median_is_not_a_success(self):
-        self.median.return_value="residual_median_unavailable: BcOut"
+        self.median.return_value=PolicyDecision(
+            "stop", ("median_unavailable",), (), ("BLC2",))
         with self.assertRaises(SystemExit) as error:self.run_pass()
         self.assertEqual(error.exception.code,3)
         self.retune.assert_not_called()

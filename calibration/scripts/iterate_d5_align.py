@@ -324,35 +324,42 @@ def verify_bcin(a, runlist, pass_i):
 
 
 #_____________________________________________________________________________
-def final_residual_median_check(run, kaon):
-    """Collect median QA findings for the final mutually consistent DC/D5 solution."""
+def final_residual_evaluation(run, kaon, *, mode):
+    """Collect current chamber medians and return a typed pure-policy decision."""
     from common.lib import dcgeo_scope
+    from common.lib.d5.policy import evaluate_final_residual
     import run_d5
 
     suffix = suffix_of(kaon)
     current = dcgeo_scope.snapshot(run_d5.dcgeo_path(run, suffix))
-    reasons = []
-    for chamber, blc in (("BcIn", 1), ("BcOut", 2)):
+    metrics = {"BLC1": None, "BLC2": None, "unavailable_details": {}}
+    for chamber, blc, key in (("BcIn", 1, "BLC1"), ("BcOut", 2, "BLC2")):
         root = run_d5.chamber_root(run, chamber, suffix)
         try:
             if input_check.stale_params(
                 root, suffix, keys=tuple(k for k in input_check.BC_TRACKING_PARAM_KEYS if k != "DCGEO"),
                 require_context=True,
             ):
-                reasons.append(f"residual_median_unavailable: {chamber} decode inputs changed")
+                metrics["unavailable_details"][key] = f"{chamber} decode inputs changed"
                 continue
             embedded = dcgeo_scope.snapshot_text(dcgeo_scope.embedded_root_text(root))
             if embedded[chamber] != current[chamber]:
-                reasons.append(f"residual_median_unavailable: {chamber} decode geometry changed")
+                metrics["unavailable_details"][key] = f"{chamber} decode geometry changed"
                 continue
-            rows = dc_residual_summary.read_medians(root, run=run, blc=blc, particle=suffix)
-            reason = dc_residual_summary.median_block_reason(rows, blc=blc)
-            if reason:
-                reasons.append(reason)
+            metrics[key] = dc_residual_summary.read_medians(root, run=run, blc=blc, particle=suffix)
         except (OSError, ValueError, KeyError, TypeError) as error:
-            reasons.append(f"residual_median_unavailable: {chamber} {type(error).__name__}")
-    return "; ".join(reasons)
+            metrics["unavailable_details"][key] = f"{chamber} {type(error).__name__}"
+            continue
+    return evaluate_final_residual(metrics, mode)
 
+
+def final_residual_median_check(run, kaon):
+    """Format the typed final-residual decision for existing human-readable records."""
+    from common.lib import calib_auto
+    from common.lib.d5.policy import format_final_residual
+
+    mode = "automatic" if calib_auto.enabled() else "manual"
+    return format_final_residual(final_residual_evaluation(run, kaon, mode=mode))
 
 #_____________________________________________________________________________
 def require_d5_recheck(a, pass_i, max_pass):
@@ -474,18 +481,17 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
                 stop_with(STOP_CHECK)
         if refine_translation(a, pass_i, max_pass):
             return close_translation_in_pass(a, runlist, pass_i, max_pass)
-        median_reason = final_residual_median_check(a.run, a.kaon)
-        if median_reason:
-            from common.lib import calib_auto
+        from common.lib import calib_auto
+        from common.lib.d5.policy import format_final_residual
 
-            outside_only = median_reason.startswith("residual_median_outside:") and all(
-                part.startswith("residual_median_outside:") or part == "tolerance=+/-5um"
-                for part in median_reason.split("; ")
-            )
-            if not outside_only or calib_auto.enabled():
-                calib_anomaly.remember_check_reason(a.run, "write_blocked:" + median_reason)
-                runner.warn(median_reason)
-                stop_with(STOP_CHECK)
+        mode = "automatic" if calib_auto.enabled() else "manual"
+        median_decision = final_residual_evaluation(a.run, a.kaon, mode=mode)
+        median_reason = format_final_residual(median_decision)
+        if median_decision.outcome == "stop":
+            calib_anomaly.remember_check_reason(a.run, "write_blocked:" + median_reason)
+            runner.warn(median_reason)
+            stop_with(STOP_CHECK)
+        if median_decision.outcome == "manual_review":
             runner.warn(
                 "D5 and BLC1 fits converged; residual median QA needs human review: "
                 + median_reason
