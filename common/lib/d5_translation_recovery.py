@@ -184,8 +184,8 @@ def _inspect_locked(run, particle, d, snap):
             binding[trial[field]] = trial[field+"_sha256"]
         entry = doc["RUN"][trial["key"]]
         _require(all(str(entry[k]) == str(trial[k]) for k in ("bin", "conf", "data", "root"))
-                 and entry.get("unit", doc["DEFAULT"].get("unit")) == 25000
-                 and entry.get("option", doc["DEFAULT"].get("option")) == "-n 2"
+                 and {key: entry.get(key, doc["DEFAULT"].get(key))
+                     for key in d.CANDIDATE_D5_PROFILE} == d.CANDIDATE_D5_PROFILE
                  and entry.get("nevents") is None, "Native trial execution profile changed")
     attempts = []
     for folder in (Path(config.SCRATCH_DIR)/"decode_attempts").glob(

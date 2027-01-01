@@ -144,7 +144,7 @@ class NativeWorkflowTests(unittest.TestCase):
         self.w.write(self.runlist,{}) if False else None
         self.doc={"WORKDIR":str(self.analyzer),"DEFAULT":{"queue":"s","qmerge":"s"},
                   "RUN":{"run02652_K_d5":{"bin":str(self.binary),"conf":str(self.conf),"data":str(self.raw),
-                      "root":str(self.base/"baseline.root"),"unit":25000,"option":"-n 2"}}}
+                      "root":str(self.base/"baseline.root"),**self.w.NATIVE_D5_PROFILE}}}
         self.runlist.write_text(self.w.yaml.safe_dump(self.doc))
         self.baseline=self.base/"baseline.root";self.baseline.write_bytes(b"root baseline")
         self.calls=[];self.completed_stages={};self.position_value=0.;self.center=-2.

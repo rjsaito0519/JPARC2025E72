@@ -15,6 +15,8 @@ import create_runlist
 import run_d5
 
 BIN=REPO/"bin"
+NATIVE_D5_PROFILE={key:create_runlist.MODES["d5"][key] for key in ("unit","option")}
+CANDIDATE_D5_PROFILE={"unit":25000,"option":"-n 2"}
 XSI="http://www.w3.org/2001/XMLSchema-instance"
 XSD="http://www.w3.org/2001/XMLSchema"
 
@@ -60,7 +62,7 @@ def source_context(run,particle):
     fields={f[0].rstrip(":"):resolve(f[1]) for line in conf.read_text().splitlines()
             if len(f:=line.split())>=2 and not f[0].startswith("#")}
     require(Path(str(doc["WORKDIR"])).expanduser().resolve()==Path(config.ANALYZER_DIR).resolve(),"native WORKDIR differs")
-    require(entry.get("unit")==25000 and entry.get("option")=="-n 2","native D5 profile differs")
+    require({key:entry.get(key) for key in NATIVE_D5_PROFILE}==NATIVE_D5_PROFILE,"native D5 profile differs")
     binary=resolve(entry["bin"]);raw=resolve(entry["data"])
     require(resolve(entry["conf"])==conf.resolve(),"canonical D5 runlist/conf differ")
     used={"UNPACK","DIGIT","CMAP",*input_check.D5_TRACKING_PARAM_KEYS}
@@ -274,7 +276,7 @@ def decode(context,m,work,label,trials,local=False):
     require(all(not Path(t["root"]).exists() for t in trials),"unbound native output already exists")
     yml=work/f"d5trans_run{context['identity']['run']:05d}_{label}.yml"
     infos=[{"label":t["key"]+":",**{k:t[k] for k in ("bin","conf","data","root")},
-            "unit":25000,"option":"-n 2"} for t in trials]
+            **CANDIDATE_D5_PROFILE} for t in trials]
     create_runlist.write_runlist(yml,create_runlist.MODES["d5"],infos)
     doc=yaml.safe_load(yml.read_text());doc["WORKDIR"]=str(config.ANALYZER_DIR)
     require(doc["DEFAULT"]["queue"]==doc["DEFAULT"]["qmerge"]=="s","native s/s required")

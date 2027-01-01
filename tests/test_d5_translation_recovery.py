@@ -98,6 +98,7 @@ class CandidateRecoveryTests(unittest.TestCase):
                                           "applied": False, "accepted": False,
                                           "budget_s_total_um": 0.})
         self.driver = SimpleNamespace(
+            CANDIDATE_D5_PROFILE={"unit": 25000, "option": "-n 2"},
             source_context=lambda run, particle: {"identity": self.identity,
                 "binary": self.root/"binary", "raw": self.root/"raw"},
             pending_path=lambda *a: self.root/"pending.json",
