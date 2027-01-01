@@ -25,6 +25,7 @@ _REQUIRED_NUMERIC = {
 }
 _FIT_CORES = ("dy_a", "dy_b", "ddxu")
 _IDENTITY_KEYS = ("run", "beam_flag", "d5_root", "d5ref_root", "matrix", "dcgeo")
+_DIAGNOSTIC_KEYS = frozenset({"ddxu_vs_x1", "ddxu_vs_delta"})
 
 
 def _numeric(kv: Mapping[str, str], key: str, errors: list[str]) -> Optional[float]:
@@ -52,15 +53,20 @@ def parse_position(
     """Parse native position output; candidate profile requires explicit fit status."""
     profile = Profile(profile)
     kv: dict[str, str] = {}
+    diagnostics: dict[str, list[tuple[str, ...]]] = {key: [] for key in _DIAGNOSTIC_KEYS}
     errors: list[str] = []
-    for line_number, line in enumerate(text.splitlines(), 1):
-        parts = line.split(None, 1)
+    for line in text.splitlines():
+        parts = line.split()
         if not parts:
             continue
-        if len(parts) != 2:
-            # Diagnostic plotting rows are multi-column; known scalar records are checked below.
+        key = parts[0]
+        if key in _DIAGNOSTIC_KEYS:
+            diagnostics[key].append(tuple(parts[1:]))
             continue
-        key, value = parts
+        if len(parts) != 2:
+            # Other diagnostic rows are outside this parser's scalar contract.
+            continue
+        value = parts[1]
         if key in kv and kv[key] != value:
             errors.append(f"duplicate:{key}")
         kv[key] = value
@@ -134,6 +140,7 @@ def parse_position(
         fit_ok=fit_ok,
         fit_status=tuple(fit_status),
         fit_component_ok=tuple(fit_component_ok),
+        diagnostics=tuple((key, tuple(diagnostics[key])) for key in sorted(_DIAGNOSTIC_KEYS)),
         identity=identity,
         missing_reasons=tuple(dict.fromkeys(errors)),
         source_text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),

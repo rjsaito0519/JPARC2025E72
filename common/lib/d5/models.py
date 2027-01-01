@@ -19,6 +19,7 @@ class PositionMeasurement:
     fit_ok: Optional[bool]
     fit_status: Tuple[Tuple[str, Optional[int]], ...]
     fit_component_ok: Tuple[Tuple[str, Optional[bool]], ...]
+    diagnostics: Tuple[Tuple[str, Tuple[Tuple[str, ...], ...]], ...]
     identity: Tuple[Tuple[str, str], ...]
     missing_reasons: Tuple[str, ...]
     source_text_sha256: str
