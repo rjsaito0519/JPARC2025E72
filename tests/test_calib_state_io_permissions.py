@@ -11,7 +11,7 @@ from common.lib import calib_progress, calib_state_io, config, local_key_preflig
 
 class CalibrationPermissionsTests(unittest.TestCase):
     def setUp(self):
-        temporary = TemporaryDirectory(dir="/tmp")
+        temporary = TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
         self.group = self.base / "group" / "calib"

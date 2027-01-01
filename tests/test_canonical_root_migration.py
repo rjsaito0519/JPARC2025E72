@@ -10,11 +10,14 @@ from common.lib import canonical_root_migration as migration
 
 class CanonicalRootMigrationTests(unittest.TestCase):
     def setUp(self):
-        temporary = TemporaryDirectory(dir="/tmp")
+        temporary = TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
-        if not self.base.resolve().is_relative_to(Path("/tmp")):
-            raise RuntimeError("isolated ROOT migration fixture escaped /tmp")
+        if not self.base.resolve().is_relative_to(Path(os.environ["TMPDIR"]).resolve()):
+            raise RuntimeError("isolated ROOT migration fixture escaped TMPDIR")
+        private_temporary = TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self.addCleanup(private_temporary.cleanup)
+        self.private_base = Path(private_temporary.name)
         self.gid = os.getgid()
         self.canonical = self.base / "group" / "root"
         self.attempt = self.base / "group" / "scratch_root" / "decode_attempts"
@@ -43,7 +46,7 @@ class CanonicalRootMigrationTests(unittest.TestCase):
         self.assertEqual(0o644, stat.S_IMODE(self.source.stat().st_mode))
 
     def test_apply_replaces_link_with_same_inode_and_fixes_mode(self):
-        receipt = self.base / "private" / "receipt.jsonl"
+        receipt = self.private_base / "receipt.jsonl"
         self.assertEqual(1, migration.apply_manifest(
             self.manifest, gid=self.gid, fix_mode_0644=True, receipt_path=receipt,
         ))

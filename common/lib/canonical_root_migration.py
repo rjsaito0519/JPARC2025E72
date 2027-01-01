@@ -262,9 +262,9 @@ def main(argv=None):
             if not args.receipt:
                 parser.error("--apply requires a private --receipt path")
             receipt_path = Path(args.receipt).resolve()
-            private_work = Path(__file__).resolve().parents[2] / ".work"
-            if not receipt_path.is_relative_to(private_work):
-                parser.error("--receipt must be inside this repository's ignored .work directory")
+            private_scratch = (Path.home() / ".private" / "ai" / "scratch").resolve()
+            if not receipt_path.is_relative_to(private_scratch):
+                parser.error("--receipt must be inside owner-only private HOME scratch")
             count = apply_manifest(
                 manifest, gid=gid, fix_mode_0644=args.fix_mode_0644,
                 receipt_path=receipt_path,
