@@ -226,19 +226,27 @@ class DecodeInventoryTests(unittest.TestCase):
         self.assertEqual(12, row["worker_run"])
         self.assertEqual([], di.inventory(run=12)["attempts"])
 
-    def test_real_run_decode_hooks_stamp_forward_manifest_only_after_success(self):
+    def test_real_run_decode_writes_only_the_canonical_root(self):
         import shlex
+        _keys, roots = decode_run.expected_runs_and_roots(self.yml)
+        roots[0].parent.mkdir(parents=True, exist_ok=True)
         def myrun(command, **kwargs):
             effective = next(Path(word) for word in shlex.split(command) if word.endswith(".yml"))
+            self.assertEqual(
+                decode_run.expected_runs_and_roots(self.yml),
+                decode_run.expected_runs_and_roots(effective),
+            )
             for root in decode_run.expected_runs_and_roots(effective)[1]:
+                root.parent.mkdir(parents=True, exist_ok=True)
                 root.write_bytes(b"fresh decode fixture")
             decode_run.stat_path(effective).write_text(json.dumps({"hodo": {"stat": "DONE"}}))
             return 0, ""
         with calib_recovery.execution(12, "hodo"), patch.object(decode_run.runner, "sh", side_effect=myrun):
             self.assertEqual(0, decode_run.run_decode(self.yml))
-        row = next(iter(self.rows().values()))
-        self.assertEqual("published", row["decode_state"])
-        self.assertEqual("retained", row["status"])
+        _keys, roots = decode_run.expected_runs_and_roots(self.yml)
+        self.assertTrue(roots[0].is_file())
+        self.assertFalse(roots[0].is_symlink())
+        self.assertFalse((Path(decode_run.config.SCRATCH_DIR) / "decode_attempts" / "hodo_run00012").exists())
 
     def test_superseded_context_cannot_stamp_manifest(self):
         with calib_recovery.execution(12, "hodo"):

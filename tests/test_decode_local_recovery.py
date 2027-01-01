@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -70,25 +71,65 @@ class DecodeLocalRecoveryTests(unittest.TestCase):
         self.assertEqual(decode_run.expected_runs_and_roots(self.yml),
                          decode_run.expected_runs_and_roots(a))
 
-    def test_original_running_stat_is_not_faked_or_used(self):
+    def test_runmanager_refreshes_the_original_stat_key(self):
         old = decode_run.stat_path(self.yml)
         old.write_text(json.dumps({"hodo": {"stat": "BJOB-RUNNING"}}))
         with patch.object(decode_run.runner, "sh", side_effect=lambda cmd, **k:self.decoded(cmd)):
             self.assertEqual(0, decode_run.run_decode(self.yml, local=True))
-        self.assertNotEqual(self.yml, self.paths[0])
-        self.assertEqual("BJOB-RUNNING", json.loads(old.read_text())["hodo"]["stat"])
+        self.assertEqual(self.yml, self.paths[0])
+        self.assertEqual("DONE", json.loads(old.read_text())["hodo"]["stat"])
 
     def test_old_done_cannot_substitute_for_missing_attempt_result(self):
         decode_run.stat_path(self.yml).write_text(json.dumps({"hodo": {"stat": "DONE"}}))
+        old_time = time.time() - 100
+        os.utime(decode_run.stat_path(self.yml), (old_time, old_time))
         with patch.object(decode_run.runner, "sh", side_effect=lambda cmd, **k:self.decoded(cmd, write_stat=False)):
             with self.assertRaises(SystemExit):
                 decode_run.run_decode(self.yml, local=True)
 
-    def test_parameter_retry_uses_another_attempt_tag(self):
-        with patch.object(decode_run.runner, "sh", side_effect=lambda cmd, **k:self.decoded(cmd, change=not self.paths)):
+    def test_parameter_change_stops_without_automatic_decode_retry(self):
+        with patch.object(decode_run.runner, "sh", side_effect=lambda cmd, **k:self.decoded(cmd, change=True)) as shell:
+            with self.assertRaises(SystemExit):
+                decode_run.run_decode(self.yml, local=True)
+        self.assertEqual(1, shell.call_count)
+        self.assertEqual(1, len(self.paths))
+        self.assertEqual(self.yml, self.paths[0])
+
+    def test_existing_canonical_root_stops_before_myrun(self):
+        self.root.write_bytes(b"preserve existing ROOT")
+        with patch.object(decode_run.runner, "sh") as shell:
+            with self.assertRaises(SystemExit):
+                decode_run.run_decode(self.yml, local=True)
+        shell.assert_not_called()
+        self.assertEqual(b"preserve existing ROOT", self.root.read_bytes())
+
+    def test_symlink_canonical_root_stops_before_myrun(self):
+        target = self.base / "preserved.root"
+        target.write_bytes(b"preserve through existing link")
+        self.root.symlink_to(target)
+        with patch.object(decode_run.runner, "sh") as shell:
+            with self.assertRaises(SystemExit):
+                decode_run.run_decode(self.yml, local=True)
+        shell.assert_not_called()
+        self.assertTrue(self.root.is_symlink())
+        self.assertEqual(b"preserve through existing link", target.read_bytes())
+
+    def test_competing_canonical_decode_lease_fails_closed(self):
+        from common.lib import calib_recovery
+        base = calib_recovery.folder(12, "hodo")
+        base.mkdir(parents=True, exist_ok=True)
+        with decode_run.canonical_decode_lease(12, "hodo"):
+            with self.assertRaises(SystemExit):
+                with decode_run.canonical_decode_lease(12, "hodo"):
+                    self.fail("competing worker acquired the canonical lease")
+
+    def test_decode_uses_original_runlist_and_canonical_root(self):
+        with patch.object(decode_run.runner, "sh", side_effect=lambda cmd, **k: self.decoded(cmd)) as shell:
             self.assertEqual(0, decode_run.run_decode(self.yml, local=True))
-        self.assertEqual(2, len(self.paths))
-        self.assertNotEqual(self.paths[0], self.paths[1])
+        command = shell.call_args.args[0]
+        self.assertIn(str(self.yml), command)
+        self.assertEqual(decode_run.expected_runs_and_roots(self.yml)[1],
+                         decode_run.expected_runs_and_roots(self.paths[0])[1])
 
 
     def test_missing_key_stops_before_myrun_and_records_node(self):

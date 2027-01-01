@@ -84,9 +84,11 @@ class SlackBotButtonTests(unittest.TestCase):
             "user": {"id": "U123"},
             "channel": {"id": "C123"},
             "actions": [{"value": "7:holdid01"}],
+            "message": {"thread_ts": "100.1", "ts": "100.2"},
         }
 
-        with mock.patch.object(
+        with mock.patch.object(bot.calib_ops, "slack_action_thread_is_current", return_value=True), \
+             mock.patch.object(
             bot, "handle_calib_request",
             return_value=(True, "ok", False),
         ) as handle:
@@ -109,11 +111,13 @@ class SlackBotButtonTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"slack_bolt": mock.Mock(App=FakeApp)}):
             app = bot.build_app({"token": "test"})
         body = {"user": {"id": "U1"}, "channel": {"id": "C1"},
-                "actions": [{"value": "7:hold"}]}
+                "actions": [{"value": "7:hold"}],
+                "message": {"thread_ts": "100.1", "ts": "100.2"}}
         for success in (False, True):
             with self.subTest(success=success), mock.patch.object(
                 bot, "handle_calib_request", return_value=(success, "result", False),
-            ), mock.patch.object(bot.runner, "warn"):
+            ), mock.patch.object(bot.runner, "warn"), \
+                 mock.patch.object(bot.calib_ops, "slack_action_thread_is_current", return_value=True):
                 respond = mock.Mock()
                 app.actions["calib_step_proceed"](ack=lambda: None, body=body, respond=respond)
                 response = respond.call_args.kwargs
@@ -135,9 +139,11 @@ class SlackBotButtonTests(unittest.TestCase):
             app = bot.build_app(cfg)
             def body(hold):
                 return {"user": {"id": "U1"}, "channel": {"id": "C1"},
-                        "actions": [{"value": f"2977:{hold}"}]}
+                        "actions": [{"value": f"2977:{hold}"}],
+                        "message": {"thread_ts": "100.1", "ts": "100.2"}}
             handler = app.actions["calib_step_proceed"]
-            with mock.patch.object(bot.calib_ops, "run_dispatch", return_value=(True, "applied")) as dispatch:
+            with mock.patch.object(bot.calib_ops, "slack_action_thread_is_current", return_value=True), \
+                    mock.patch.object(bot.calib_ops, "run_dispatch", return_value=(True, "applied")) as dispatch:
                 for hold in ("bcin-gate", "bcout-gate"):
                     reply = mock.Mock()
                     handler(ack=lambda: None, body=body(hold), respond=reply)

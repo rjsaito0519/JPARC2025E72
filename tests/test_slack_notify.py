@@ -180,26 +180,25 @@ class SlackNotifyUnitTests(unittest.TestCase):
         self.assertIn("部分QA・要確認", caption)
         self.assertIn("stale: BH2.pdf", caption)
 
-    def test_post_pdf_retries_upload_once(self):
+    def test_post_pdf_does_not_retry_upload_automatically(self):
         pdf = self.out / "img/run00003/retry.pdf"
         pdf.parent.mkdir(parents=True, exist_ok=True)
         pdf.write_bytes(b"%PDF")
         with mock.patch.object(
             self.sn, "ensure_run_thread", return_value=(True, "thread", "1.2"),
         ), mock.patch.object(
-            self.sn, "_upload_pdf",
-            side_effect=[(False, "timeout"), (True, "uploaded retry.pdf")],
+            self.sn, "_upload_pdf", return_value=(False, "timeout"),
         ) as upload, mock.patch.object(self.sn.time, "sleep") as sleep:
             ok, msg = self.sn.post_pdf(
                 3, "hdprm", pdf, "cap", config_path=self.cfg,
             )
-        self.assertTrue(ok, msg)
-        self.assertEqual(upload.call_count, 2)
-        sleep.assert_called_once_with(1)
-        state = json.loads(self.sn.state_path(3).read_text())
-        self.assertEqual(len(state["posts"]), 1)
+        self.assertFalse(ok)
+        self.assertIn("no automatic retry", msg)
+        self.assertEqual(upload.call_count, 1)
+        sleep.assert_not_called()
+        self.assertFalse(self.sn.state_path(3).exists())
 
-    def test_post_pdf_reports_failure_after_two_attempts(self):
+    def test_post_pdf_reports_failure_without_retrying(self):
         pdf = self.out / "img/run00004/fail.pdf"
         pdf.parent.mkdir(parents=True, exist_ok=True)
         pdf.write_bytes(b"%PDF")
@@ -212,9 +211,8 @@ class SlackNotifyUnitTests(unittest.TestCase):
                 4, "hdprm", pdf, "cap", config_path=self.cfg,
             )
         self.assertFalse(ok)
-        self.assertIn("after 2 attempts", msg)
-        upload.assert_called()
-        self.assertEqual(upload.call_count, 2)
+        self.assertIn("no automatic retry", msg)
+        upload.assert_called_once()
         self.assertFalse(self.sn.state_path(4).exists())
 
     def test_pdf_upload_completes_before_action_message(self):

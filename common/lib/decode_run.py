@@ -9,11 +9,14 @@ Default is bsub (no --local). Pass local=True for work-server --local mode.
 import hashlib
 import json
 import os
+import fcntl
+import stat
 import re
 import shlex
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import yaml
@@ -101,6 +104,118 @@ def publish_attempt_roots(effective, original):
 
 
 #_____________________________________________________________________________
+def canonical_roots_preflight(runlist):
+    """Stop before decode when a canonical ROOT target is linked or occupied."""
+    _keys, roots = expected_runs_and_roots(runlist)
+    group_root = Path("/group/had/sks")
+    try:
+        import grp
+        expected_gid = grp.getgrnam("had_sks").gr_gid
+    except (KeyError, ImportError):
+        expected_gid = None
+    for root in roots:
+        if root.is_symlink() or root.exists():
+            runner.fail(
+                f"canonical ROOT target already exists or is a symlink; "
+                f"refusing decode before write: {root}"
+            )
+        parent = root.parent
+        if parent.is_symlink() or not parent.is_dir():
+            runner.fail(f"canonical ROOT parent is missing or linked: {parent}")
+        if not os.access(parent, os.W_OK | os.X_OK):
+            runner.fail(f"canonical ROOT parent is not writable by this user: {parent}")
+        if expected_gid is not None and root.is_relative_to(group_root):
+            current = parent
+            while current != group_root and current != current.parent:
+                try:
+                    info = current.lstat()
+                except OSError as error:
+                    runner.fail(f"cannot verify canonical ROOT parent {current}: {type(error).__name__}")
+                mode = stat.S_IMODE(info.st_mode)
+                if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                        or info.st_gid != expected_gid or mode & 0o050 != 0o050
+                        or not os.access(current, os.R_OK | os.X_OK)):
+                    runner.fail(
+                        f"canonical ROOT parent lacks had_sks read/traverse access: {current}"
+                    )
+                current = current.parent
+            if current != group_root:
+                runner.fail(f"canonical ROOT is outside the expected group path: {root}")
+
+
+#_____________________________________________________________________________
+@contextmanager
+def canonical_decode_lease(run, lane):
+    """Reject a competing worker before it can write a canonical ROOT file."""
+    from . import calib_recovery
+
+    base = calib_recovery.folder(run, lane)
+    if base.is_symlink() or not base.is_dir():
+        runner.fail(f"canonical decode lease directory is missing or linked: {base}")
+    base_real = base.resolve(strict=True)
+    lock_path = base_real / "canonical_decode.lock"
+    group_root = Path("/group/had/sks")
+    group_path = base_real.is_relative_to(group_root)
+    gid = None
+    if group_path:
+        try:
+            import grp
+            gid = grp.getgrnam("had_sks").gr_gid
+        except (KeyError, ImportError):
+            runner.fail("cannot verify had_sks group for canonical decode lease")
+        current = base_real
+        while current != group_root and current != current.parent:
+            try:
+                info = current.lstat()
+            except OSError as error:
+                runner.fail(f"cannot verify canonical decode lease parent {current}: {type(error).__name__}")
+            mode = stat.S_IMODE(info.st_mode)
+            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                    or info.st_gid != gid or mode & 0o050 != 0o050
+                    or not os.access(current, os.R_OK | os.X_OK)):
+                runner.fail(f"canonical decode lease parent lacks had_sks access: {current}")
+            current = current.parent
+        info = base_real.stat()
+        mode = stat.S_IMODE(info.st_mode)
+        if (not os.access(base_real, os.W_OK | os.X_OK)
+                or not (mode & stat.S_ISGID or os.getgid() == gid)):
+            runner.fail(f"canonical decode lease directory is not safely writable: {base_real}")
+    try:
+        try:
+            fd = os.open(
+                lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o640,
+            )
+            os.fchmod(fd, 0o640)
+        except FileExistsError:
+            if lock_path.is_symlink() or not lock_path.is_file():
+                runner.fail(f"canonical decode lease is not a regular file: {lock_path}")
+            fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode)
+                or (base.is_relative_to(group_root)
+                    and (info.st_uid != os.getuid() or info.st_gid != gid
+                         or stat.S_IMODE(info.st_mode) != 0o640))):
+            os.close(fd)
+            runner.fail(f"canonical decode lease lacks had_sks read access: {lock_path}")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            runner.fail(
+                f"another canonical decode still owns {lock_path}; "
+                "stop without starting a competing worker"
+            )
+        try:
+            calib_recovery.assert_current(run, lane)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+    except OSError as error:
+        runner.fail(f"cannot acquire canonical decode lease {lock_path}: {type(error).__name__}")
+
+
+#_____________________________________________________________________________
 def stat_path(yml):
     return STAT_DIR / f"{Path(yml).stem}.json"
 
@@ -127,7 +242,7 @@ def expected_runs_and_roots(yml):
         if not root.is_absolute():
             root = wd / root
         keys.append(str(key))
-        roots.append(root.resolve())
+        roots.append(root.absolute())
     if not keys:
         runner.fail(f"runlist has no RUN entries with root: {path}")
     return keys, roots
@@ -185,12 +300,18 @@ def check_roots_fresh(roots, t0):
 
 #_____________________________________________________________________________
 def verify_decode(yml, t0, myrun_rc=0):
-    """Fail unless all expected runs are DONE and ROOT outputs are fresh."""
+    """Fail unless this invocation produced fresh DONE stat and ROOT outputs."""
     keys, roots = expected_runs_and_roots(yml)
     sp = stat_path(yml)
     info = read_stat(sp)
     if info is None:
         runner.fail(f"decode stat missing or unreadable: {sp}")
+    try:
+        stat_mtime = sp.stat().st_mtime
+    except OSError as error:
+        runner.fail(f"decode stat cannot be checked: {sp} ({type(error).__name__})")
+    if stat_mtime < t0 - MTIME_SLACK_SEC:
+        runner.fail(f"decode stat is stale from before this invocation: {sp.name}")
     failed, unfinished, done_count = analyze_stat(info, keys)
     if failed or unfinished or done_count != len(keys):
         parts = []
@@ -337,8 +458,59 @@ def _save_decode_failure(attempt_dir, run, lane, kind, reason, check,
 
 
 #_____________________________________________________________________________
+def canonical_roots_finalize(runlist, t0):
+    """Verify new ROOT ownership and had_sks access after a successful decode."""
+    group_root = Path("/group/had/sks")
+    try:
+        import grp
+        expected_gid = grp.getgrnam("had_sks").gr_gid
+    except (KeyError, ImportError):
+        expected_gid = None
+    _keys, roots = expected_runs_and_roots(runlist)
+    for root in roots:
+        try:
+            info = root.lstat()
+        except OSError as error:
+            runner.fail(f"canonical ROOT cannot be checked after decode: {root} ({type(error).__name__})")
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            runner.fail(f"canonical ROOT output is not a regular file: {root}")
+        if info.st_mtime < t0 - MTIME_SLACK_SEC:
+            runner.fail(f"canonical ROOT output is not fresh: {root}")
+        if expected_gid is not None and root.is_relative_to(group_root):
+            if info.st_uid != os.getuid() or info.st_gid != expected_gid:
+                runner.fail(f"canonical ROOT has unexpected owner or group: {root}")
+            if stat.S_IMODE(info.st_mode) != 0o640:
+                try:
+                    os.chmod(root, 0o640, follow_symlinks=False)
+                    info = root.lstat()
+                except OSError as error:
+                    runner.fail(f"cannot set had_sks-safe ROOT mode: {root} ({type(error).__name__})")
+                if (stat.S_IMODE(info.st_mode) != 0o640
+                        or info.st_uid != os.getuid() or info.st_gid != expected_gid):
+                    runner.fail(f"canonical ROOT does not have mode 0640 for had_sks: {root}")
+
+
+#_____________________________________________________________________________
 def run_decode(runlist, *, dry_run=False, local=False):
-    """Run myrun, keep per-attempt logs, and verify stat DONE + fresh ROOTs."""
+    """Run one fenced decode into canonical ROOT paths and verify its result."""
+    if dry_run:
+        return _run_decode_once(runlist, dry_run=True, local=local)
+    yml = Path(runlist).expanduser().resolve()
+    from . import calib_lanes, calib_recovery
+    context = calib_recovery.context()
+    lane = calib_lanes.active_lane() or "decode"
+    run = (int(context["run"]) if context and context.get("run") is not None
+           else _run_number(yml, required=False))
+    lease = (canonical_decode_lease(run, lane)
+             if run is not None and lane in calib_recovery.LANES
+             else nullcontext())
+    with lease:
+        return _run_decode_once(yml, dry_run=False, local=local)
+
+
+#_____________________________________________________________________________
+def _run_decode_once(runlist, *, dry_run=False, local=False):
+    """Run myrun once, keep logs, and verify stat DONE + fresh canonical ROOTs."""
     yml = Path(runlist).expanduser().resolve()
     cmd = decode_cmd(yml, local=local)
     if dry_run:
@@ -354,124 +526,115 @@ def run_decode(runlist, *, dry_run=False, local=False):
         run = int(context["run"]) if context and context.get("run") is not None else _run_number(yml, required=False)
     except (TypeError, ValueError, OverflowError):
         run = _run_number(yml, required=False)
-    for attempt in range(3):
+    calib_recovery.assert_current()
+    check = local_key_preflight.probe() if local else {
+        "ok": True, "host": os.uname().nodename.split(".")[0],
+        "socket": None, "checked_at": None, "identity_count": 0,
+        "reason": "local mode is disabled",
+    }
+    calib_recovery.assert_current()
+    attempt_dir = local_key_preflight.new_attempt_directory(run, active_lane, yml.stem)
+    calib_recovery.assert_current()
+    local_key_preflight.save_preflight(attempt_dir, check)
+    if local and not check.get("ok"):
+        reason = (
+            f"local_key_preflight: no local runmanager key on {check.get('host')}; "
+            f"socket={check.get('socket')}; {check.get('reason')}"
+        )
         calib_recovery.assert_current()
-        check = local_key_preflight.probe() if local else {
-            "ok": True, "host": os.uname().nodename.split(".")[0],
-            "socket": None, "checked_at": None, "identity_count": 0,
-            "reason": "local mode is disabled",
-        }
-        calib_recovery.assert_current()
-        attempt_dir = local_key_preflight.new_attempt_directory(run, active_lane, yml.stem)
-        calib_recovery.assert_current()
-        local_key_preflight.save_preflight(attempt_dir, check)
-        if local and not check.get("ok"):
-            reason = (
-                f"local_key_preflight: no local runmanager key on {check.get('host')}; "
-                f"socket={check.get('socket')}; {check.get('reason')}"
-            )
+        failure = local_key_preflight.save_failure(
+            attempt_dir, run=run, lane=active_lane, kind="local_key_missing",
+            reason=reason, check=check,
+        )
+        if run is not None:
             calib_recovery.assert_current()
-            failure = local_key_preflight.save_failure(
-                attempt_dir, run=run, lane=active_lane, kind="local_key_missing",
-                reason=reason, check=check,
+            from . import calib_anomaly
+            calib_anomaly.remember_check_reason(
+                run, reason + f"; failure={failure['failure_path']}"
+            )
+        raise SystemExit(runner.EXIT_CHECK)
+
+    before = calibration_inputs(yml)
+    canonical_roots_preflight(yml)
+    effective = yml
+    runner.info(f"canonical decode runlist: {effective}")
+    calib_recovery.assert_current()
+    stdout_path = attempt_dir / "myrun.stdout.log"
+    stderr_path = attempt_dir / "myrun.stderr.log"
+    stdout_path.touch()
+    stderr_path.touch()
+    launched_cmd = decode_cmd(effective, local=local)
+    redirected_cmd = (
+        f"{launched_cmd} > {shlex.quote(str(stdout_path))} "
+        f"2> {shlex.quote(str(stderr_path))}"
+    )
+    launch_env = local_key_preflight.noninteractive_myrun_env(check) if local else None
+    t0 = time.time()
+    try:
+        rc, _ = runner.sh(
+            redirected_cmd,
+            check=False,
+            env=launch_env,
+            stdin=subprocess.DEVNULL if local else None,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        calib_recovery.assert_current()
+        stderr_path.write_text(
+            f"myrun launcher exception: {type(error).__name__}: {error}\n",
+            encoding="utf-8",
+        )
+        _save_decode_failure(
+            attempt_dir, run, active_lane, "decode_failed_after_start",
+            f"myrun launcher exception; child execution state is unknown: {type(error).__name__}: {error}",
+            check, stdout_path, stderr_path, None, effective, segments_started=None,
+        )
+        raise SystemExit(runner.EXIT_FAIL)
+    runner.info(f"myrun logs: stdout={stdout_path}; stderr={stderr_path}")
+    stat, progress_count = _attempt_stat_summary(effective)
+    detail = stderr_path.read_text(errors="replace").strip()
+    if len(detail) > 1200:
+        detail = detail[-1200:]
+    if rc != runner.EXIT_OK:
+        calib_recovery.assert_current()
+        confirmed_prestart = local and _confirmed_local_prestart_exception(detail)
+        if confirmed_prestart and progress_count == 0:
+            kind = "local_dispatch_unstarted"
+            reason = detail or f"myrun failed before local task dispatch (rc={rc})"
+            failure = _save_decode_failure(
+                attempt_dir, run, active_lane, kind, reason,
+                check, stdout_path, stderr_path, rc, effective, segments_started=0,
+                prestart_confirmed=True,
             )
             if run is not None:
                 calib_recovery.assert_current()
                 from . import calib_anomaly
                 calib_anomaly.remember_check_reason(
-                    run, reason + f"; failure={failure['failure_path']}"
+                    run, f"{kind}: {reason}; failure={failure['failure_path']}"
                 )
             raise SystemExit(runner.EXIT_CHECK)
-
-        before = calibration_inputs(yml)
-        effective = attempt_runlist(yml)
-        if effective != yml:
-            from . import calib_recovery
-            if (not calib_recovery.context()
-                    and hashlib.sha256(effective.read_bytes()).hexdigest() != before.get(str(yml))):
-                runner.fail("runlist changed while preparing the decode attempt; stop before launching")
-            runner.info(f"isolated decode attempt: {effective}")
         calib_recovery.assert_current()
-        stdout_path = attempt_dir / "myrun.stdout.log"
-        stderr_path = attempt_dir / "myrun.stderr.log"
-        stdout_path.touch()
-        stderr_path.touch()
-        launched_cmd = decode_cmd(effective, local=local)
-        redirected_cmd = (
-            f"{launched_cmd} > {shlex.quote(str(stdout_path))} "
-            f"2> {shlex.quote(str(stderr_path))}"
+        _save_decode_failure(
+            attempt_dir, run, active_lane, "decode_failed_after_start",
+            detail or f"myrun exited {rc}; child execution state is not proven by STAGED/prog=0",
+            check, stdout_path, stderr_path, rc, effective,
+            segments_started=None,
         )
-        launch_env = local_key_preflight.noninteractive_myrun_env(check) if local else None
-        t0 = time.time()
-        try:
-            rc, _ = runner.sh(
-                redirected_cmd,
-                check=False,
-                env=launch_env,
-                stdin=subprocess.DEVNULL if local else None,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            calib_recovery.assert_current()
-            stderr_path.write_text(
-                f"myrun launcher exception: {type(error).__name__}: {error}\n",
-                encoding="utf-8",
-            )
+    try:
+        verify_decode(effective, t0, myrun_rc=rc)
+        canonical_roots_finalize(effective, t0)
+    except SystemExit:
+        if rc == runner.EXIT_OK:
             _save_decode_failure(
-                attempt_dir, run, active_lane, "decode_failed_after_start",
-                f"myrun launcher exception; child execution state is unknown: {type(error).__name__}: {error}",
-                check, stdout_path, stderr_path, None, effective, segments_started=None,
-            )
-            raise SystemExit(runner.EXIT_FAIL)
-        runner.info(f"myrun logs: stdout={stdout_path}; stderr={stderr_path}")
-        stat, progress_count = _attempt_stat_summary(effective)
-        detail = stderr_path.read_text(errors="replace").strip()
-        if len(detail) > 1200:
-            detail = detail[-1200:]
-        if rc != runner.EXIT_OK:
-            calib_recovery.assert_current()
-            confirmed_prestart = local and _confirmed_local_prestart_exception(detail)
-            if confirmed_prestart and progress_count == 0:
-                kind = "local_dispatch_unstarted"
-                reason = detail or f"myrun failed before local task dispatch (rc={rc})"
-                failure = _save_decode_failure(
-                    attempt_dir, run, active_lane, kind, reason,
-                    check, stdout_path, stderr_path, rc, effective, segments_started=0,
-                    prestart_confirmed=True,
-                )
-                if run is not None:
-                    calib_recovery.assert_current()
-                    from . import calib_anomaly
-                    calib_anomaly.remember_check_reason(
-                        run, f"{kind}: {reason}; failure={failure['failure_path']}"
-                    )
-                raise SystemExit(runner.EXIT_CHECK)
-            calib_recovery.assert_current()
-            _save_decode_failure(
-                attempt_dir, run, active_lane, "decode_failed_after_start",
-                detail or f"myrun exited {rc}; child execution state is not proven by STAGED/prog=0",
+                attempt_dir, run, active_lane, "decode_verification_failed",
+                "myrun returned success but runmanager stat or fresh ROOT verification failed",
                 check, stdout_path, stderr_path, rc, effective,
                 segments_started=None,
             )
-        try:
-            verify_decode(effective, t0, myrun_rc=rc)
-        except SystemExit:
-            if rc == runner.EXIT_OK:
-                _save_decode_failure(
-                    attempt_dir, run, active_lane, "decode_verification_failed",
-                    "myrun returned success but runmanager stat or fresh ROOT verification failed",
-                    check, stdout_path, stderr_path, rc, effective,
-                    segments_started=None,
-                )
-            raise
-        from . import decode_inventory
-        decode_inventory.mark_attempt(effective, "verified")
-        after = calibration_inputs(yml)
-        changed = sorted(path for path in before.keys() | after.keys()
-                         if before.get(path) != after.get(path))
-        if not changed:
-            publish_attempt_roots(effective, yml)
-            return runner.EXIT_OK
+        raise
+    after = calibration_inputs(yml)
+    changed = sorted(path for path in before.keys() | after.keys()
+                     if before.get(path) != after.get(path))
+    if changed:
         reason = "calibration inputs changed during decode: " + ", ".join(changed)
-        if attempt == 2:
-            runner.fail(reason + "; stop without fitting this ROOT")
-        runner.warn(reason + f"; decode again ({attempt + 1}/2)")
+        runner.fail(reason + "; stop without fitting this ROOT or retrying decode")
+    return runner.EXIT_OK
