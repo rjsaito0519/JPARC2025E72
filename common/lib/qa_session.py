@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from . import config
+from . import calib_state_io, config
 
 
 #_____________________________________________________________________________
@@ -127,14 +127,21 @@ def seal_dir(session: dict[str, Any]) -> Path:
 def seal_outputs(session: dict[str, Any], output_pdfs) -> list[Path]:
     """Copy output PDFs under qa_manifests/<exec_id>/; return sealed paths."""
     dest_dir = seal_dir(session)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    calib_state_io.ensure_runtime_directory(dest_dir)
+    manifest_path = dest_dir.parent / f"{dest_dir.name}.json"
     sealed: list[Path] = []
     for path in output_pdfs:
         path = Path(path)
         if not path.is_file():
             raise FileNotFoundError(f"cannot seal missing PDF: {path}")
         dest = dest_dir / path.name
-        shutil.copy2(path, dest)
+        if dest.is_symlink() or (manifest_path.is_file() and dest.exists()):
+            if file_sha256(path, n=64) != file_sha256(dest, n=64):
+                raise ValueError(f"QA PDF already sealed for this execution: {dest.name}")
+        else:
+            shutil.copy2(path, dest)
+            with dest.open("rb") as stream:
+                calib_state_io.set_runtime_record_mode(dest, stream.fileno())
         sealed.append(dest)
     return sealed
 
@@ -176,7 +183,7 @@ def write_manifest(
     """
     run = int(session["run"])
     out_dir = manifest_dir(run)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    calib_state_io.ensure_runtime_directory(out_dir)
     outputs = []
     for path in output_pdfs:
         path = Path(path)
@@ -224,7 +231,10 @@ def write_manifest(
         "finished_at": _utc_now(),
     }
     path = out_dir / f"{session['exec_id']}.json"
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        stream.flush()
+        calib_state_io.set_runtime_record_mode(path, stream.fileno())
     return path
 
 
