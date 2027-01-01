@@ -42,6 +42,7 @@ from termcolor import colored
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from common.lib.dcgeo_calibration_lock import lock_runs  # noqa: E402
+from common.lib import runlist_names  # noqa: E402
 from common.lib import (  # noqa: E402
     calib_anomaly,
     config,
@@ -120,8 +121,8 @@ def txt_dir(run):
 
 
 def runs_label(runs, s):
-    label = f"{runs[0]:05d}-{runs[-1]:05d}_{len(runs)}runs" if len(runs) > 1 else f"{runs[0]:05d}"
-    return label + ("" if s == "K" else f"_{s}")
+    """Stable label for D5 runlists and summaries built from the exact run set."""
+    return runlist_names.d5_runs_label(runs, s)
 
 
 def is_blc1_row(fields):

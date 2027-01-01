@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from common.lib import calib_runlist, config, d5_alignment_proof, dc_residual_summary, decode_run, input_check, runner  # noqa: E402
 from common.lib.dcgeo_calibration_lock import lock_run  # noqa: E402
+from common.lib import runlist_names  # noqa: E402
 import iterate_dc_resi  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -64,9 +65,8 @@ def suffix_of(kaon):
 
 #_____________________________________________________________________________
 def runs_label(run, s):
-    """Same naming as run_d5.runs_label for a single run."""
-    label = f"{run:05d}"
-    return label if s == "K" else f"{label}_{s}"
+    """Use the shared D5 run-set label while preserving single-run names."""
+    return runlist_names.d5_runs_label([run], s)
 
 
 #_____________________________________________________________________________

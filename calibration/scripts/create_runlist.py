@@ -16,7 +16,7 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parent.parent.parent
 sys.path.append(str(project_root))
 
-from common.lib import calib_binary_pin, calib_hodo_binding, calib_runlist, config, hodo_group
+from common.lib import calib_binary_pin, calib_hodo_binding, calib_runlist, config, hodo_group, runlist_names
 from common.lib.param import backup_file
 
 SCRATCH_RUNLIST_DIR = "scratch"
@@ -515,11 +515,15 @@ def ensure_tpchit_conf(run_num: int) -> str:
     return rel
 
 
-def batch_runlist_name(yml_prefix: str, run_nums: list) -> str:
-    run_nums = sorted(run_nums)
-    if len(run_nums) == 1:
-        return f"{yml_prefix}_run{run_nums[0]:05d}.yml"
-    return f"{yml_prefix}_{run_nums[0]:05d}-{run_nums[-1]:05d}_{len(run_nums)}runs.yml"
+def batch_runlist_name(yml_prefix: str, run_nums: list, particle=None) -> str:
+    """Return a stable name for the exact run column; preserve legacy generic names."""
+    if particle is None:
+        # Non-D5 batch naming is unchanged for existing callers.
+        ordered = sorted(int(run) for run in run_nums)
+        if len(ordered) == 1:
+            return f"{yml_prefix}_run{ordered[0]:05d}.yml"
+        return f"{yml_prefix}_{ordered[0]:05d}-{ordered[-1]:05d}_{len(ordered)}runs.yml"
+    return runlist_names.batch_runlist_name(yml_prefix, run_nums, particle=particle)
 
 
 def write_runlist(path: Path, mode: dict, runs_info: list):
@@ -1089,7 +1093,9 @@ def main():
 
     if len(run_nums) > 1:
         runlist_dir = config.ANALYZER_DIR / "runmanager/runlist"
-        batch_name = batch_runlist_name(mode["yml_prefix"], run_nums)
+        batch_name = batch_runlist_name(
+            mode["yml_prefix"], run_nums, particle=(suffixes[0] if mode["mode_label"] == "d5" else None),
+        )
         batch_yml = runlist_dir / SCRATCH_RUNLIST_DIR / batch_name
         write_runlist(batch_yml, mode, all_infos)
         print(colored(
