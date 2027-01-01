@@ -418,8 +418,7 @@ def judge_pos(run, r, s, tol):
     uncertain = pos_uncertain_components(r, tol) if "uncertain_outside_tolerance" in base_decision.reason_codes else []
     extra = (f"{policy} usable_measurement={int(not uncertain)} "
              f"dy_a={r['dy_a']:+.5f} dy_b={r['dy_b']:+.5f} "
-             f"err={r['dy_err']:.5f} s={r['s']:+.5f} "
-             + practical_detail_string(r))
+             f"err={r['dy_err']:.5f} s={r['s']:+.5f}")
     apply_key = pos_apply_key(run, r, s)
     r.update(score=score, apply_key=apply_key, hist_path=path, details_extra=extra)
     if uncertain:
