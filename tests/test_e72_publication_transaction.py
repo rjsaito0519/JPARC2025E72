@@ -37,6 +37,29 @@ class PublicationTransactionTests(unittest.TestCase):
             yaml.chmod(0o640)
             self.doc["dc_group"].append({"component": comp, "run": 12345, "particle": "pi-", "generation": "g1", "qa": {"passed": True}, "root_path": str(path), "root_sha256": hashlib.sha256(body).hexdigest(), "artifacts": {"conf": {"path": str(conf), "sha256": hashlib.sha256(conf.read_bytes()).hexdigest()}, "yaml": {"path": str(yaml), "sha256": hashlib.sha256(yaml.read_bytes()).hexdigest()}}})
 
+    def test_particle_switch_and_retry_preserve_other_particle_and_legacy(self):
+        legacy = self.data / "run12345_DC.current"
+        legacy.symlink_to("unmanaged")
+        pi = tx.publish_group(self.doc, self.history)
+        kaon = dict(self.doc, candidate=dict(self.doc["candidate"], particle="K-"),
+                    dc_group=[dict(item, particle="K-") for item in self.doc["dc_group"]])
+        with self.assertRaises(PromotionError):
+            tx.publish_group(dict(kaon, current_path=pi["current_path"]), self.history)
+        k = tx.publish_group(kaon, self.history)
+        self.assertNotEqual(pi["generation"], k["generation"])
+        self.assertTrue(tx.publish_group(self.doc, self.history)["recovered"])
+        for suffix, result in (("Pi", pi), ("K", k)):
+            link = self.data / f"run12345_DC_{suffix}.current"
+            self.assertEqual(os.readlink(link), result["generation"])
+            for name in ("bcin", "bcout", "d5"):
+                self.assertTrue((link / f"{name}.root").is_file())
+        self.assertEqual(os.readlink(legacy), "unmanaged")
+
+    def test_unknown_particle_cannot_select_a_current_link(self):
+        for particle in (None, "", "unknown", "../K", "pi+"):
+            with self.subTest(particle=particle), self.assertRaises(PromotionError):
+                tx.beam_current_path(12345, particle)
+
     def test_group_rejects_unrelated_candidate_bindings(self):
         first, second, _ = self.doc["dc_group"]
         for field in ("root_path", "root_sha256", "artifacts"):
@@ -44,7 +67,7 @@ class PublicationTransactionTests(unittest.TestCase):
                 candidate = {**first, field: second[field]}
                 with self.assertRaisesRegex(PromotionError, "differs from selected"):
                     tx.publish_group({**self.doc, "candidate": candidate}, self.history)
-        self.assertFalse((self.data / "run12345_DC.current").is_symlink())
+        self.assertFalse((self.data / "run12345_DC_Pi.current").is_symlink())
 
     def test_group_rejects_one_root_for_two_detectors(self):
         first, second, _ = self.doc["dc_group"]
@@ -53,14 +76,14 @@ class PublicationTransactionTests(unittest.TestCase):
         second.update(root_path=str(alias), root_sha256=first["root_sha256"])
         with self.assertRaisesRegex(PromotionError, "distinct ROOT files"):
             tx.publish_group(self.doc, self.history)
-        self.assertFalse((self.data / "run12345_DC.current").is_symlink())
+        self.assertFalse((self.data / "run12345_DC_Pi.current").is_symlink())
 
     def test_retry_preserves_previous_after_switch_and_rejects_wrong_journal(self):
         import json
 
         previous = self.decode / "run12345" / ".e72-publications" / "prior"
         previous.mkdir(parents=True, mode=0o750)
-        current = self.data / "run12345_DC.current"
+        current = self.data / "run12345_DC_Pi.current"
         current.symlink_to(previous)
         result = tx.publish_group(self.doc, self.history)
         journal = self.history / "transactions" / (result["transaction"] + ".json")
@@ -80,7 +103,7 @@ class PublicationTransactionTests(unittest.TestCase):
 
     def test_one_current_switch_and_idempotent_retry(self):
         result = tx.publish_group(self.doc, self.history)
-        current = self.data / "run12345_DC.current"
+        current = self.data / "run12345_DC_Pi.current"
         self.assertEqual(Path(result["generation"]), Path(os.readlink(current)))
         self.assertEqual({"bcin.root", "bcout.root", "d5.root", "manifest.json", "bcin.conf", "bcout.conf", "d5.conf", "bcin.yaml", "bcout.yaml", "d5.yaml"}, {p.name for p in Path(result["generation"]).iterdir()})
         self.assertEqual(0o640, (Path(result["generation"]) / "bcin.root").stat().st_mode & 0o777)
@@ -91,7 +114,7 @@ class PublicationTransactionTests(unittest.TestCase):
     def test_pre_switch_failure_keeps_old_current(self):
         old = self.decode / "run12345" / ".e72-publications" / "old-generation"
         old.mkdir(mode=0o750, parents=True)
-        current = self.data / "run12345_DC.current"
+        current = self.data / "run12345_DC_Pi.current"
         current.symlink_to(old)
         def fail(point):
             if point == "staged_bcout":
@@ -111,12 +134,12 @@ class PublicationTransactionTests(unittest.TestCase):
         result = tx.publish_group(self.doc, self.history)
         self.assertTrue(result["published"])
         self.assertEqual(inode, (generation / "bcin.root").stat().st_ino)
-        self.assertEqual(generation, Path(os.readlink(self.data / "run12345_DC.current")))
+        self.assertEqual(generation, Path(os.readlink(self.data / "run12345_DC_Pi.current")))
 
     def test_failure_after_current_switch_rolls_back(self):
         old = self.decode / "run12345" / ".e72-publications" / "old-generation"
         old.mkdir(mode=0o750, parents=True)
-        current = self.data / "run12345_DC.current"
+        current = self.data / "run12345_DC_Pi.current"
         current.symlink_to(old)
         def fail(point):
             if point == "switched":
@@ -157,7 +180,7 @@ class PublicationTransactionTests(unittest.TestCase):
         self.assertEqual(decision["decision"], "approve")
         with patch.object(publisher, "_root_healthy", return_value=True):
             self.assertEqual(promotion.main(args + ["--publish"]), 0)
-        current = self.data / "run12345_DC.current"
+        current = self.data / "run12345_DC_Pi.current"
         self.assertTrue(current.is_symlink())
         for item in document["dc_group"]:
             root = current / (item["component"] + ".root")

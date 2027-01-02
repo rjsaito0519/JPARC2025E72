@@ -16,7 +16,7 @@ class PublishFaultTests(unittest.TestCase):
         self.fixture = publication_fixtures.PublicationTransactionTests("runTest")
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
-        self.current = self.fixture.data / "run12345_DC.current"
+        self.current = self.fixture.data / "run12345_DC_Pi.current"
 
     def test_initial_current_fsync_failure_cleans_alias_and_retry_succeeds(self):
         directory = self.fixture.data.stat()

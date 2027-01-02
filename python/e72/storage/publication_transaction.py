@@ -151,16 +151,26 @@ def _recover_group_journal(journal: Path, transaction: str, run: int, generation
         _atomic_json(journal, {**prior, "phase": "committed"})
 
 
+def beam_current_path(run: int, particle: str) -> Path:
+    """Never fall back to the legacy particle-independent DC pointer."""
+    if particle in ("K", "K-", "k", "k-"):
+        suffix = "K"
+    elif particle in ("Pi", "Pi-", "pi", "pi-"):
+        suffix = "Pi"
+    else:
+        raise PromotionError("Beam publication requires a K or Pi particle")
+    return Path(config.DATA_DIR).absolute() / f"run{run:05d}_DC_{suffix}.current"
+
+
 def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dict:
-    """Stage an immutable triplet then switch one current symlink; retries recover by digest."""
+    """Stage an immutable triplet then switch one particle-specific current symlink."""
     run, transaction, members = _validate_group(document)
+    current = beam_current_path(run, document["candidate"]["particle"])
+    if "current_path" in document and document["current_path"] != str(current):
+        raise PromotionError("current_path must match the configured run and particle")
     base = Path(config.DECODE_DIR).absolute() / f"run{run:05d}"
     base.mkdir(mode=0o750, parents=True, exist_ok=True)
     generation = base / ".e72-publications" / transaction
-    current = Path(document.get("current_path", Path(config.DATA_DIR).absolute() / f"run{run:05d}_DC.current"))
-    expected_current = Path(config.DATA_DIR).absolute() / f"run{run:05d}_DC.current"
-    if not current.is_absolute() or current != expected_current:
-        raise PromotionError("current_path must be the single configured run DC current link")
     journal = Path(history_dir).absolute() / "transactions" / f"{transaction}.json"
     old_target = _safe_current(current)
     already_current = old_target == generation
