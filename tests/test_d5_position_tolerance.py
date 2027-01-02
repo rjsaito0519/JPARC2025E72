@@ -17,6 +17,41 @@ import iterate_d5_align as align
 
 
 class D5PolicyInputTests(unittest.TestCase):
+    def test_native_invalid_fit_cannot_converge_or_write(self):
+        from common.lib.d5.measurement import parse_position
+        from common.lib.d5.policy import evaluate_position
+
+        native = (
+            "dy_a_mm 0.002\n"
+            "dy_b_mm -0.001\n"
+            "dy_a_err_mm 0.002\n"
+            "dy_b_err_mm 0.001\n"
+            "blc1_ab_opposite_shift_s_mm 0.003\n"
+            "ddxu_mean_percent 0.4\n"
+            "dv_mean_mrad 0.02\n"
+            "position_fit_ok 0\n"
+        )
+        for profile in ("standard", "candidate"):
+            with self.subTest(profile=profile):
+                measurement = parse_position(native, profile=profile)
+                self.assertFalse(measurement.valid)
+                decision = evaluate_position(measurement, (), {"tolerance_mm": 0.010})
+                self.assertEqual(decision.outcome, "check")
+                self.assertIn("fit_failed:position_fit_ok", decision.reason_codes)
+                self.assertNotIn("converged", decision.outcome)
+
+    def test_invalid_mapping_fit_status_is_not_convergence(self):
+        from common.lib.d5.policy import evaluate_position
+
+        decision = evaluate_position(
+            {"valid": False, "missing_reasons": ("fit_failed:position_fit_ok",),
+             "dy_a": 0.002, "dy_b": -0.001, "dy_err_a": 0.002,
+             "dy_err_b": 0.001, "s": 0.003},
+            (), {"tolerance_mm": 0.010},
+        )
+        self.assertEqual(decision.outcome, "check")
+        self.assertEqual(decision.reason_codes, ("fit_failed:position_fit_ok",))
+
     def test_side_errors_and_invalid_medians(self):
         from common.lib.d5.policy import evaluate_final_residual, evaluate_position
 
@@ -209,6 +244,7 @@ class D5PositionEvidenceFlowTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="d5-position-flow-", dir=Path(os.environ["D5_TEST_TMPDIR"]))
         self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name);self.root.chmod(0o750)
+        (self.root / "geometry.param").write_text("private test geometry")
         self.order=[];self.row=dict(dy_a=.001,dy_b=-.001,dy_err=.0001,s=.001,ddxu=0.,dv=0.)
         for target,opts in [
             ("run_d5.check_pos_inputs",{}),

@@ -48,6 +48,19 @@ def evaluate_position(measurement, history: Sequence[float], settings: Mapping) 
         "dy_b_err_mm": "dy_err_b", "shift_s_mm": "s",
     }
     values = {key: get(source_names[key], get(key)) for key in source_names}
+    # A native parser can retain numeric fields even when the fit status is invalid.
+    # Never let those numbers reach the tolerance/progress decision.
+    if isinstance(measurement, Mapping):
+        measurement_valid = measurement.get("valid", True)
+        missing_reasons = measurement.get("missing_reasons", ())
+    else:
+        measurement_valid = getattr(measurement, "valid", True)
+        missing_reasons = getattr(measurement, "missing_reasons", ())
+    if measurement_valid is not True:
+        reasons = tuple(dict.fromkeys(str(reason) for reason in missing_reasons))
+        if not reasons:
+            reasons = ("invalid_measurement",)
+        return PolicyDecision("check", reasons, (), ("BLC1a", "BLC1b"))
     if isinstance(measurement, Mapping):
         common_error = measurement.get("dy_err", measurement.get("common_dy_error_mm"))
         values["dy_a_err_mm"] = measurement.get("dy_err_a", measurement.get("dy_a_err_mm", common_error))
