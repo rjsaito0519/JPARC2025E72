@@ -18,6 +18,25 @@ class PublishFaultTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.current = self.fixture.data / "run12345_DC_Pi.current"
 
+    def test_single_publication_shares_lock_and_excludes_beam_members(self):
+        from python.e72.workflow import locking
+
+        directory = self.fixture.scratch / ".promotion-locks"
+        for component, dependency in (("hodo", "hodo"), ("tpc", "hodo"), ("dst", "hodo"),
+                                      ("beam_tracking", "beamtracking")):
+            doc = dict(component=component, candidate={"run": 12345})
+            with patch.object(locking, "lock_run", wraps=locking.lock_run) as acquire, \
+                    patch.object(tx, "_publish_single_locked") as publish:
+                tx.publish_single(doc, self.fixture.history)
+                acquire.assert_called_once_with(12345, dependency, lock_dir=directory)
+                publish.assert_called_once()
+        for component in ("bcin", "bcout", "d5", "unknown"):
+            doc = dict(component=component, candidate={"run": 12345})
+            with self.assertRaisesRegex(tx.PromotionError, "single publication component"):
+                tx.publish_single(doc, self.fixture.history)
+        with self.assertRaisesRegex(tx.PromotionError, "single publication component"):
+            tx.publish_single(dict(self.fixture.doc, component="hodo"), self.fixture.history)
+
     def test_direct_retry_waits_for_shared_beam_lock(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
@@ -54,7 +73,7 @@ class PublishFaultTests(unittest.TestCase):
         old.write_bytes(b"old")
         alias = self.fixture.data / root.name
         alias.symlink_to(old)
-        doc = dict(component="hodo", candidate=self.fixture.doc["dc_group"][0],
+        doc = dict(component="hodo", candidate=dict(self.fixture.doc["dc_group"][0], component="hodo"),
                    formal_root_path=str(root), data_link_path=str(alias))
         token = bytes(16)
         pending = root.parent / f".{root.name}.{token.hex()}.pending"

@@ -276,6 +276,25 @@ def _publish_group_locked(document: dict, history_dir: Path, *, failpoint=None) 
 
 def publish_single(document: dict, history_dir: Path, *, failpoint=None) -> dict:
     """Journal and atomically publish one ROOT file and its DATA_DIR alias."""
+    from copy import deepcopy
+    from ..workflow.locking import lock_run
+
+    document = deepcopy(document)
+    candidate = document.get("candidate") if isinstance(document, dict) else None
+    run = candidate.get("run") if isinstance(candidate, dict) else None
+    if type(run) is not int or run <= 0:
+        raise PromotionError("invalid single publication run")
+    component = document.get("component")
+    if (component not in ("hodo", "beam_tracking", "tpc", "dst") or "dc_group" in document
+            or candidate.get("component", component) != component):
+        raise PromotionError("invalid single publication component")
+    dependency = "beamtracking" if component == "beam_tracking" else "hodo"
+    lock_dir = Path(config.SCRATCH_DIR) / ".promotion-locks"
+    with lock_run(run, dependency, lock_dir=lock_dir):
+        return _publish_single_locked(document, history_dir, failpoint=failpoint)
+
+
+def _publish_single_locked(document: dict, history_dir: Path, *, failpoint=None) -> dict:
     candidate = document.get("candidate") if isinstance(document, dict) else None
     if not isinstance(candidate, dict):
         raise PromotionError("candidate identity is required")
