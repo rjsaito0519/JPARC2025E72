@@ -188,6 +188,31 @@ class NativeWorkflowTests(unittest.TestCase):
         if "-o" in argv:Path(argv[argv.index("-o")+1]).write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
     def run_method(self,**kw):
         return self.w.execute(2652,"K",work_dir=self.base/"work",**kw)
+    def test_prepare_and_apply_conflict_before_recovery(self):
+        with patch.object(self.w,"source_context",side_effect=AssertionError("input read")):
+            with self.assertRaisesRegex(ValueError,"mutually exclusive"):
+                self.run_method(prepare_only=True,apply=True)
+        self.assertFalse(self.calls)
+
+    def test_inconsistent_recovery_journal_never_writes_or_decodes(self):
+        self.run_method(apply=True)
+        path=self.w.pending_path(2652,"K")
+        saved=self.w.read(path)
+        self.w.evidence_path(2652,"K").unlink()
+        geometry=self.geo.read_bytes()
+        for change in ({"phase":"unknown"},{"before_sha256":"0"*64},{"after_sha256":"0"*64}):
+            pending=dict(saved,phase="prepared")
+            pending.update(change)
+            self.w.write(path,pending)
+            before=path.read_bytes()
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError,"translation journal"):
+                    self.run_method(apply=True)
+                self.assertEqual(path.read_bytes(),before)
+                self.assertEqual(self.geo.read_bytes(),geometry)
+                self.assertFalse(self.w.evidence_path(2652,"K").exists())
+                self.assertEqual(len(self.calls),2)
+
     def test_changed_qa_after_prepare_blocks_geometry_write(self):
         write=self.w.write
         def change(path,data):

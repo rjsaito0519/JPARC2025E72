@@ -231,8 +231,28 @@ def pending_path(run,particle):
 def recover_apply(run,particle,context):
     path=pending_path(run,particle)
     if not path.exists():return None
+    with exclusive_param_lock(context["fields"]["DCGEO"]):
+        current=source_context(run,particle)
+        require(current["identity"]==context["identity"],"inputs changed before recovery")
+        return _recover_locked(run,particle,current,path)
+
+
+def _recover_locked(run,particle,context,path):
     pending=read(path);result=pending["result"]
     phase=pending.get("phase","prepared")
+    require(phase in ("prepared","completed","rolled_back"),"unknown translation journal phase")
+    require(result.get("run")==run and result.get("particle")==particle,"translation journal run or particle differs")
+    if phase=="prepared":
+        expected=pending["expected_identity"]
+        before=pending.get("before_identity")
+        after_sha=pending["after_sha256"]
+        require(expected["parameters"]["DCGEO"]==after_sha and result.get("identity")==expected
+                and result.get("candidate",{}).get("geometry_sha256")==after_sha,
+                "translation journal candidate identity differs")
+        if before is not None:
+            restored=json.loads(json.dumps(expected))
+            restored["parameters"]["DCGEO"]=pending["before_sha256"]
+            require(restored==before,"translation journal before identity differs")
     require(valid_artifacts(result),"pending apply evidence changed")
     if phase in ("completed","rolled_back"):
         if phase=="completed":
@@ -476,6 +496,7 @@ def replace_geometry(path,payload,current_sha,target_sha):
 
 
 def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,prepare_only=False,reuse=None):
+    require(not (prepare_only and apply),"--prepare-only and --apply are mutually exclusive")
     require(type(events) is int and 0<events<=100000,"probe events must be a positive integer <=100000")
     context=source_context(run,particle);identity=context["identity"]
     recovery=recover_apply(run,particle,context) if apply else None
@@ -628,10 +649,13 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
                     pending=read(pending_path(run,particle));pending["phase"]="rolled_back"
                     pending["reason"]="verified_geometry_rollback";write(pending_path(run,particle),pending)
                 raise
-    write(work/"result.json",result)
-    if result["applied"]:
-        pending=read(pending_path(run,particle));pending["phase"]="completed"
-        write(pending_path(run,particle),pending)
+            pending=read(pending_path(run,particle))
+            require(pending.get("phase")=="prepared" and pending.get("expected_identity")==accepted_identity
+                    and pending.get("result")==pending_result,"translation journal changed before completion")
+            pending["phase"]="completed"
+            write(pending_path(run,particle),pending)
+    else:
+        write(work/"result.json",result)
     return result
 
 def main():
