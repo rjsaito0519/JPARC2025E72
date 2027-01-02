@@ -255,8 +255,20 @@ class D5MainCycleTests(unittest.TestCase):
         self.assertEqual(len(self.position_successes()), 1)
         self.assertEqual(self.position_successes()[0].args[2], "pos[pass=2]")
 
+    def test_plain_check_never_reuses_successful_position_text(self):
+        self.positions = [align.runner.EXIT_CHECK]
+        self.fits = []
+        with patch.object(align, "run_d5_position_values", return_value={"position_fit_ok": "1"}) as read, \
+             patch.object(align, "refine_translation") as refine:
+            self.run_main(align.runner.EXIT_CHECK, only_pass=2)
+        read.assert_not_called()
+        refine.assert_not_called()
+        self.assertFalse(self.position_successes())
+        self.assertFalse(self.marker.exists())
+
     def test_translation_closure_emits_success_after_fresh_position_and_verification(self):
-        self.positions = [3, 0]
+        from run_d5 import EXIT_TRANSLATION_READY
+        self.positions = [EXIT_TRANSLATION_READY, 0]
         self.fits = [("d5_align_verify", 0, None)]
         self.progress.side_effect = self.assert_success_follows_verified_marker
         original = align.refine_translation
@@ -313,7 +325,8 @@ class D5MainCycleTests(unittest.TestCase):
                 self.assertFalse(self.marker.exists())
 
     def test_failed_translation_closure_position_never_emits_success(self):
-        self.positions = [3, 1]
+        from run_d5 import EXIT_TRANSLATION_READY
+        self.positions = [EXIT_TRANSLATION_READY, 1]
         self.fits = []
         with patch.object(align, "run_d5_position_values", return_value={"position_fit_ok": "1"}), \
              patch.object(align, "refine_translation", return_value=True):

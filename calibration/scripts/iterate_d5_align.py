@@ -643,10 +643,14 @@ def _run_locked(a, s):
                 runner.warn(reason)
                 calib_anomaly.remember_check_reason(a.run, "write_blocked:" + reason)
                 stop_with(STOP_CHECK)
+        from run_d5 import EXIT_TRANSLATION_READY
         rc, _ = runner.sh(
-            pos_cmd(a.run, a.kaon, a.tol, a.force, False),
-            ok=ok_driver,
+            pos_cmd(a.run, a.kaon, a.tol, a.force, False) + " --alignment-driver",
+            ok=ok_driver + (EXIT_TRANSLATION_READY,),
         )
+        translation_ready = rc == EXIT_TRANSLATION_READY
+        if translation_ready:
+            rc = runner.EXIT_CHECK
         last_rc = rc
         action = next_action(rc)
         runner.info(f"run_d5 pos exit={rc} → {action}")
@@ -676,7 +680,7 @@ def _run_locked(a, s):
                 stop_with(action)
             return
         if action != DO_NEXT:
-            if action == STOP_CHECK:
+            if action == STOP_CHECK and translation_ready:
                 try:
                     kv = run_d5_position_values(a.run, s)
                     if kv.get("position_fit_ok") == "1" and refine_translation(a, i, max_pass):

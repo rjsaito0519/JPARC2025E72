@@ -592,6 +592,7 @@ def judge_pos(run, r, s, tol):
         )
     if progress_reason:
         r["check_reason"] = progress_reason
+        r["translation_eligible"] = set(decision.reason_codes) == {"no_best_improvement"}
         calib_anomaly.remember_check_reason(run, progress_reason)
         extra += " " + progress_reason
         r["details_extra"] = extra
@@ -953,7 +954,17 @@ def do_pos(args, s):
             runner.info(f"{run_tag(run)} skipped: same D5 inputs already applied")
         elif r["state"] == conv.CONVERGED:
             runner.info(f"{run_tag(run)} converged; layer QA already delivered")
+    if (getattr(args, "alignment_driver", False) and len(rows) == 1
+            and code == runner.EXIT_CHECK and not blocked_writes
+            and r["state"] == conv.SETTLED and r.get("translation_eligible")
+            and not position_write_blocked(run)[0]):
+        require_fit_geometry(run)
+        sys.exit(EXIT_TRANSLATION_READY)
     sys.exit(code)
+
+
+# Internal handshake with iterate_d5_align. Ordinary CHECK never authorizes refinement.
+EXIT_TRANSLATION_READY = 23
 
 
 def main():
@@ -963,6 +974,8 @@ def main():
                         help=f"pos: hard position tolerance [mm] (default {DEFAULT_TOL}, {DEFAULT_TOL*1e3:g} um)")
     parser.add_argument("--minimax-qa", action="store_true",
                         help="also require/report normal-Res1 inclusive D5Fit centers for all32 planes")
+    import argparse
+    parser.add_argument("--alignment-driver", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not math.isfinite(args.tol) or args.tol <= 0:
         runner.fail("--tol must be finite and > 0")
