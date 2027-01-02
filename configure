@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Keep build.sh compatible by using the same CMake build tree.
+set -eu
+root=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
+cd -- "$root"
+if [[ ${1-} == --help ]]; then
+    echo 'Usage: bash configure [--build] (requires a private group TMPDIR)'
+    exit 0
+fi
+if (( $# > 1 )) || [[ $# == 1 && ${1-} != --build ]]; then
+    echo 'Expected no options or --build' >&2
+    exit 2
+fi
+command -v cmake >/dev/null || { echo 'Missing cmake' >&2; exit 1; }
+command -v root-config >/dev/null || { echo 'Load ROOT first' >&2; exit 1; }
+base=/group/had/sks/Users/$(id -un)/tmp
+scratch=$(realpath -e -- "${TMPDIR:?Set TMPDIR to an existing task directory}")
+if [[ ! -d $scratch || $scratch != "$base/"* || ! -O $scratch || ! -w $scratch || ! -x $scratch ]]; then
+    echo "Expected an owned task directory below $base" >&2
+    exit 1
+fi
+if [[ $(stat -c '%G:%a' -- "$scratch") != had_sks:2750 && $(stat -c '%G:%a' -- "$scratch") != had_sks:750 ]]; then
+    echo 'TMPDIR requires had_sks and mode 2750 or 750' >&2
+    exit 1
+fi
+export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
+umask 027
+if [[ -L .build ]]; then
+    echo 'Refusing symlinked build directory' >&2
+    exit 1
+fi
+if [[ ${1-} == --build ]]; then
+    exec cmake --build .build
+fi
+exec cmake -S . -B .build
