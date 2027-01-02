@@ -78,7 +78,26 @@ def build_candidate(runlist_path: Path, evidence_path: Path) -> dict:
     supplied_hash = candidate.get("root_sha256")
     if supplied_hash is not None and supplied_hash != root_hash:
         raise PromotionError("candidate ROOT SHA-256 does not match the supplied evidence")
-    candidate = dict(candidate, root_sha256=root_hash)
+    artifacts = candidate.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise PromotionError("candidate.artifacts with explicit conf path is required")
+    conf_binding = artifacts.get("conf")
+    if not isinstance(conf_binding, dict) or not isinstance(conf_binding.get("path"), str) or not conf_binding["path"]:
+        raise PromotionError("candidate.artifacts.conf.path is required")
+    conf_path = Path(conf_binding["path"]).expanduser()
+    if conf_path.is_symlink() or not conf_path.is_file():
+        raise PromotionError("candidate conf evidence must be an existing regular file")
+    conf_path = conf_path.resolve(strict=True)
+    conf_hash = _sha256(conf_path)
+    if conf_binding.get("sha256") is not None and conf_binding["sha256"] != conf_hash:
+        raise PromotionError("candidate conf SHA-256 does not match supplied evidence")
+    yaml_binding = {"path": str(runlist_path), "sha256": _sha256(runlist_path)}
+    supplied_yaml = artifacts.get("yaml")
+    if supplied_yaml is not None and supplied_yaml != yaml_binding:
+        raise PromotionError("candidate YAML binding must match the CLI runlist input and its SHA-256")
+    candidate = dict(candidate, root_sha256=root_hash,
+                     artifacts={"conf": {"path": str(conf_path), "sha256": conf_hash},
+                                "yaml": yaml_binding})
     required_identity = ("run", "particle", "generation", "input_sha256", "conf_sha256",
                          "param_sha256", "binary_sha256", "root_path", "root_sha256")
     for label, record in (("candidate", candidate), ("adopted", adopted)):

@@ -13,6 +13,14 @@ from ..decode.coverage import CoverageError, check_coverage
 from ..provenance.dependencies import evaluate
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def evidence_digest(document: object) -> str:
     payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
@@ -131,6 +139,25 @@ def check_promotion(document: object, *, for_publish: bool = False) -> dict:
     _need(coverage["evidence_consistent"] is True and adopted_coverage["evidence_consistent"] is True, "candidate or adopted coverage evidence is inconsistent")
     _need(coverage == adopted_coverage, "candidate and adopted coverage evidence differ")
     candidate_root = _scratch_candidate(candidate.get("root_path"), ci["run"], ci["generation"])
+    artifacts = candidate.get("artifacts")
+    if for_publish:
+        _need(isinstance(artifacts, dict) and set(artifacts) == {"conf", "yaml"},
+              "publish requires candidate.artifacts.conf and candidate.artifacts.yaml path/SHA-256 bindings")
+    if artifacts is not None:
+        _need(isinstance(artifacts, dict) and set(artifacts) == {"conf", "yaml"},
+              "candidate.artifacts must contain exactly conf and yaml")
+        for kind in ("conf", "yaml"):
+            binding = artifacts[kind]
+            _need(isinstance(binding, dict) and isinstance(binding.get("path"), str)
+                  and isinstance(binding.get("sha256"), str) and _HASH.fullmatch(binding["sha256"]) is not None,
+                  f"candidate.artifacts.{kind} path and SHA-256 are required")
+            artifact = Path(binding["path"])
+            _need(artifact.is_absolute() and artifact.is_file() and not artifact.is_symlink(),
+                  f"candidate.artifacts.{kind} must reference an existing regular file")
+            _need(_file_sha256(artifact) == binding["sha256"],
+                  f"candidate.artifacts.{kind} SHA-256 mismatch")
+        _need(artifacts["conf"]["sha256"] == ci["conf_sha256"],
+              "candidate conf artifact SHA-256 differs from conf identity")
     formal_path = _formal_destination(document.get("formal_root_path"), ci["run"], allow_existing=for_publish)
     dependencies = _dependency_check(document.get("dependencies"), component)
     return {"schema": 1, "read_only": True, "eligible": True, "published": False,

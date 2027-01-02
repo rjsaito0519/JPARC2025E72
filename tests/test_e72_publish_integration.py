@@ -33,6 +33,7 @@ class PublishIntegrationTests(unittest.TestCase):
         self.root.chmod(0o640)
         self.source_evidence = self.base / "explicit-evidence.json"
         self.runlist = self.base / "runlist.yml"
+        self.conf = self.base / "candidate.conf"
         self.evidence = self.base / "promotion.json"
         self.formal = self.decode / "run12345" / "run12345_TPC.root"
         self.alias = self.data / "run12345_TPC.root"
@@ -43,8 +44,12 @@ class PublishIntegrationTests(unittest.TestCase):
 
     def write_evidence(self):
         digest = hashlib.sha256(self.root.read_bytes()).hexdigest()
+        self.conf.write_text("synthetic conf fixture\n", encoding="utf-8")
+        self.conf.chmod(0o640)
+        conf_digest = hashlib.sha256(self.conf.read_bytes()).hexdigest()
         record = {"run": 12345, "particle": "pi-", "generation": "generation0001",
-                  "input_sha256": "a" * 64, "conf_sha256": "b" * 64,
+                  "input_sha256": "a" * 64, "conf_sha256": conf_digest,
+                  "artifacts": {"conf": {"path": str(self.conf), "sha256": conf_digest}},
                   "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
                   "root_path": str(self.root), "root_sha256": digest,
                   # All QA and coverage values are explicit non-data test fixtures.
@@ -107,6 +112,8 @@ class PublishIntegrationTests(unittest.TestCase):
         self.assertTrue(self.alias.is_symlink())
         self.assertEqual(self.formal, Path(os.readlink(self.alias)))
         self.assertEqual(0o640, self.formal.stat().st_mode & 0o777)
+        self.assertEqual({"conf", "yaml"}, set(document["candidate"]["artifacts"]))
+        self.assertEqual(str(self.runlist.resolve()), document["candidate"]["artifacts"]["yaml"]["path"])
         self.assertEqual(0o640, next(self.history.glob("*.json")).stat().st_mode & 0o777)
 
 

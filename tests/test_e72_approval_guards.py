@@ -34,9 +34,18 @@ class ApprovalGuardTests(unittest.TestCase):
         self.addCleanup(self.config_patch.stop)
 
     def document(self):
+        self.conf = self.root.parent / "candidate.conf"
+        self.yaml = self.root.parent / "runlist.yml"
+        self.conf.write_text("synthetic conf fixture\n", encoding="utf-8")
+        self.yaml.write_text("RUN: {}\n", encoding="utf-8")
+        self.conf.chmod(0o640); self.yaml.chmod(0o640)
+        conf_hash = hashlib.sha256(self.conf.read_bytes()).hexdigest()
+        yaml_hash = hashlib.sha256(self.yaml.read_bytes()).hexdigest()
         record = {
             "run": 12345, "particle": "pi-", "generation": "g1",
-            "input_sha256": "a" * 64, "conf_sha256": "b" * 64,
+            "input_sha256": "a" * 64, "conf_sha256": conf_hash,
+                  "artifacts": {"conf": {"path": str(self.conf), "sha256": conf_hash},
+                                "yaml": {"path": str(self.yaml), "sha256": yaml_hash}},
             "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
             "root_path": str(self.root),
             "root_sha256": hashlib.sha256(self.root.read_bytes()).hexdigest(),

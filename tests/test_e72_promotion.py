@@ -20,6 +20,7 @@ class PromotionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        self.base.chmod(0o750)
         self.scratch = self.base / "scratch"
         self.decode = self.base / "decode"
         self.candidate_dir = self.scratch / "run12345" / "g1"
@@ -57,6 +58,12 @@ class PromotionTests(unittest.TestCase):
         self.assertFalse(result["published"])
         self.assertFalse(result["formal_root_written"])
         self.assertTrue(result["coverage"]["evidence_consistent"])
+
+    def test_legacy_artifactless_evidence_is_dry_run_only(self):
+        data = self.valid()
+        self.assertTrue(promotion.check_promotion(data)["eligible"])
+        with self.assertRaisesRegex(promotion.PromotionError, "artifacts.conf and candidate.artifacts.yaml"):
+            promotion.check_promotion(data, for_publish=True)
 
     def test_component_dependencies_required_and_impacted_target_rejected(self):
         data = self.valid()

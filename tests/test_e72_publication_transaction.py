@@ -88,8 +88,8 @@ class PublicationTransactionTests(unittest.TestCase):
     def test_publisher_routes_beam_cli_contract_to_one_current(self):
         member = self.doc["dc_group"][0]
         record = {"run": 12345, "particle": "pi-", "generation": "g1", "input_sha256": "a" * 64,
-                  "conf_sha256": "b" * 64, "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
-                  "root_path": member["root_path"], "root_sha256": member["root_sha256"], "qa": {"passed": True},
+                  "conf_sha256": member["artifacts"]["conf"]["sha256"], "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
+                  "root_path": member["root_path"], "root_sha256": member["root_sha256"], "artifacts": member["artifacts"], "qa": {"passed": True},
                   "machine_check": True, "coverage": {"expected": 1, "segments": [{"skip": 0, "max_loop": 1,
                   "processed": 1, "saved": 1, "split_ok": True}], "merge": {"ok": True},
                   "root": {"checked": True, "healthy": True}}}

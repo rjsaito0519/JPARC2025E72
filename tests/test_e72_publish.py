@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from python.e72.storage import promotion, publisher
+from python.e72.storage import promotion, publisher, publication_transaction
 from python.e72.provenance.history import append_event, read_events
 
 
@@ -15,6 +15,7 @@ class PublishTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        self.base.chmod(0o750)
         self.scratch = self.base / "scratch"
         self.decode = self.base / "decode"
         self.data = self.base / "data"
@@ -31,10 +32,19 @@ class PublishTests(unittest.TestCase):
         self.config_patch.start()
         self.addCleanup(self.config_patch.stop)
         self.alias = self.data / "run12345_TPC.root"
+        self.conf = self.candidate_dir / "candidate.conf"
+        self.yaml = self.candidate_dir / "runlist.yml"
+        self.conf.write_text("synthetic conf fixture\n", encoding="utf-8")
+        self.yaml.write_text("RUN: {}\n", encoding="utf-8")
+        self.conf.chmod(0o640); self.yaml.chmod(0o640)
 
     def document(self):
+        conf_hash = hashlib.sha256(self.conf.read_bytes()).hexdigest()
+        yaml_hash = hashlib.sha256(self.yaml.read_bytes()).hexdigest()
         record = {"run": 12345, "particle": "pi-", "generation": "g1",
-                  "input_sha256": "a" * 64, "conf_sha256": "b" * 64,
+                  "input_sha256": "a" * 64, "conf_sha256": conf_hash,
+                  "artifacts": {"conf": {"path": str(self.conf), "sha256": conf_hash},
+                                "yaml": {"path": str(self.yaml), "sha256": yaml_hash}},
                   "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
                   "root_path": str(self.root), "root_sha256": hashlib.sha256(self.root.read_bytes()).hexdigest(),
                   "qa": {"passed": True}, "machine_check": True,
@@ -65,6 +75,25 @@ class PublishTests(unittest.TestCase):
             self.assertTrue(publisher.publish(data, self.history)["published"])
         self.assertEqual(["started", "success", "started", "success"], [e["status"] for e in read_events(self.history) if e.get("kind") == "promotion"])
 
+    def test_single_transaction_recovers_prepared_journal_without_replacing_root(self):
+        data = self.document()
+        root = Path(data["formal_root_path"])
+        root.write_bytes(self.root.read_bytes())
+        root.chmod(0o640)
+        import json
+        transaction = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"),
+                                                 ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        journal = self.history / "transactions" / f"{transaction}.json"
+        journal.parent.mkdir(mode=0o750, parents=True)
+        journal.write_text(json.dumps({"transaction": transaction, "run": 12345,
+                                       "phase": "prepared", "root": str(root),
+                                       "alias": str(self.alias), "previous_alias": None}), encoding="utf-8")
+        journal.chmod(0o640)
+        result = publication_transaction.publish_single(data, self.history)
+        self.assertTrue(result["recovered"])
+        self.assertEqual(root, Path(os.readlink(self.alias)))
+        self.assertEqual(self.root.read_bytes(), root.read_bytes())
+
     def test_existing_formal_file_is_never_replaced(self):
         data = self.document()
         self.authorize(data)
@@ -82,7 +111,7 @@ class PublishTests(unittest.TestCase):
         data = self.document()
         self.authorize(data)
         formal = Path(data["formal_root_path"])
-        with patch.object(publisher, "_root_healthy", return_value=True), patch.object(publisher, "_atomic_symlink", side_effect=OSError("fixture failure")):
+        with patch.object(publisher, "_root_healthy", return_value=True), patch("python.e72.storage.publication_transaction._atomic_link", side_effect=OSError("fixture failure")):
             with self.assertRaises(OSError):
                 publisher.publish(data, self.history)
         self.assertFalse(formal.exists())

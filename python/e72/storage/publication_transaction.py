@@ -208,3 +208,85 @@ def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dic
     finally:
         if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
+
+
+def publish_single(document: dict, history_dir: Path, *, failpoint=None) -> dict:
+    """Journal and atomically publish one ROOT file and its DATA_DIR alias."""
+    candidate = document.get("candidate") if isinstance(document, dict) else None
+    if not isinstance(candidate, dict):
+        raise PromotionError("candidate identity is required")
+    artifacts = candidate.get("artifacts")
+    if not isinstance(artifacts, dict) or set(artifacts) != {"conf", "yaml"}:
+        raise PromotionError("single publication requires conf and YAML artifact bindings")
+    run = candidate.get("run")
+    source = Path(candidate.get("root_path", ""))
+    expected = candidate.get("root_sha256")
+    root = Path(document.get("formal_root_path", ""))
+    alias = Path(document.get("data_link_path", ""))
+    if (not isinstance(run, int) or not source.is_absolute() or source.is_symlink()
+            or not source.is_file() or not isinstance(expected, str) or _digest(source) != expected):
+        raise PromotionError("single candidate ROOT path or digest is invalid")
+    if root.parent != Path(config.DECODE_DIR).absolute() / f"run{run:05d}" or not root.is_absolute():
+        raise PromotionError("formal ROOT destination is outside configured run directory")
+    if alias.parent != Path(config.DATA_DIR).absolute() or not alias.is_absolute():
+        raise PromotionError("DATA_DIR alias must be directly under configured DATA_DIR")
+    if alias.exists() and not alias.is_symlink():
+        raise PromotionError("DATA_DIR alias collides with a regular file")
+    if alias.is_symlink():
+        previous = Path(os.readlink(alias))
+        previous = previous if previous.is_absolute() else alias.parent / previous
+        if (previous.resolve(strict=False).parent != root.parent.resolve(strict=False)
+                or not previous.name.startswith(f"run{run:05d}_")):
+            raise PromotionError("existing DATA_DIR alias escapes the formal run directory")
+    transaction = hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    journal = Path(history_dir).absolute() / "transactions" / f"{transaction}.json"
+    root.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    alias.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    if root.exists() or root.is_symlink():
+        if root.is_symlink() or not root.is_file() or _digest(root) != expected:
+            raise PromotionError("refusing to replace an existing formal ROOT file")
+        if alias.is_symlink():
+            linked = Path(os.readlink(alias)); linked = linked if linked.is_absolute() else alias.parent / linked
+            if linked == root:
+                _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias)})
+                return {"published": True, "idempotent": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
+        try:
+            prior = json.loads(journal.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            prior = {}
+        if prior.get("transaction") == transaction and prior.get("phase") == "prepared":
+            _atomic_link(root, alias)
+            _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias), "previous_alias": prior.get("previous_alias")})
+            return {"published": True, "recovered": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
+        raise PromotionError("formal ROOT already exists but its alias is not current")
+    stage = root.parent / f".{root.name}.{transaction}.pending"
+    created_root = False
+    old_alias = os.readlink(alias) if alias.is_symlink() else None
+    try:
+        with source.open("rb") as src, stage.open("xb") as dst:
+            os.fchmod(dst.fileno(), 0o640)
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+            dst.flush(); os.fsync(dst.fileno())
+        if _digest(stage) != expected:
+            raise PromotionError("staged formal ROOT digest mismatch")
+        _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "prepared", "root": str(root), "alias": str(alias), "previous_alias": old_alias})
+        os.link(stage, root, follow_symlinks=False)
+        created_root = True
+        stage.unlink()
+        _fsync_dir(root.parent)
+        if failpoint: failpoint("prepared")
+        _atomic_link(root, alias)
+        if failpoint: failpoint("switched")
+        _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias), "previous_alias": old_alias})
+        return {"published": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
+    except BaseException:
+        if created_root:
+            root.unlink(missing_ok=True); _fsync_dir(root.parent)
+        if old_alias is None:
+            if alias.is_symlink(): alias.unlink(); _fsync_dir(alias.parent)
+        else:
+            _atomic_link(Path(old_alias) if Path(old_alias).is_absolute() else alias.parent / old_alias, alias)
+        raise
+    finally:
+        stage.unlink(missing_ok=True)

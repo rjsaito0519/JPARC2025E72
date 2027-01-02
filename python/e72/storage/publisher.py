@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
-import stat
-import tempfile
 
 from common.lib import config
 from ..provenance.history import append_event, read_events
@@ -33,64 +30,6 @@ def _root_healthy(path: Path) -> bool:
         return not root_file.IsZombie() and root_file.IsOpen()
     finally:
         root_file.Close()
-
-
-def _atomic_copy(source: Path, target: Path, expected_hash: str) -> None:
-    target.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".pending", dir=target.parent)
-    temp = Path(temp_name)
-    try:
-        os.fchmod(fd, 0o640)
-        with source.open("rb") as src, os.fdopen(fd, "wb") as dst:
-            fd = -1
-            while True:
-                block = src.read(1024 * 1024)
-                if not block:
-                    break
-                dst.write(block)
-            dst.flush()
-            os.fsync(dst.fileno())
-        if _sha256(temp) != expected_hash or not _root_healthy(temp):
-            raise PromotionError("temporary formal ROOT failed hash or ROOT health verification")
-        os.link(temp, target, follow_symlinks=False)
-        temp.unlink()
-        dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            temp.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def _atomic_symlink(target: Path, alias: Path) -> None:
-    if alias.exists() and not alias.is_symlink():
-        raise PromotionError("DATA_DIR alias collides with a regular file")
-    if alias.is_symlink():
-        old = Path(os.readlink(alias))
-        old = old if old.is_absolute() else alias.parent / old
-        if old.resolve(strict=False).parent != target.parent.resolve(strict=False) or not old.name.startswith(f"run{target.parent.name[3:]}_"):
-            raise PromotionError("existing DATA_DIR alias escapes the formal run directory")
-    name = f".{alias.name}.{os.getpid()}.pending"
-    temp = alias.parent / name
-    try:
-        temp.symlink_to(target)
-        os.replace(temp, alias)
-        dir_fd = os.open(alias.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        try:
-            temp.unlink()
-        except FileNotFoundError:
-            pass
 
 
 def _alias_for(root: Path, data_dir: Path) -> Path:
@@ -147,44 +86,11 @@ def publish(document: object, history_dir: Path) -> dict:
                 append_event(history_dir, {**event_base, "status": "success", "transaction": result["transaction"],
                                            "current_path": result["current_path"]})
                 return result
-            if alias.parent != Path(config.DATA_DIR).absolute():
-                raise PromotionError("DATA_DIR alias must be directly under configured DATA_DIR")
-            if root.exists() or root.is_symlink():
-                if root.is_symlink() or not root.is_file() or _sha256(root) != digest:
-                    raise PromotionError("refusing to replace an existing formal ROOT file")
-                if alias.is_symlink():
-                    linked = Path(os.readlink(alias))
-                    linked = linked if linked.is_absolute() else alias.parent / linked
-                    if linked == root:
-                        append_event(history_dir, {**event_base, "status": "success", "root_sha256": digest,
-                                                   "formal_root_path": str(root), "data_link_path": str(alias),
-                                                   "idempotent": True})
-                        return {"published": True, "idempotent": True, "formal_root_path": str(root),
-                                "data_link_path": str(alias), "root_sha256": digest}
-                raise PromotionError("formal ROOT already contains this candidate but its alias is not current")
-            before = root.read_bytes() if root.exists() else None
-            old_alias = os.readlink(alias) if alias.is_symlink() else None
-            _atomic_copy(Path(checked["candidate_root"]), root, digest)
-            try:
-                _atomic_symlink(root, alias)
-            except BaseException:
-                if before is None:
-                    root.unlink(missing_ok=True)
-                else:
-                    restore_fd, restore_name = tempfile.mkstemp(prefix=f".{root.name}.rollback.", dir=root.parent)
-                    with os.fdopen(restore_fd, "wb") as stream:
-                        stream.write(before)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(restore_name, root)
-                if old_alias is not None:
-                    restore = alias.parent / f".{alias.name}.rollback.{os.getpid()}"
-                    restore.symlink_to(old_alias)
-                    os.replace(restore, alias)
-                raise
+            from .publication_transaction import publish_single
+            result = publish_single(document, history_dir)
             append_event(history_dir, {**event_base, "status": "success", "root_sha256": digest,
                                        "formal_root_path": str(root), "data_link_path": str(alias)})
-            return {"published": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": digest}
+            return result
         except BaseException as exc:
             append_event(history_dir, {**event_base, "status": "failure", "error": type(exc).__name__})
             raise
