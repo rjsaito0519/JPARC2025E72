@@ -107,6 +107,52 @@ def _dependency_check(document: object, component: str) -> dict:
     return {"nodes": nodes, "impact": result["impact"], "formally_usable": True}
 
 
+def verify_slack_beam(document: dict, *, check_content: bool = True) -> None:
+    """Bind explicit lane decisions to the reviewed ROOTs, never to a Slack message alone."""
+    from common.lib import calib_approval as qa, qa_session
+    from .publication_transaction import beam_current_path
+
+    pins = document["slack_subjects"]
+    _need(isinstance(pins, dict) and set(pins) == _GROUP, "all three Slack subjects are required")
+    run = document["candidate"]["run"]
+    directory = Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}" / "lanes"
+    snapshots = {}
+    for member in document["dc_group"]:
+        lane = member["component"]
+        path = directory / lane / "calib_dispatch_state.json"
+        _need(path.is_file() and not path.is_symlink(), f"{lane} approval state unavailable")
+        raw = path.read_bytes()
+        snapshots[path] = raw
+        state = json.loads(raw)
+        _need(isinstance(state, dict) and state.get("status") == qa.STATUS_APPROVED
+              and not state.get("hold") and not state.get("unverified"), f"{lane} is not approved")
+        approval = state.get("approval")
+        _need(isinstance(approval, dict) and approval.get("via") == "slack"
+              and bool(str(approval.get("user_id") or "").strip()), f"{lane} lacks a Slack reviewer")
+        subject = approval.get("subject")
+        _need(isinstance(subject, dict) and approval.get("subject_sha") == pins[lane] == qa.subject_sha(subject),
+              f"{lane} Slack subject changed")
+        current = qa.build_subject(run, state)
+        _need(not qa.subject_missing(current) and qa.approval_subject_matches(approval, current),
+              f"{lane} QA is stale")
+        _need(beam_current_path(run, subject.get("suffix")) == beam_current_path(run, member["particle"]),
+              f"{lane} reviewed particle differs")
+        decodes = [d for d in subject.get("decodes", []) if isinstance(d, dict)
+                   and str(d.get("key")).lower() == lane]
+        _need(len(decodes) == 1 and isinstance(decodes[0].get("path"), str), f"{lane} reviewed ROOT missing")
+        decode = decodes[0]
+        rows = [row for row in subject.get("qa_manifests", []) if isinstance(row, dict)
+                and row.get("final") and row.get("required") and row.get("input_token") == decode.get("token")]
+        _need(bool(rows) and all(row.get("checks_ok") and row.get("input_identity")
+                                 and qa_session.matches_input(row, decode) for row in rows),
+              f"{lane} requires a current reviewed ROOT identity")
+        if check_content:
+            _need(_file_sha256(Path(decode["path"])) == member.get("root_sha256")
+                  and all(qa_session.matches_input(row, decode) for row in rows),
+                  f"{lane} reviewed ROOT differs from candidate")
+    _need(all(path.read_bytes() == raw for path, raw in snapshots.items()), "Slack approval changed during verification")
+
+
 def check_promotion(document: object, *, for_publish: bool = False) -> dict:
     """Validate promotion evidence; publication mode permits a safe current target."""
     _need(isinstance(document, dict), "top-level JSON value must be an object")
@@ -149,6 +195,9 @@ def check_promotion(document: object, *, for_publish: bool = False) -> dict:
             _need(member_coverage["expected"] == coverage["expected"], f"{name} event count differs from candidate")
             if name == component:
                 _need(member_coverage == coverage, f"{name} coverage differs from selected candidate")
+    if "slack_subjects" in document:
+        _need(component in _GROUP, "slack_subjects requires a Beam triplet")
+        verify_slack_beam(document)
     candidate_root = _scratch_candidate(candidate.get("root_path"), ci["run"], ci["generation"])
     artifacts = candidate.get("artifacts")
     if for_publish:

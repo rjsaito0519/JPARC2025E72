@@ -37,6 +37,45 @@ class PublicationTransactionTests(unittest.TestCase):
             yaml.chmod(0o640)
             self.doc["dc_group"].append({"component": comp, "run": 12345, "particle": "pi-", "generation": "g1", "qa": {"passed": True}, "root_path": str(path), "root_sha256": hashlib.sha256(body).hexdigest(), "artifacts": {"conf": {"path": str(conf), "sha256": hashlib.sha256(conf.read_bytes()).hexdigest()}, "yaml": {"path": str(yaml), "sha256": hashlib.sha256(yaml.read_bytes()).hexdigest()}}})
 
+    def test_slack_beam_rejects_content_mismatch_and_revoke_before_switch(self):
+        import json
+        from common.lib import calib_approval as qa, qa_session
+
+        pins = self.doc["slack_subjects"] = {}
+        for member in self.doc["dc_group"]:
+            lane = member["component"]
+            folder = self.base / "calib/run12345/lanes" / lane
+            folder.mkdir(mode=0o750, parents=True)
+            reviewed = folder / "reviewed.root"
+            reviewed.write_bytes(Path(member["root_path"]).read_bytes())
+            reviewed.chmod(0o640)
+            identity = qa_session.input_identity(reviewed)
+            subject = {"suffix": "Pi", "decodes": [{"key": lane, "path": str(reviewed), "token": identity["token"]}],
+                       "qa_manifests": [{"required": True, "final": True, "checks_ok": True,
+                                         "input_token": identity["token"], "input_identity": identity}]}
+            pins[lane] = qa.subject_sha(subject)
+            state = {"status": "approved", "approval": {"subject": subject, "subject_sha": pins[lane],
+                                                       "via": "slack", "user_id": "fixture"}}
+            path = folder / "calib_dispatch_state.json"
+            path.write_text(json.dumps(state), encoding="utf-8")
+            path.chmod(0o640)
+
+        def revoke(point):
+            if point == "prepared":
+                path.write_text(json.dumps({"status": "awaiting_final_approval"}), encoding="utf-8")
+
+        with patch.object(tx.config, "OUTPUT_DIR", self.base), \
+             patch.object(qa, "build_subject", side_effect=lambda run, st: st["approval"]["subject"]):
+            promotion.verify_slack_beam(self.doc)
+            original = member["root_sha256"]
+            member["root_sha256"] = "0" * 64
+            with self.assertRaisesRegex(PromotionError, "reviewed ROOT differs"):
+                promotion.verify_slack_beam(self.doc)
+            member["root_sha256"] = original
+            with self.assertRaisesRegex(PromotionError, "not approved"):
+                tx.publish_group(self.doc, self.history, failpoint=revoke)
+            self.assertFalse((self.data / "run12345_DC_Pi.current").is_symlink())
+
     def test_particle_switch_and_retry_preserve_other_particle_and_legacy(self):
         legacy = self.data / "run12345_DC.current"
         legacy.symlink_to("unmanaged")

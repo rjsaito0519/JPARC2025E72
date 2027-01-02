@@ -221,11 +221,17 @@ def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dic
             stage = None
             _fsync_dir(generation.parent)
         if already_current:
+            if "slack_subjects" in document:
+                from .promotion import verify_slack_beam
+                verify_slack_beam(document, check_content=False)
             _recover_group_journal(journal, transaction, run, generation)
             return {"published": True, "recovered": True, "current_path": str(current), "generation": str(generation), "transaction": transaction}
         _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "prepared", "generation": str(generation), "previous": str(old_target) if old_target else None})
         if failpoint:
             failpoint("prepared")
+        if "slack_subjects" in document:
+            from .promotion import verify_slack_beam
+            verify_slack_beam(document, check_content=False)
         # Mark the switch as pending before the operation: _atomic_link can
         # replace the symlink successfully and then fail while syncing its parent.
         switched = True
