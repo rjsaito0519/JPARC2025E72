@@ -13,6 +13,28 @@ from common.lib import calib_approval, config, qa_session  # noqa: E402
 
 
 class BuildSubjectTests(unittest.TestCase):
+    def test_shared_journal_serializes_lanes_and_preserves_partial_tail(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def record(lane):
+            for event in ("approve", "revoke"):
+                calib_approval.append_approval_journal(1, dict(lane=lane, event=event, note="x" * 9000))
+
+        lanes = ("bcin", "bcout", "d5", "hodo")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(record, lanes))
+        path = calib_approval.approval_journal_path(1)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        self.assertEqual(len(rows), 8)
+        for lane in lanes:
+            self.assertEqual([r["event"] for r in rows if r["lane"] == lane], ["approve", "revoke"])
+        damaged = path.read_bytes() + b'{"event":'
+        path.write_bytes(damaged)
+        with self.assertRaisesRegex(ValueError, "incomplete approval journal"):
+            record("d5")
+        self.assertEqual(path.read_bytes(), damaged)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

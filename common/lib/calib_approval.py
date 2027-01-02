@@ -243,14 +243,32 @@ def approval_journal_path(run: int) -> Path:
 
 #_____________________________________________________________________________
 def append_approval_journal(run: int, event: dict[str, Any]) -> None:
+    import fcntl
+    import os
+
     path = approval_journal_path(run)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     row = dict(event)
     if "at" not in row:
         from datetime import datetime, timezone
         row["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    payload = (json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    # Independent lane locks do not serialize updates to the shared run journal.
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o640), "a+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        size = os.fstat(fh.fileno()).st_size
+        if size and os.pread(fh.fileno(), 1, size - 1) != b"\n":
+            raise ValueError(f"incomplete approval journal tail: {path}")
+        os.fchmod(fh.fileno(), 0o640)
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 #_____________________________________________________________________________
