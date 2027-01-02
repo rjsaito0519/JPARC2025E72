@@ -493,11 +493,9 @@ def write_dst_runlist(path: Path, mode: dict, runs_info: list):
 
 
 def batch_runlist_name(mode: dict, run_nums: list) -> str:
-    run_nums = sorted(run_nums)
-    prefix = mode["yml_prefix"]
-    if len(run_nums) == 1:
-        return f"{prefix}_run{run_nums[0]:05d}.yml"
-    return f"{prefix}_{run_nums[0]:05d}-{run_nums[-1]:05d}_{len(run_nums)}runs.yml"
+    from common.lib import runlist_names
+
+    return runlist_names.batch_runlist_name(mode["yml_prefix"], sorted(run_nums))
 
 
 def setup_dst_run(run_num: int, mode: dict, ref, field_off: bool = False):
@@ -514,13 +512,12 @@ def setup_dst_run(run_num: int, mode: dict, ref, field_off: bool = False):
             ))
         return None
 
-    (config.DECODE_DIR / run_tag).mkdir(parents=True, exist_ok=True)
-    (config.SCRATCH_DIR / run_tag).mkdir(parents=True, exist_ok=True)
+    # A runlist describes a candidate. Only publication may switch the DATA_DIR link.
+    from calibration.scripts.create_runlist import _run_generation_dir
 
     root_name = f"{run_tag}_{tag}.root"
-    actual_root = config.DECODE_DIR / run_tag / root_name
+    actual_root = _run_generation_dir(run_num) / root_name
     symlink_path = config.DATA_DIR / root_name
-    ensure_data_symlink(symlink_path, actual_root)
 
     conf_rel = ensure_dst_conf(run_num, mode, ref, field_off=field_off)
 
@@ -688,6 +685,19 @@ def main():
         sys.exit(1)
 
     run_nums = sorted(set(args.run_nums))
+    if args.dry_run:
+        failed = []
+        for run_num in run_nums:
+            missing = check_required_inputs(run_num, mode)
+            print(f"[dry-run] {mode['tag']} run{run_num:05d} ref={args.ref} field_off={args.field_off}")
+            if missing:
+                failed.append(run_num)
+                for path in missing:
+                    print(f"  missing input: {path}", file=sys.stderr)
+        if failed:
+            print(f"Missing inputs for runs: {failed}", file=sys.stderr)
+            sys.exit(1)
+        return
     all_infos = []
     failed = []
 
@@ -701,7 +711,7 @@ def main():
         print(colored(f"\n[SUCCESS] DST {mode['tag']} setup for run {run_num:05d}", "green"))
         print(f"  - Conf: {run_info['conf']}")
         print(f"  - Root: {root}")
-        print(f"  - Link: {link}")
+        print(f"  - Formal link (unchanged until publication): {link}")
         print(colored(f"  - Runlist: {yml.relative_to(config.ANALYZER_DIR)}", "cyan"))
         print(colored("\n--- Runlist File Content ---", "cyan"))
         with open(yml) as f:

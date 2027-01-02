@@ -528,13 +528,9 @@ def ensure_tpchit_conf(run_num: int) -> str:
 
 
 def batch_runlist_name(yml_prefix: str, run_nums: list, particle=None) -> str:
-    """Return a stable name for the exact run column; preserve legacy generic names."""
+    """Include the exact run set while preserving D5 ordering and particle identity."""
     if particle is None:
-        # Non-D5 batch naming is unchanged for existing callers.
-        ordered = sorted(int(run) for run in run_nums)
-        if len(ordered) == 1:
-            return f"{yml_prefix}_run{ordered[0]:05d}.yml"
-        return f"{yml_prefix}_{ordered[0]:05d}-{ordered[-1]:05d}_{len(ordered)}runs.yml"
+        run_nums = sorted(map(int, run_nums))
     return runlist_names.batch_runlist_name(yml_prefix, run_nums, particle=particle)
 
 
@@ -1180,6 +1176,21 @@ def main():
         sys.exit(1)
 
     run_nums, suffixes = parse_runs_and_suffixes(mode, args.positional)
+    if args.dry_run and not args.migrate:
+        if not run_nums:
+            parser.error("at least one run number is required")
+        base = config.SCRATCH_DIR
+        if args.study is not None:
+            try:
+                base = config.DISPOSABLE_ROOT / _study_case_name(args.study)
+            except ValueError as error:
+                parser.error(str(error))
+            if not config.DISPOSABLE_ROOT.is_dir() or config.DISPOSABLE_ROOT.is_symlink():
+                parser.error("disposable root must exist as a real directory")
+        for run_num in run_nums:
+            print(f"[dry-run] {mode['yml_prefix']} run{run_num:05d} suffixes={suffixes} "
+                  f"ref={args.ref} mom={args.mom} output base={base}")
+        return
     if mode["yml_prefix"] == "hodo" and args.ref is not None and not args.dry_run:
         try:
             group = hodo_group.group_for_representative_run(args.ref)

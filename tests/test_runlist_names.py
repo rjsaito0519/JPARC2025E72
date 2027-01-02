@@ -33,15 +33,71 @@ class RunlistNameTests(unittest.TestCase):
         self.assertNotEqual(runlist_names.d5_runs_label([2652, 2653, 2656], "Pi"),
                             runlist_names.d5_runs_label([2652, 2653, 2656], "K"))
 
-    def test_create_runlist_wrapper_keeps_generic_names_and_uses_d5_digest(self):
+    def test_batch_wrappers_distinguish_run_sets(self):
+        from calibration.scripts import dst_create_runlist as dst
+
         spec = importlib.util.spec_from_file_location(
             "create_runlist_names_test", REPO / "calibration/scripts/create_runlist.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        self.assertEqual("hodo_02652-02656_3runs.yml",
-                         module.batch_runlist_name("hodo", [2652, 2653, 2656]))
+        for prefix, name in (
+            ("hodo", lambda runs: module.batch_runlist_name("hodo", runs)),
+            ("dst_tpchelix", lambda runs: dst.batch_runlist_name(dst.MODES["tpchelix"], runs)),
+        ):
+            with self.subTest(prefix=prefix):
+                first = [2652, 2653, 2656]
+                self.assertNotEqual(name(first), name([2652, 2654, 2656]))
+                self.assertEqual(name(first), name(first[::-1]))
+                self.assertEqual(name([2652]), f"{prefix}_run02652.yml")
         delegated = module.batch_runlist_name("d5", [2652, 2653, 2656], "Pi")
         self.assertEqual(delegated, runlist_names.batch_runlist_name("d5", [2652, 2653, 2656], "Pi"))
+
+
+class RunlistDryRunTests(unittest.TestCase):
+    def test_generators_do_not_enter_setup(self):
+        from unittest.mock import patch
+        from calibration.scripts import create_runlist as create, dst_create_runlist as dst
+
+        with patch.object(dst, "check_required_inputs", return_value=[]):
+            for module, flags, setup in (
+                (create, ["--hodo", "2710", "0"], "setup_calibration_run"),
+                (create, ["--tpchit", "2710"], "setup_tpchit_run"),
+                (dst, ["--tpchelix", "2710"], "setup_dst_run"),
+            ):
+                with self.subTest(flags=flags), patch("sys.argv", ["runlist", "--dry-run", *flags]):
+                    with patch.object(module, setup, side_effect=AssertionError("unexpected setup")):
+                        module.main()
+
+    def test_dst_missing_input_checks_all_runs_without_writes(self):
+        from unittest.mock import patch
+        from calibration.scripts import dst_create_runlist as dst
+
+        argv = ["dst_create_runlist", "--dry-run", "--tpchelix", "2710", "2711"]
+        with patch("sys.argv", argv), patch.object(dst, "setup_dst_run") as setup:
+            with patch.object(dst, "check_required_inputs", side_effect=[["missing"], []]) as check:
+                with self.assertRaises(SystemExit) as error:
+                    dst.main()
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual([c.args[0] for c in check.call_args_list], [2710, 2711])
+                setup.assert_not_called()
+
+    def test_dst_setup_only_targets_new_scratch_generation(self):
+        from unittest.mock import patch
+        from calibration.scripts import create_runlist as create, dst_create_runlist as dst
+
+        generation = Path("/fixture/scratch/run02710/generation0002")
+        with patch.object(create, "_run_generation_dir", return_value=generation) as allocate, \
+                patch.object(dst, "check_required_inputs", return_value=[]), \
+                patch.object(dst, "ensure_dst_conf", return_value="fixture.conf"), \
+                patch.object(dst, "ensure_data_symlink", side_effect=AssertionError("early link")), \
+                patch.object(dst, "write_dst_runlist") as write, patch.object(Path, "mkdir") as mkdir:
+            _, alias, root, info = dst.setup_dst_run(2710, dst.MODES["tpchelix"], None)
+            allocate.assert_called_once_with(2710)
+            mkdir.assert_not_called()
+            write.assert_called_once()
+            self.assertEqual(root, generation / "run02710_TPCHelix.root")
+            self.assertEqual(info["root"], str(root))
+            self.assertEqual(alias, dst.config.DATA_DIR / root.name)
 
 
 if __name__ == "__main__":
