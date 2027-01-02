@@ -136,6 +136,17 @@ def publish(document: object, history_dir: Path) -> dict:
                 raise PromotionError("no human approval remains valid for this candidate digest")
             root = Path(checked["formal_root_path"])
             alias = Path(document.get("data_link_path", _alias_for(root, Path(config.DATA_DIR))))
+            if document.get("component") in {"bcin", "bcout", "d5"}:
+                from .publication_transaction import publish_group
+                for member in document.get("dc_group", []):
+                    source = Path(member.get("root_path", ""))
+                    expected = member.get("root_sha256")
+                    if not source.is_file() or not isinstance(expected, str) or _sha256(source) != expected or not _root_healthy(source):
+                        raise PromotionError("a BcIn/BcOut/D5 candidate failed digest or ROOT health verification")
+                result = publish_group(document, history_dir)
+                append_event(history_dir, {**event_base, "status": "success", "transaction": result["transaction"],
+                                           "current_path": result["current_path"]})
+                return result
             if alias.parent != Path(config.DATA_DIR).absolute():
                 raise PromotionError("DATA_DIR alias must be directly under configured DATA_DIR")
             if root.exists() or root.is_symlink():
@@ -151,17 +162,6 @@ def publish(document: object, history_dir: Path) -> dict:
                         return {"published": True, "idempotent": True, "formal_root_path": str(root),
                                 "data_link_path": str(alias), "root_sha256": digest}
                 raise PromotionError("formal ROOT already contains this candidate but its alias is not current")
-            if document.get("component") in {"bcin", "bcout", "d5"}:
-                from .publication_transaction import publish_group
-                for member in document.get("dc_group", []):
-                    source = Path(member.get("root_path", ""))
-                    expected = member.get("root_sha256")
-                    if not source.is_file() or not isinstance(expected, str) or _sha256(source) != expected or not _root_healthy(source):
-                        raise PromotionError("a BcIn/BcOut/D5 candidate failed digest or ROOT health verification")
-                result = publish_group(document, history_dir)
-                append_event(history_dir, {**event_base, "status": "success", "transaction": result["transaction"],
-                                           "current_path": result["current_path"]})
-                return result
             before = root.read_bytes() if root.exists() else None
             old_alias = os.readlink(alias) if alias.is_symlink() else None
             _atomic_copy(Path(checked["candidate_root"]), root, digest)

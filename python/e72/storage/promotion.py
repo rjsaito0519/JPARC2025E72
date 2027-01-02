@@ -156,12 +156,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.record_approval:
             if not args.history_dir or not args.reviewer or not args.decision_record:
                 parser.error("--record-approval requires --history-dir, --reviewer, and --decision-record")
-            checked = check_promotion(document)
             from ..provenance.history import append_event
-            path = append_event(args.history_dir, {"kind": "human_approval", "decision": args.record_approval,
-                "reviewer": args.reviewer, "decision_record": args.decision_record,
-                "candidate_digest": checked["candidate_digest"], "run": checked["identity"]["run"],
-                "component": checked["component"]})
+            from ..workflow.locking import lock_run
+            dependency = {"beam_tracking": "beamtracking", "bcin": "bcin", "bcout": "bcout", "d5": "d5"}.get(document.get("component"), "hodo")
+            lock_dir = Path(config.SCRATCH_DIR) / ".promotion-locks"
+            candidate = document.get("candidate") if isinstance(document, dict) else None
+            run = candidate.get("run") if isinstance(candidate, dict) else None
+            with lock_run(run, dependency, lock_dir=lock_dir):
+                checked = check_promotion(document)
+                path = append_event(args.history_dir, {"kind": "human_approval", "decision": args.record_approval,
+                    "reviewer": args.reviewer, "decision_record": args.decision_record,
+                    "candidate_digest": checked["candidate_digest"], "run": checked["identity"]["run"],
+                    "component": checked["component"]})
             result = {"approval_recorded": True, "path": str(path), "decision": args.record_approval,
                       "candidate_digest": checked["candidate_digest"]}
         elif args.publish:
