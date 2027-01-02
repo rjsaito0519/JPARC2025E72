@@ -18,6 +18,35 @@ class PublishFaultTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.current = self.fixture.data / "run12345_DC_Pi.current"
 
+    def test_direct_retry_waits_for_shared_beam_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from python.e72.workflow import locking
+
+        directory = self.fixture.scratch / ".promotion-locks"
+        attempted = Event()
+        real_lock = locking.locked_path
+        paths = []
+
+        def observe(path):
+            paths.append(path)
+            attempted.set()
+            return real_lock(path)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with locking.lock_run(12345, "d5", lock_dir=directory):
+                with patch.object(locking, "locked_path", side_effect=observe):
+                    retry = pool.submit(tx.publish_group, self.fixture.doc, self.fixture.history)
+                    self.assertTrue(attempted.wait(5))
+                    self.assertEqual(paths, [locking.lock_path(12345, "d5", lock_dir=directory)])
+                    self.assertFalse(retry.done())
+                first = tx.publish_group(self.fixture.doc, self.fixture.history)
+            second = retry.result(timeout=10)
+        self.assertFalse(first["recovered"])
+        self.assertTrue(second["recovered"])
+        self.assertEqual(first["transaction"], second["transaction"])
+        self.assertEqual(self.current.readlink(), Path(first["generation"]))
+
     def test_single_collision_and_rollback_preserve_old_alias(self):
         root = self.fixture.decode / "run12345" / "run12345_Hodo_Pi.root"
         root.parent.mkdir(parents=True, exist_ok=True, mode=0o750)

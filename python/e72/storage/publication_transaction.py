@@ -165,6 +165,20 @@ def beam_current_path(run: int, particle: str) -> Path:
 
 def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dict:
     """Stage an immutable triplet then switch one particle-specific current symlink."""
+    from copy import deepcopy
+    from ..workflow.locking import lock_run
+
+    document = deepcopy(document)
+    candidate = document.get("candidate") if isinstance(document, dict) else None
+    run = candidate.get("run") if isinstance(candidate, dict) else None
+    if type(run) is not int or run <= 0 or document.get("component") not in _COMPONENTS:
+        raise PromotionError("invalid Beam publication lock identity")
+    lock_dir = Path(config.SCRATCH_DIR) / ".promotion-locks"
+    with lock_run(run, document["component"], lock_dir=lock_dir):
+        return _publish_group_locked(document, history_dir, failpoint=failpoint)
+
+
+def _publish_group_locked(document: dict, history_dir: Path, *, failpoint=None) -> dict:
     run, transaction, members = _validate_group(document)
     current = beam_current_path(run, document["candidate"]["particle"])
     if "current_path" in document and document["current_path"] != str(current):
