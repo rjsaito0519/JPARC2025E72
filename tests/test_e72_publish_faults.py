@@ -50,6 +50,26 @@ class PublishFaultTests(unittest.TestCase):
         self.assertTrue(tx.publish_single(doc, self.fixture.history)["published"])
         self.assertEqual(alias.readlink(), root)
         self.assertEqual(pending.read_bytes(), b"keep")
+        import json
+        journal, = (self.fixture.history / "transactions").glob("*.json")
+        committed = journal.read_bytes()
+        self.assertTrue(tx.publish_single(doc, self.fixture.history)["idempotent"])
+        self.assertEqual(journal.read_bytes(), committed)
+        state = json.loads(committed)
+        self.assertEqual(state["previous_alias"], str(old))
+        state["phase"] = "prepared"
+        journal.write_text(json.dumps(state), encoding="utf-8")
+        other = root.with_name("run12345_other.root")
+        other.write_bytes(b"other")
+        tx._atomic_link(other, alias)
+        with self.assertRaisesRegex(tx.PromotionError, "alias changed"):
+            tx.publish_single(doc, self.fixture.history)
+        self.assertEqual(alias.readlink(), other)
+        self.assertEqual(json.loads(journal.read_bytes()), state)
+        tx._atomic_link(old, alias)
+        self.assertTrue(tx.publish_single(doc, self.fixture.history)["recovered"])
+        self.assertEqual(alias.readlink(), root)
+        self.assertEqual(json.loads(journal.read_bytes()), json.loads(committed))
 
     def test_pending_collisions_preserve_other_writers(self):
         doc = self.fixture.doc

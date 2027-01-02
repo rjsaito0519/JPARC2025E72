@@ -300,20 +300,31 @@ def publish_single(document: dict, history_dir: Path, *, failpoint=None) -> dict
     if root.exists() or root.is_symlink():
         if root.is_symlink() or not root.is_file() or _digest(root) != expected:
             raise PromotionError("refusing to replace an existing formal ROOT file")
-        if alias.is_symlink():
-            linked = Path(os.readlink(alias)); linked = linked if linked.is_absolute() else alias.parent / linked
-            if linked == root:
-                _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias)})
-                return {"published": True, "idempotent": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
+        if journal.is_symlink() or not journal.is_file():
+            raise PromotionError("missing or unsafe single publication journal")
         try:
             prior = json.loads(journal.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            prior = {}
-        if prior.get("transaction") == transaction and prior.get("phase") == "prepared":
-            _atomic_link(root, alias)
-            _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias), "previous_alias": prior.get("previous_alias")})
-            return {"published": True, "recovered": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
-        raise PromotionError("formal ROOT already exists but its alias is not current")
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise PromotionError("invalid single publication journal") from exc
+        identity = {"transaction": transaction, "run": run, "root": str(root), "alias": str(alias)}
+        if (not isinstance(prior, dict) or any(prior.get(k) != v for k, v in identity.items())
+                or prior.get("phase") not in ("prepared", "committed")):
+            raise PromotionError("single publication journal mismatch")
+        current = os.readlink(alias) if alias.is_symlink() else None
+        linked = alias.parent / current if current is not None else None
+        result = {"published": True, "formal_root_path": str(root),
+                  "data_link_path": str(alias), "root_sha256": expected}
+        if linked == root:
+            if prior["phase"] == "prepared":
+                _fsync_dir(alias.parent)
+                _atomic_json(journal, {**prior, "phase": "committed"})
+            return {**result, "idempotent": True}
+        if (prior["phase"] != "prepared" or "previous_alias" not in prior
+                or current != prior["previous_alias"] or (current is None and alias.exists())):
+            raise PromotionError("formal ROOT alias changed since preparation")
+        _atomic_link(root, alias)
+        _atomic_json(journal, {**prior, "phase": "committed"})
+        return {**result, "recovered": True}
     stage = root.parent / f".{root.name}.{os.urandom(16).hex()}.pending"
     owned = None
     created_root = False
