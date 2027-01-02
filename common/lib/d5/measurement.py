@@ -44,6 +44,28 @@ def _numeric(kv: Mapping[str, str], key: str, errors: list[str]) -> Optional[flo
     return value
 
 
+def position_output_stamp(path):
+    """Identify an existing regular output before and after the native command."""
+    import stat
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"unsafe D5 position output: {path}")
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def native_identity(run, particle, normal, reference, geometry, matrix=None):
+    """Match the labels emitted by d5_helper::parse_beam_option."""
+    labels = {"K": "K window (beam_flag=2)", "Pi": "pi (beam_flag=1)"}
+    expected = {"run": str(run), "beam_flag": labels[particle],
+                "d5_root": str(normal), "d5ref_root": str(reference), "dcgeo": str(geometry)}
+    if matrix is not None:
+        expected["matrix"] = str(matrix)
+    return expected
+
+
 def parse_position(
     text: str,
     *,
@@ -63,10 +85,15 @@ def parse_position(
         if key in _DIAGNOSTIC_KEYS:
             diagnostics[key].append(tuple(parts[1:]))
             continue
-        if len(parts) != 2:
-            # Other diagnostic rows are outside this parser's scalar contract.
+        if key in _IDENTITY_KEYS and len(parts) >= 2:
+            # Native beam labels and input paths can contain spaces.
+            value = line.split(None, 1)[1].rstrip()
+        elif len(parts) == 2:
+            value = parts[1]
+        else:
+            if key in _IDENTITY_KEYS or key in _REQUIRED_NUMERIC.values() or key.endswith(("_fit_ok", "_fit_status")):
+                errors.append(f"malformed:{key}")
             continue
-        value = parts[1]
         if key in kv and kv[key] != value:
             errors.append(f"duplicate:{key}")
         kv[key] = value

@@ -280,14 +280,31 @@ def measure(run, s):
     """Native BLC2-referenced position measurement."""
     txt = txt_dir(run) / f"d5_pos_review_{run_tag(run)}_{s}.txt"
     txt.parent.mkdir(parents=True, exist_ok=True)
-    rc, _ = runner.sh(f"{BIN_DIR}/d5_pos_review {run} {beam_flag(s)} --d5 {d5_root(run, s)} "
-                      f"--d5ref {d5_root(run, s, TAG)} --dcgeo {dcgeo_path(run, s)} "
-                      f"--txt {shlex.quote(str(txt))}", capture=True, check=False)
-    if rc != 0 or not txt.exists():
-        return None
-    from common.lib.d5.measurement import Profile, parse_position
+    from common.lib.d5.measurement import Profile, native_identity, parse_position, position_output_stamp
 
-    measurement = parse_position(txt.read_text(), profile=Profile.STANDARD)
+    normal, reference, geometry = d5_root(run, s), d5_root(run, s, TAG), dcgeo_path(run, s)
+    expected = native_identity(run, s, normal, reference, geometry)
+    try:
+        before = position_output_stamp(txt)
+        command = [BIN_DIR / "d5_pos_review", run, beam_flag(s), "--d5", normal,
+                   "--d5ref", reference, "--dcgeo", geometry, "--txt", txt]
+        rc, _ = runner.sh(shlex.join(map(str, command)), capture=True, check=False)
+        if rc != 0:
+            return None
+        after = position_output_stamp(txt)
+        if after is None or after == before:
+            raise ValueError("D5 position output not refreshed")
+        measurement = parse_position(txt.read_text(), profile=Profile.STANDARD, expected_identity=expected)
+        if position_output_stamp(txt) != after:
+            raise ValueError("D5 position output changed during read")
+    except (OSError, ValueError) as exc:
+        runner.warn(f"{txt}: {exc}")
+        calib_anomaly.remember_check_reason(run, f"d5 pos unusable output ({s})")
+        return None
+    if measurement.valid and measurement.fit_ok is None:
+        runner.warn(f"{txt}: native fit status is required for a new measurement")
+        calib_anomaly.remember_check_reason(run, f"d5 pos missing fit status ({s})")
+        return None
     if not measurement.valid:
         runner.warn(f"{txt}: invalid position measurement ({', '.join(measurement.missing_reasons)})")
         calib_anomaly.remember_check_reason(run, f"d5 pos invalid measurement ({s})")

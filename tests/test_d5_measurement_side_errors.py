@@ -35,7 +35,12 @@ class PositionSideErrorTests(unittest.TestCase):
                 output = base / "d5_pos_review_run00001_K.txt"
 
                 def fake_runner(*args, **kwargs):
-                    output.write_text(text, encoding="utf-8")
+                    identity = ("run 1\nbeam_flag K window (beam_flag=2)\n"
+                                f"d5_root {base / 'd5.root'}\nd5ref_root {base / 'd5.root'}\n"
+                                f"dcgeo {run_d5.dcgeo_path(1, 'K')}\n")
+                    identity += "position_fit_ok 1\n" + "".join(
+                        f"{core}_fit_ok 1\n{core}_fit_status 0\n" for core in ("dy_a", "dy_b", "ddxu"))
+                    output.write_text(identity + text, encoding="utf-8")
                     return 0, ""
 
                 with patch.object(run_d5, "d5_root", return_value=base / "d5.root"), \

@@ -394,8 +394,30 @@ class D5PosScoreTests(unittest.TestCase):
     def _write_pos_txt(self, directory, body):
         path = Path(directory) / "d5_pos_review_run00001_Pi.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding="utf-8")
+        identity = ("run 1\nbeam_flag pi (beam_flag=1)\n"
+                    f"d5_root {self.d5.d5_root(1, 'Pi')}\n"
+                    f"d5ref_root {self.d5.d5_root(1, 'Pi', self.d5.TAG)}\n"
+                    f"dcgeo {self.d5.dcgeo_path(1, 'Pi')}\n")
+        identity += "position_fit_ok 1\n" + "".join(
+            f"{core}_fit_ok 1\n{core}_fit_status 0\n" for core in ("dy_a", "dy_b", "ddxu"))
+        path.write_text(identity + body, encoding="utf-8")
+        path.chmod(0o640)
         return path
+
+    def test_success_without_refresh_does_not_reuse_previous_position(self):
+        import os
+        body = ("dy_a_mm 0.001\ndy_b_mm 0.001\ndy_a_err_mm 0.01\ndy_b_err_mm 0.01\n"
+                "blc1_ab_opposite_shift_s_mm 0.001\nddxu_mean_percent 0\ndv_mean_mrad 0\n")
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as tmp:
+            out = Path(tmp)
+            out.chmod(0o750)
+            path = self._write_pos_txt(out, body)
+            old = path.read_bytes()
+            with mock.patch.object(self.d5.runner, "sh", return_value=(0, "")), \
+                 mock.patch.object(self.d5, "txt_dir", return_value=out), \
+                 mock.patch.object(self.d5.calib_anomaly, "remember_check_reason"):
+                self.assertIsNone(self.d5.measure(1, "Pi"))
+            self.assertEqual(path.read_bytes(), old)
 
     def test_measure_writes_summary_txt_in_configured_directory(self):
         body = (
@@ -413,7 +435,7 @@ class D5PosScoreTests(unittest.TestCase):
             def write_review_txt(command, **_kwargs):
                 self.assertIn(f"--txt {expected_txt}", command)
                 self.assertTrue(expected_txt.parent.is_dir())
-                expected_txt.write_text(body, encoding="utf-8")
+                self._write_pos_txt(expected_txt.parent, body)
                 return 0, ""
 
             with mock.patch.object(self.d5.runner, "sh", side_effect=write_review_txt), \
@@ -425,8 +447,11 @@ class D5PosScoreTests(unittest.TestCase):
     def _measure_with_txt(self, body):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            self._write_pos_txt(out, body)
-            with mock.patch.object(self.d5.runner, "sh", return_value=(0, "")), \
+            def emit(*args, **kwargs):
+                self._write_pos_txt(out, body)
+                return 0, ""
+
+            with mock.patch.object(self.d5.runner, "sh", side_effect=emit), \
                  mock.patch.object(self.d5, "txt_dir", return_value=out), \
                  mock.patch.object(self.d5.calib_anomaly, "remember_check_reason"):
                 return self.d5.measure(1, "Pi")

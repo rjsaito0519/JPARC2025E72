@@ -349,12 +349,19 @@ def metrics(root,particle,folder,label):
 
 def position(run,particle,normal,reference,m,work,label):
     output=work/(label+".position.txt");pdf=work/(label+".position.pdf")
-    command([BIN/"d5_pos_review",str(run),"--kaon" if particle=="K" else "--pion",
-             "--d5",normal,"--d5ref",reference,"--dcgeo",work/"candidate"/"geometry",
-             "--mtx",m["files"]["D5MTX"]["frozen"],"--txt",output,"-o",pdf],work/(label+".position.log"))
-    from common.lib.d5.measurement import Profile, parse_position
+    from common.lib.d5.measurement import Profile, native_identity, parse_position, position_output_stamp
 
-    measurement=parse_position(output.read_text(),profile=Profile.CANDIDATE)
+    geometry=work/"candidate"/"geometry"
+    matrix=m["files"]["D5MTX"]["frozen"]
+    expected=native_identity(run,particle,normal,reference,geometry,matrix)
+    before=position_output_stamp(output)
+    command([BIN/"d5_pos_review",str(run),"--kaon" if particle=="K" else "--pion",
+             "--d5",normal,"--d5ref",reference,"--dcgeo",geometry,
+             "--mtx",matrix,"--txt",output,"-o",pdf],work/(label+".position.log"))
+    after=position_output_stamp(output)
+    require(after is not None and after!=before,"candidate position output not refreshed")
+    measurement=parse_position(output.read_text(),profile=Profile.CANDIDATE,expected_identity=expected)
+    require(position_output_stamp(output)==after,"candidate position output changed during read")
     values=measurement.position_values()
     valid=measurement.valid
     score=run_d5.pos_score(values,0.010) if valid else math.inf
