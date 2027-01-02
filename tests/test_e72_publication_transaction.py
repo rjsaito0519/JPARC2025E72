@@ -161,6 +161,8 @@ class PublicationTransactionTests(unittest.TestCase):
                     "formal_root_path": str(self.decode / "run12345" / "result.root"),
                     "dependencies": {"nodes": {"target": {"depends_on": []}}, "changes": [],
                                      "decisions": {}, "component_nodes": {"bcin": ["target"]}}}
+        for item in document["dc_group"]:
+            item.update(coverage=record["coverage"], input_sha256=record["input_sha256"])
         import json
         from python.e72.provenance.history import read_events
 

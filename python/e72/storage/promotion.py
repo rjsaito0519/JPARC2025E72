@@ -138,6 +138,17 @@ def check_promotion(document: object, *, for_publish: bool = False) -> dict:
     adopted_coverage = check_coverage(adopted.get("coverage"))
     _need(coverage["evidence_consistent"] is True and adopted_coverage["evidence_consistent"] is True, "candidate or adopted coverage evidence is inconsistent")
     _need(coverage == adopted_coverage, "candidate and adopted coverage evidence differ")
+    if component in _GROUP:
+        for member in group:
+            name = member["component"]
+            _need(member.get("input_sha256") == ci["input_sha256"], f"{name} input differs from candidate")
+            try:
+                member_coverage = check_coverage(member.get("coverage"))
+            except CoverageError as exc:
+                raise PromotionError(f"{name} coverage: {exc}") from exc
+            _need(member_coverage["expected"] == coverage["expected"], f"{name} event count differs from candidate")
+            if name == component:
+                _need(member_coverage == coverage, f"{name} coverage differs from selected candidate")
     candidate_root = _scratch_candidate(candidate.get("root_path"), ci["run"], ci["generation"])
     artifacts = candidate.get("artifacts")
     if for_publish:

@@ -21,6 +21,13 @@ class CoverageTests(unittest.TestCase):
             "root": {"checked": True, "healthy": True},
         }
 
+    def test_equal_total_does_not_mask_wrong_segment_counts(self):
+        data = self.valid()
+        data["segments"][0]["processed"] = 3
+        data["segments"][1]["processed"] = 7
+        with self.assertRaisesRegex(coverage.CoverageError, "assigned interval"):
+            coverage.check_coverage(data)
+
     def test_success_distinguishes_processed_and_saved_and_is_not_approval(self):
         result = coverage.check_coverage(self.valid())
         self.assertEqual((10, 8), (result["input_processed"], result["saved"]))

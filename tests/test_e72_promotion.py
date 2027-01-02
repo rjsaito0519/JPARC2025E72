@@ -97,7 +97,19 @@ class PromotionTests(unittest.TestCase):
                 promotion.check_promotion(data)
             data["dc_group"] = [{"component": c, "run": 12345, "particle": "pi-", "generation": "g1", "qa": {"passed": True}}
                                 for c in ("bcin", "bcout", "d5")]
+            for item in data["dc_group"]:
+                item.update(coverage=coverage(), input_sha256=data["candidate"]["input_sha256"])
             self.assertTrue(promotion.check_promotion(data)["eligible"])
+            for item in data["dc_group"]:
+                with self.subTest(selected=component, changed=item["component"]):
+                    item["coverage"]["segments"][0]["processed"] = 0
+                    with self.assertRaisesRegex(promotion.PromotionError, "coverage"):
+                        promotion.check_promotion(data)
+                    item["coverage"] = coverage()
+                    item["input_sha256"] = "0" * 64
+                    with self.assertRaisesRegex(promotion.PromotionError, "input differs"):
+                        promotion.check_promotion(data)
+                    item["input_sha256"] = data["candidate"]["input_sha256"]
             data["dc_group"][0]["run"] = 12346
             with self.assertRaises(promotion.PromotionError):
                 promotion.check_promotion(data)

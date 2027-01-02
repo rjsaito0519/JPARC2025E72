@@ -61,6 +61,9 @@ def check_coverage(document: object) -> dict:
         raise CoverageError(f"missing interval [{cursor}, {expected})")
     if processed_total != expected:
         raise CoverageError(f"processed total {processed_total} does not equal expected {expected}")
+    for start, stop, index in intervals:
+        if segments[index]["processed"] != stop - start:
+            raise CoverageError(f"segments[{index}] processed count differs from assigned interval")
 
     merge = document.get("merge")
     if not isinstance(merge, dict) or merge.get("ok") is not True:
