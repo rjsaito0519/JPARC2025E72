@@ -292,16 +292,8 @@ def measure(run, s):
         runner.warn(f"{txt}: invalid position measurement ({', '.join(measurement.missing_reasons)})")
         calib_anomaly.remember_check_reason(run, f"d5 pos invalid measurement ({s})")
         return None
-    r = {
-        "dy_a": measurement.dy_a_mm,
-        "dy_b": measurement.dy_b_mm,
-        "dy_err_a": measurement.dy_a_err_mm,
-        "dy_err_b": measurement.dy_b_err_mm,
-        "dy_err": measurement.common_dy_error_mm,
-        "s": measurement.shift_s_mm,
-        "ddxu": measurement.ddxu_percent,
-        "dv": measurement.dv_mrad,
-    }
+    r = measurement.position_values()
+    r.update(ddxu=measurement.ddxu_percent, dv=measurement.dv_mrad)
     # Keep both errors for the component-wise practical damping audit while
     # retaining the established common maximum for the unchanged position QA.
     err_a = r["dy_err_a"]

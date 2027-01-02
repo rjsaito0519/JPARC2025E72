@@ -355,13 +355,10 @@ def position(run,particle,normal,reference,m,work,label):
     from common.lib.d5.measurement import Profile, parse_position
 
     measurement=parse_position(output.read_text(),profile=Profile.CANDIDATE)
-    values={"dy_a":measurement.dy_a_mm,"dy_b":measurement.dy_b_mm,
-            "s":measurement.shift_s_mm,"dy_err_a":measurement.dy_a_err_mm,
-            "dy_err_b":measurement.dy_b_err_mm}
-    values["dy_err"]=measurement.common_dy_error_mm
+    values=measurement.position_values()
     valid=measurement.valid
-    score=run_d5.pos_score(values,0.010)
-    return {"passed":valid and score<=1.,"fit_valid":bool(valid),"values":{k:v if math.isfinite(v) else None for k,v in values.items()},
+    score=run_d5.pos_score(values,0.010) if valid else math.inf
+    return {"passed":valid and score<=1.,"fit_valid":valid,"values":values,
             "score":score if math.isfinite(score) else None,"tol_mm":0.010,"txt":str(output),"pdf":str(pdf)}
 
 def retain_valid_baseline(run,particle,context,work,baseline,roots,result,raw_events,apply):

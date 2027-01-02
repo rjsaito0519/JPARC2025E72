@@ -33,3 +33,11 @@ class PositionMeasurement:
         if self.dy_a_err_mm is None or self.dy_b_err_mm is None:
             return None
         return max(self.dy_a_err_mm, self.dy_b_err_mm)
+
+    def position_values(self) -> dict[str, Optional[float]]:
+        """Return the shared position fields in mm, preserving missing errors."""
+        return {
+            "dy_a": self.dy_a_mm, "dy_b": self.dy_b_mm,
+            "dy_err_a": self.dy_a_err_mm, "dy_err_b": self.dy_b_err_mm,
+            "dy_err": self.common_dy_error_mm, "s": self.shift_s_mm,
+        }

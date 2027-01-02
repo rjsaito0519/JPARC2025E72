@@ -21,6 +21,22 @@ STATUS = "position_fit_ok 1\n" + "".join(
 
 
 class PositionMeasurementParserTests(unittest.TestCase):
+    def test_shared_position_values_preserve_missing_error_and_units(self):
+        import json
+
+        expected = {"dy_a": 0.012, "dy_b": -0.001, "s": 0.003,
+                    "dy_err_a": 0.002, "dy_err_b": 0.008, "dy_err": 0.008}
+        for profile in Profile:
+            self.assertEqual(parse_position(BASE + STATUS, profile=profile).position_values(), expected)
+            for bad in ("", "NaN", "Inf", "-Inf", "invalid"):
+                with self.subTest(profile=profile, bad=bad):
+                    text = BASE.replace("dy_b_err_mm 0.008", "dy_b_err_mm " + bad)
+                    result = parse_position(text + STATUS, profile=profile)
+                    self.assertFalse(result.valid)
+                    values = result.position_values()
+                    self.assertEqual(values, {**expected, "dy_err_b": None, "dy_err": None})
+                    json.dumps(values, allow_nan=False)
+
     def test_normal_and_candidate_share_values_and_asymmetric_errors(self):
         legacy = parse_position(BASE, profile=Profile.STANDARD)
         candidate = parse_position(BASE + STATUS, profile=Profile.CANDIDATE)
