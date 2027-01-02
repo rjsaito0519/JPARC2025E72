@@ -68,6 +68,71 @@ class E72DecodePolicyTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
+    def test_calibration_yaml_pins_stage_conf_and_inputs(self):
+        from calibration.scripts import create_runlist as generator
+
+        param = self.base / "param"
+        param.mkdir()
+        template = param / "example.conf"
+        template.write_text("USER: placeholder\nCMAP: param/map\nDIGIT: param/digit\n", encoding="utf-8")
+        for name in ("map", "digit"):
+            (param / name).write_bytes(b"period")
+        user = param / "USER" / "e72" / "UserParam_run01234"
+        user.parent.mkdir(parents=True)
+        runlists = self.base / "runmanager" / "runlist"
+        (runlists / "e72").mkdir(parents=True)
+        (runlists / "test.yml").write_text("DEFAULT: {}\nRUN:\n", encoding="utf-8")
+        mode = dict(yml_prefix="bcin", mode_label="bcin", bin=str(self.binary),
+                    root_prefix="BcIn", tpl_yml="test.yml", unit=2500, option="")
+        generations = [self.scratch / "run01234" / f"generation{i:04d}" for i in (1, 2)]
+        for directory in generations:
+            directory.mkdir(parents=True, mode=0o750)
+        snapshots = []
+        with (patch.multiple(generator.config, ANALYZER_DIR=self.base, PARAM_DIR=param,
+                             OUTPUT_DIR=self.base, SUB_DIR="e72", SCRATCH_DIR=self.scratch),
+              patch.object(generator, "resolve_conf_template", return_value=template),
+              patch.object(generator, "_run_generation_dir", side_effect=generations),
+              patch.object(generator.calib_hodo_binding, "resolve_group_params", return_value={}),
+              patch.object(generator.calib_binary_pin, "pin_executable", return_value=str(self.binary))):
+            for generation, value in zip(generations, (b"first", b"second")):
+                user.write_bytes(value)
+                path, _, _ = generator.setup_calibration_run(1234, mode, ["Pi_tdc", "Pi_resi"], None, None)
+                rows = yaml.safe_load(path.read_text(encoding="utf-8"))["RUN"]
+                self.assertEqual(len(rows), 2)
+                for row in rows.values():
+                    conf = Path(row["conf"])
+                    self.assertEqual(conf.parent, generation)
+                    self.assertEqual(Path(row["root"]).parent, generation)
+                    entries = dict(line.split() for line in conf.read_text().splitlines())
+                    for ref in entries.values():
+                        self.assertTrue(Path(ref).is_relative_to(generation))
+                        self.assertEqual(Path(ref).stat().st_mode & 0o777, 0o640)
+                    snapshots.append(Path(entries["USER:"]))
+            previous_yaml = path.read_bytes()
+            third = self.scratch / "run01234" / "generation0003"
+            third.mkdir(mode=0o750)
+            freeze = generator._freeze_calibration_conf
+            frozen = []
+
+            def change_after_first_stage(target, rows, sources):
+                freeze(target, rows, sources)
+                frozen.append(target)
+                if len(frozen) == 1:
+                    replacement = user.with_name("UserParam_replacement")
+                    replacement.write_bytes(b"changed-between-stages")
+                    replacement.replace(user)
+
+            with (patch.object(generator, "_run_generation_dir", return_value=third),
+                  patch.object(generator, "_freeze_calibration_conf", side_effect=change_after_first_stage)):
+                with self.assertRaisesRegex(ValueError, "calibration input changed"):
+                    generator.setup_calibration_run(1234, mode, ["Pi_tdc", "Pi_resi"], None, None)
+            self.assertTrue(frozen)
+            self.assertEqual(path.read_bytes(), previous_yaml)
+            self.assertFalse(list(third.glob("*.root")))
+        self.assertEqual(len(set(snapshots)), 4)
+        self.assertEqual([p.read_bytes() for p in snapshots], [b"first"] * 2 + [b"second"] * 2)
+        self.assertFalse(list((param / "conf").rglob("*.conf")))
+
     def test_allocated_generations_are_checked_per_run_without_writes(self):
         rows = {}
         for run, generation in ((1234, "generation0001"), (1235, "generation0017")):

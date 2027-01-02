@@ -830,6 +830,43 @@ def prepare_hodo_group_parameters(group):
         seed_run_parameter(target, template)
 
 
+def _freeze_calibration_conf(target: Path, rows: list, sources: list):
+    """Keep resolved calibration inputs beside this stage's ROOT, never in live param."""
+    directory = target.with_suffix(".inputs")
+    directory.mkdir(mode=0o750)
+    directory.chmod(0o2750)
+    rendered = []
+    for row in rows:
+        fields = list(row)
+        if fields and (fields[0] in PARAM_DEFS or fields[0] in ("CMAP:", "DIGIT:")):
+            if len(fields) < 2:
+                raise ValueError(f"missing input for {fields[0]}")
+            source = config.ANALYZER_DIR / fields[1]
+            if not source.is_file():
+                raise ValueError(f"missing calibration input: {source}")
+            dest = directory / (fields[0][:-1] + "_" + source.name)
+            with source.open("rb") as src, dest.open("xb") as dst:
+                before = os.fstat(src.fileno())
+                os.fchmod(dst.fileno(), 0o640)
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+                if dst.tell() != before.st_size:
+                    raise ValueError(f"incomplete calibration input: {source}")
+            sources.append((source, before))
+            fields[1] = str(dest)
+        rendered.append("\t".join(fields) + "\n")
+    _write_group_text_new(target, "".join(rendered))
+
+
+def _verify_calibration_sources(sources):
+    for source, before in sources:
+        after = source.stat()
+        if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
+                or before.st_size != after.st_size):
+            raise ValueError(f"calibration input changed during snapshot: {source}")
+
+
 def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
     """Setup one run in a fresh scratch generation. Returns (yml, None, infos)."""
     try:
@@ -840,12 +877,11 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
         group_hodo_params = calib_hodo_binding.resolve_group_params(
             run_num, mode["yml_prefix"], suffixes,
         )
+        template = resolve_conf_template(config.PARAM_DIR / "conf", era_conf_name(run_num))
+        sources = [(template, template.stat())]
         if group_hodo_params:
-            for suffix in suffixes:
-                conf = (config.PARAM_DIR / "conf" / config.SUB_DIR
-                        / f"analyzer_run{run_num:05d}_{mode['mode_label']}_{suffix.split('_')[0]}.conf")
-                if conf.exists():
-                    calib_hodo_binding.validate_conf_entries(conf)
+            calib_hodo_binding.validate_conf_entries(template)
+        template_lines = template.read_text(encoding="utf-8").splitlines()
     except (OSError, TypeError, ValueError) as error:
         print(colored(f"Error: Hodo group parameter binding failed: {error}", "red"))
         sys.exit(1)
@@ -964,39 +1000,18 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
 
         is_final = suffix_type in FINAL_SUFFIXES or mode_label == "d5"
 
-        conf_target_file = (
-            conf_dir / SUB_DIR
-            / f"analyzer_run{run_num:05d}_{mode_label}_{param_suffix_head}.conf"
-        )
-        if not conf_target_file.exists():
-            example_base = era_conf_name(run_num)
-            template = resolve_conf_template(conf_dir, example_base)
-            if group_hodo_params:
-                try:
-                    calib_hodo_binding.validate_conf_entries(template)
-                except (OSError, ValueError) as error:
-                    print(colored(f"Error: Hodo group parameter binding failed: {error}", "red"))
-                    sys.exit(1)
-            shutil.copy(template, conf_target_file)
-
         buf = []
         has_d5mtx = False
-        with open(conf_target_file) as f:
-            for line in f:
-                s_list = line.split()
-                if len(s_list) > 1 and s_list[0] in PARAM_DEFS:
-                    p_key = s_list[0]
-                    if p_key == "D5MTX:":
-                        has_d5mtx = True
-                    s_list[1] = resolve_param_rel_path(p_key, param_suffix_head)
-                buf.append(s_list)
-
+        for line in template_lines:
+            fields = line.split()
+            if len(fields) > 1 and fields[0] in PARAM_DEFS:
+                has_d5mtx |= fields[0] == "D5MTX:"
+                fields[1] = resolve_param_rel_path(fields[0], param_suffix_head)
+            buf.append(fields)
         if mode_label == "d5" and not has_d5mtx:
             buf.append(["D5MTX:", resolve_param_rel_path("D5MTX:", param_suffix_head)])
-
-        with open(conf_target_file, mode="w") as f:
-            for l in buf:
-                f.write(("\t".join(str(item) for item in l) if l else "") + "\n")
+        conf_target_file = generation_dir / f"analyzer_run{run_num:05d}_{mode_label}_{label_suffix}.conf"
+        _freeze_calibration_conf(conf_target_file, buf, sources)
 
         if is_d5g4:
             root_name = f"run{run_num:05d}_D5G4.root"
@@ -1012,7 +1027,7 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
             "run_num": run_num,
             "label": f"run{run_num:05d}_{label_suffix}_{mode_label}:",
             "bin": pinned_bin,
-            "conf": f"param/conf/{SUB_DIR}/{conf_target_file.name}",
+            "conf": str(conf_target_file),
             "data": f"rawdata/run{run_num:05d}.dat",
             "root": str(actual_root_abs),
             "unit": mode["unit"],
@@ -1023,6 +1038,7 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
     runlist_target_file = (
         runlist_dir / SUB_DIR / f"{mode['yml_prefix']}_run{run_num:05d}.yml"
     )
+    _verify_calibration_sources(sources)
     write_runlist(runlist_target_file, mode, all_runs_info)
 
     display_prefix = "D5G4" if is_d5g4 else prefix
@@ -1043,16 +1059,8 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
         print(f"  - Stable Link: {symlink_path}")
 
     print(colored("\n--- Config File Content ---", "cyan"))
-    sample_suffix_head = (
-        mode.get("param_suffix_head")
-        if is_d5g4
-        else suffixes[0].split("_")[0]
-    )
-    conf_file = (
-        config.PARAM_DIR / "conf" / SUB_DIR
-        / f"analyzer_run{run_num:05d}_{mode_label}_{sample_suffix_head}.conf"
-    )
-    print(colored(f"File: {conf_file.relative_to(config.ANALYZER_DIR)}", "yellow"))
+    conf_file = Path(all_runs_info[0]["conf"])
+    print(colored(f"File: {conf_file}", "yellow"))
     with open(conf_file) as f:
         print(f.read())
 
