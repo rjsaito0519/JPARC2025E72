@@ -47,6 +47,38 @@ class CalibOutputPlanTests(unittest.TestCase):
             }},
         }, sort_keys=False), encoding="utf-8")
 
+    def test_tpchit_study_plan_matches_case_run_and_filename(self):
+        disposable = self.base / "disposable_root"
+        root = disposable / "scan-1" / "run02710" / "run02710_TPC.root"
+
+        def planned(target):
+            entry = {"bin": "./bin/TPCHit", "root": str(target)}
+            self.yml.write_text(yaml.safe_dump({"RUN": {"run02710_tpchit": entry}}),
+                                encoding="utf-8")
+            with patch.object(plan.config, "DISPOSABLE_ROOT", disposable):
+                return plan.plan_decode(self.yml)["rows"][0]
+
+        row = planned(root)
+        self.assertEqual("study-root", row["root_role"])
+        self.assertEqual("new", row["planned_action"])
+        with patch.object(plan.config, "DISPOSABLE_ROOT", disposable):
+            result = plan.plan_decode(self.yml)
+        self.assertEqual([(item["role"], item["path"]) for item in result["control_roles"]],
+                         [("study-output", str(root.parent))])
+        self.assertNotIn("run-control-and-approval-state", plan.format_plan(result))
+        self.assertFalse(disposable.exists())
+        for target in (root.with_name("run02711_TPC.root"),
+                       disposable / "scan-1" / "run02711" / root.name,
+                       disposable / ".hidden" / "run02710" / root.name,
+                       root.parent / "extra" / root.name):
+            with self.subTest(target=target):
+                self.assertEqual("unclassified-output", planned(target)["root_role"])
+        root.parent.mkdir(parents=True)
+        root.write_bytes(b"existing")
+        with patch.object(plan, "_owned_replace_receipt", return_value=True):
+            self.assertNotEqual("replace-owned", planned(root)["planned_action"])
+        self.assertEqual(b"existing", root.read_bytes())
+
     def test_effective_yaml_is_reported_and_missing_target_is_new_without_creation(self):
         root = self.scratch / "run02710" / "run02710_Hodo_hdprm_Pi.root"
         self.write_runlist(root)

@@ -100,6 +100,15 @@ def _owned_replace_receipt(row, run):
 def _root_role(path, run):
     decode = Path(config.DECODE_DIR)
     scratch = Path(config.SCRATCH_DIR)
+    disposable = Path(config.DISPOSABLE_ROOT)
+    if path.is_relative_to(disposable):
+        parts = path.relative_to(disposable).parts
+        if (run is not None and len(parts) == 3
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", parts[0])
+                and parts[1] == f"run{run:05d}"
+                and parts[2] == f"run{run:05d}_TPC.root"):
+            return "study-root"
+        return "unclassified-output"
     if path.is_relative_to(decode):
         return "canonical-final-root"
     if path.is_relative_to(scratch):
@@ -207,7 +216,13 @@ def plan_decode(runlist):
     runs = sorted({row["run"] for row in rows if row["run"] is not None})
     lane_run = runs[0] if len(runs) == 1 else None
     control_roles = []
-    if lane_run is not None:
+    if all(row["root_role"] == "study-root" for row in rows):
+        control_roles = [
+            {"role": "study-output", "path": directory,
+             "retention": "study only; no promotion"}
+            for directory in sorted({str(Path(row["root"]).parent) for row in rows})
+        ]
+    elif lane_run is not None:
         control_roles = [
             {"role": "run-control-and-approval-state",
              "path": str(Path(config.OUTPUT_DIR) / "calib" / f"run{lane_run:05d}"),
