@@ -1869,24 +1869,31 @@ def sync_coordinator_completion(run):
 
 
 #_____________________________________________________________________________
-def do_approve(cfg, note, via, user_id, expected_subject_sha=None):
-    # Serialize the complete check-and-write transaction with D5 repeat and
-    # other state operations, including CLI callers outside the Slack ops lock.
-    state, lane = resolve_approval_state(
-        cfg["run"], expected_subject_sha=expected_subject_sha,
-    )
+def _with_approval_state(cfg, expected_subject_sha, action, *args):
+    """Never apply a decision to a different lane while holding the first lock."""
+    run = cfg["run"]
+    state, lane = resolve_approval_state(run, expected_subject_sha=expected_subject_sha)
     if state is None:
-        return _do_approve_locked(cfg, note, via, user_id, expected_subject_sha)
-    with locked_path(state_path(cfg["run"], lane=lane)):
-        return _do_approve_locked(cfg, note, via, user_id, expected_subject_sha)
+        if expected_subject_sha:
+            runner.fail(f"run{run:05d}: approval subject changed; reload the latest QA message")
+        runner.fail(f"run{run:05d}: not started; no approval state")
+    with locked_path(state_path(run, lane=lane)):
+        current, current_lane = resolve_approval_state(run, expected_subject_sha=expected_subject_sha)
+        if current_lane != lane:
+            runner.fail(f"run{run:05d}: approval lane changed; reload the latest QA message")
+        return action(cfg, current, lane, expected_subject_sha, *args)
 
 
 #_____________________________________________________________________________
-def _do_approve_locked(cfg, note, via, user_id, expected_subject_sha=None):
+def do_approve(cfg, note, via, user_id, expected_subject_sha=None):
+    if via == "slack" and (not (user_id or "").strip() or not (expected_subject_sha or "").strip()):
+        runner.fail("Slack approval requires a user ID and the viewed QA subject hash")
+    return _with_approval_state(cfg, expected_subject_sha, _do_approve_locked, note, via, user_id)
+
+
+#_____________________________________________________________________________
+def _do_approve_locked(cfg, st, state_lane, expected_subject_sha, note, via, user_id):
     via = via or "cli"
-    st, state_lane = resolve_approval_state(
-        cfg["run"], expected_subject_sha=expected_subject_sha,
-    )
     if st is None:
         if expected_subject_sha:
             runner.fail(
@@ -2061,21 +2068,12 @@ def _do_approve_locked(cfg, note, via, user_id, expected_subject_sha=None):
 
 #_____________________________________________________________________________
 def do_revoke(cfg, reason, expected_subject_sha=None):
-    state, lane = resolve_approval_state(
-        cfg["run"], expected_subject_sha=expected_subject_sha,
-    )
-    if state is None:
-        return _do_revoke_locked(cfg, reason, expected_subject_sha)
-    with locked_path(state_path(cfg["run"], lane=lane)):
-        return _do_revoke_locked(cfg, reason, expected_subject_sha)
+    return _with_approval_state(cfg, expected_subject_sha, _do_revoke_locked, reason)
 
 
 #_____________________________________________________________________________
-def _do_revoke_locked(cfg, reason, expected_subject_sha=None):
+def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
     reason = (reason or "manual revoke").strip() or "manual revoke"
-    st, state_lane = resolve_approval_state(
-        cfg["run"], expected_subject_sha=expected_subject_sha,
-    )
     if st is None:
         if expected_subject_sha:
             runner.fail(

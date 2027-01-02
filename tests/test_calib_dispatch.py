@@ -38,6 +38,19 @@ class DispatchTests(unittest.TestCase):
             "CALIB_GATE_WAIT_POLL_S": "0.05",
         }
 
+    def test_slack_approval_requires_viewed_subject_and_actor(self):
+        self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)
+        self.seed_subject_files(hodo=True, dc=True)
+        path = self.primary_state_path()
+        before = path.read_bytes()
+        for flags in (("--user-id", "fixture"), ("--subject-sha", "a" * 64),
+                      ("--user-id", " ", "--subject-sha", "a" * 64)):
+            with self.subTest(flags=flags):
+                result = self.dispatch_extra("approve", "--via", "slack", *flags)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Slack approval requires", result.stdout + result.stderr)
+                self.assertEqual(path.read_bytes(), before)
+
     def seed_user_param(self):
         user_dir = self.param / "USER" / "e72"
         user_dir.mkdir(parents=True, exist_ok=True)
