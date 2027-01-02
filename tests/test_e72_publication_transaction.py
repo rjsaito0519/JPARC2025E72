@@ -301,6 +301,17 @@ class PublicationTransactionTests(unittest.TestCase):
                         dict(entry, dstin=list(reversed(mode["dstin"])))):
             with self.assertRaises(policy.PolicyError):
                 verify(changed)
+        companion = inputs / tpc.name
+        other = self.data / "run12346_TPC.root"
+        other.write_bytes(b"different run")
+        other.chmod(0o640)
+        companion.unlink()
+        companion.symlink_to(other.resolve())
+        with self.assertRaisesRegex(policy.PolicyError, "wrong DST companion input"):
+            verify(entry)
+        companion.unlink()
+        companion.symlink_to(tpc.resolve())
+        verify(entry)
         selected = inputs / legacy.name
         selected.unlink()
         selected.symlink_to(legacy)

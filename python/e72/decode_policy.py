@@ -276,6 +276,10 @@ def _check_beam_dst(entry, defaults, binary, conf, root, run, workdir):
                 raise ValueError(f"missing pinned input: {key}")
             if key == required[-1] and link.readlink() != Path(result["roots"][key.lower()]).resolve(strict=True):
                 raise ValueError(f"wrong Beam generation: {key}")
+            if key != required[-1]:
+                expected = Path(config.DATA_DIR) / f"run{run:05d}_{key}.root"
+                if link.readlink() != expected.resolve(strict=True):
+                    raise ValueError(f"wrong DST companion input for run{run:05d}: {key}")
     except (ValueError, TypeError, OSError, KeyError, RuntimeError) as exc:
         raise PolicyError(f"run{run:05d}: invalid Beam DST input: {exc}") from exc
 
