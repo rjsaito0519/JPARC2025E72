@@ -104,6 +104,20 @@ class D5WriteReviewScopeTests(unittest.TestCase):
         other.write_text(json.dumps({"status": "held"}))
         self.assertTrue(run_d5.write_ofs(1, self.row, "K"))
 
+    def assert_geometry_blocked(self, sequence):
+        self.geometry_sequence = sequence
+        code, writes, journal = self.position_pass()
+        self.assertEqual(code, run_d5.runner.EXIT_CHECK)
+        writes.assert_not_called()
+        journal.assert_not_called()
+        self.assertIn("DCGEO changed", self.reason.call_args.args[1])
+
+    def test_geometry_changed_during_measurement(self):
+        self.assert_geometry_blocked(["initial", "changed"])
+
+    def test_geometry_changed_after_judgment_before_pending(self):
+        self.assert_geometry_blocked(["initial", "initial", "changed"])
+
     def position_pass(self):
         row = dict(self.row, score=2.0, hist_path=self.root / "journal.txt",
                    apply_key="fixture", details_extra="fixture", state=run_d5.conv.WRITTEN)
@@ -116,7 +130,8 @@ class D5WriteReviewScopeTests(unittest.TestCase):
         mock.patch.object(run_d5, "layer_qa", return_value=True).start()
         mock.patch.object(run_d5, "judge_pos", return_value=run_d5.conv.WRITTEN).start()
         mock.patch.object(run_d5, "write_summary").start()
-        mock.patch.object(run_d5.conv, "file_sha256", return_value="fixture-sha").start()
+        mock.patch.object(run_d5.conv, "file_sha256", return_value="fixture-sha",
+                          side_effect=getattr(self, "geometry_sequence", None)).start()
         writes = mock.patch.object(run_d5, "write_ofs", return_value=True).start()
         journal = mock.patch.object(run_d5.conv, "record").start()
         args = SimpleNamespace(runs=[1], tol=.01, debug=False, force=False)

@@ -812,6 +812,17 @@ def do_qa(args, s):
 
 @_serialized_runs
 def do_pos(args, s):
+    fit_geometry = {run: conv.file_sha256(dcgeo_path(run, s)) for run in args.runs}
+
+    def require_fit_geometry(run):
+        current = conv.file_sha256(dcgeo_path(run, s))
+        if not current or current != fit_geometry[run]:
+            reason = f"write_blocked:d5_pos run{run:05d} DCGEO changed since fit input snapshot"
+            runner.warn(reason)
+            calib_anomaly.remember_check_reason(run, reason)
+            sys.exit(runner.EXIT_CHECK)
+        return current
+
     kaon = (s == "K")
     pos_sessions = {}
     for run in args.runs:
@@ -861,6 +872,8 @@ def do_pos(args, s):
         if not (delivered and layers_delivered):
             delivery_failed.append(run)
     if not (failed or minimax_failed or delivery_failed or args.debug):
+        for run in rows:
+            require_fit_geometry(run)
         for run, r in rows.items():
             if run not in practical_blocked:
                 r["state"] = judge_pos(run, r, s, args.tol)
@@ -897,7 +910,7 @@ def do_pos(args, s):
             blocked_writes.append(run)
             continue
         geo = dcgeo_path(run, s)
-        before = conv.file_sha256(geo)
+        before = require_fit_geometry(run)
         conv.record(
             r["hist_path"], "BLC1", r["score"], conv.PENDING,
             conv.details_with_apply(r["apply_key"], before=before, extra=r["details_extra"]),
