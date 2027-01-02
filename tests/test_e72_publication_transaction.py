@@ -193,6 +193,25 @@ class PublicationTransactionTests(unittest.TestCase):
         self.assertEqual(set(pinned["roots"]), {"bcin", "bcout", "d5"})
         for path in pinned["roots"].values():
             self.assertEqual(Path(path).parent, current.resolve())
+        from calibration.scripts import dst_create_runlist as dst
+        mode = dst.MODES["tpchit_bcout"]
+        for particle, runs, files in (("K", [12345], [evidence]), ("Pi", [12346], [evidence]),
+                                      ("Pi", [12345], []), ("Pi", [12345, 12346], [evidence, evidence])):
+            with self.subTest(particle=particle, runs=runs), self.assertRaises(ValueError):
+                dst.bind_beam_inputs(mode, runs, files, self.history, particle)
+        bound = dst.bind_beam_inputs(mode, [12345], [evidence], self.history, "Pi")
+        self.assertNotIn("beam_roots", mode)
+        tpc = self.data / "run12345_TPC.root"
+        tpc.write_bytes(b"fixture")
+        tpc.chmod(0o640)
+        legacy = self.data / "run12345_BcOut.root"
+        legacy.symlink_to(tpc)
+        inputs = dst.pin_dst_inputs(12345, bound, self.scratch)
+        self.assertEqual((inputs / legacy.name).readlink(), Path(pinned["roots"]["bcout"]))
+        self.assertEqual((inputs / tpc.name).readlink(), tpc.resolve())
+        self.assertEqual(legacy.readlink(), tpc)
+        with self.assertRaises(ValueError):
+            dst.dst_input_path(12345, mode, "BcOut")
         self.assertEqual(read_events(self.history), before)
         with patch.object(tx, "_safe_current", side_effect=[current.resolve(), None]):
             self.assertEqual(promotion.main(args + ["--resolve-beam"]), 2)

@@ -180,14 +180,64 @@ def input_exists(path: Path) -> bool:
     return path.is_file()
 
 
+BEAM_INPUTS = frozenset(("BcIn", "BcOut", "D5"))
+
+
+def beam_geometry(run_num, mode):
+    return f"param/DCGEO/{SUB_DIR}/DCGeomParam_run{run_num:05d}_{mode['particle']}"
+
+
+def bind_beam_inputs(mode, runs, evidence, history, particle):
+    if not BEAM_INPUTS.intersection(mode["dstin"]):
+        if evidence or history or particle:
+            raise ValueError("this DST mode does not consume Beam roots")
+        return mode
+    if not history or particle not in ("K", "Pi") or len(evidence) != len(runs):
+        raise ValueError("Beam DST requires --particle, --history-dir and one --beam-evidence per run")
+    import json
+    from python.e72.storage.promotion import resolve_beam
+    from python.e72.storage.publication_transaction import beam_current_path
+
+    bindings = {}
+    for path in evidence:
+        result = resolve_beam(json.loads(path.read_text(encoding="utf-8")), history)
+        run = result["run"]
+        if run not in runs or run in bindings:
+            raise ValueError(f"unexpected or repeated Beam run: {run}")
+        if beam_current_path(run, result["particle"]) != beam_current_path(run, particle):
+            raise ValueError(f"run{run:05d}: wrong Beam particle")
+        bindings[run] = result["roots"]
+    return dict(mode, particle=particle, beam_roots=bindings,
+                yml_prefix=f"{mode['yml_prefix']}_{particle}")
+
+
+def dst_input_path(run_num, mode, key):
+    if key in BEAM_INPUTS:
+        roots = mode.get("beam_roots", {}).get(run_num, {})
+        if key.lower() not in roots:
+            raise ValueError(f"run{run_num:05d}: no verified Beam input for {key}")
+        return Path(roots[key.lower()])
+    return config.DATA_DIR / f"run{run_num:05d}_{key}.root"
+
+
 def check_required_inputs(run_num: int, mode: dict) -> list:
-    missing = []
-    run_tag = f"run{run_num:05d}"
-    for key in mode["required_inputs"]:
-        path = config.DATA_DIR / f"{run_tag}_{key}.root"
-        if not input_exists(path):
-            missing.append(path)
-    return missing
+    paths = [dst_input_path(run_num, mode, key) for key in mode["required_inputs"]]
+    if mode.get("particle"):
+        paths.append(param_abs_path(beam_geometry(run_num, mode)))
+    return [path for path in paths if not input_exists(path)]
+
+
+def pin_dst_inputs(run_num, mode, generation):
+    if not BEAM_INPUTS.intersection(mode["dstin"]):
+        return config.DATA_DIR
+    targets = {key: dst_input_path(run_num, mode, key).resolve(strict=True) for key in mode["dstin"]}
+    directory = generation / "inputs"
+    directory.mkdir(mode=0o750)
+    for key, target in targets.items():
+        if not target.is_file():
+            raise ValueError(f"not a regular DST input: {target}")
+        (directory / f"run{run_num:05d}_{key}.root").symlink_to(target)
+    return directory
 
 
 def read_conf_map(conf_path: Path) -> dict:
@@ -315,6 +365,8 @@ def find_ref_conf(param_run: int, mode_label: str):
 
 
 def resolve_key_path(key: str, run_num: int, mode: dict, ref):
+    if key == "DCGEO:" and mode.get("particle"):
+        return beam_geometry(run_num, mode)
     # Tier 1: run-specific file for this run
     own = find_run_specific(key, run_num, mode["mode_label"])
     if own is not None:
@@ -400,10 +452,13 @@ def ensure_dst_conf(run_num: int, mode: dict, ref, field_off: bool = False) -> s
     sub_conf = conf_dir / SUB_DIR
     sub_conf.mkdir(parents=True, exist_ok=True)
 
-    target = sub_conf / f"analyzer_run{run_num:05d}_dst_{mode['mode_label']}.conf"
+    suffix = "_" + mode["particle"] if mode.get("particle") else ""
+    target = sub_conf / f"analyzer_run{run_num:05d}_dst_{mode['mode_label']}{suffix}.conf"
     rel = f"param/conf/{SUB_DIR}/{target.name}"
     # Do not overwrite hand-tuned run conf (optional keys / TPCPOS choice).
     if target.exists():
+        if suffix and read_conf_map(target).get("DCGEO:") != beam_geometry(run_num, mode):
+            raise ValueError(f"DCGEO does not match selected Beam particle in {target}")
         print(colored(f"Keeping existing DST conf: {target}", "cyan"))
         validate_conf(target)
         return rel
@@ -528,7 +583,7 @@ def setup_dst_run(run_num: int, mode: dict, ref, field_off: bool = False):
         "conf": conf_rel,
         "data": f"rawdata/{run_tag}.dat",
         "root": str(actual_root),
-        "dstin_root": str(config.DATA_DIR),
+        "dstin_root": str(pin_dst_inputs(run_num, mode, actual_root.parent)),
         "dstin": list(mode["dstin"]),
         "unit": mode["unit"],
         "option_key": mode["option_key"],
@@ -648,8 +703,14 @@ def main():
         "--migrate", action="store_true",
         help="Migrate standard flat dst_*.root to root/runNNNNN/runNNNNN_{TAG}.root",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Show migrate actions only")
+    parser.add_argument("--particle", choices=("K", "Pi"), help="required for BcOut or D5 inputs")
+    parser.add_argument("--beam-evidence", type=Path, action="append", default=[],
+                        help="approved Beam evidence JSON, repeat once per run")
+    parser.add_argument("--history-dir", type=Path, help="Beam approval and publication history")
+    parser.add_argument("--dry-run", action="store_true", help="check inputs without generating files")
     args = parser.parse_args()
+    if args.migrate and (args.beam_evidence or args.history_dir or args.particle):
+        parser.error("run migration separately from Beam input selection")
 
     mode = None
     if args.tpchit_bcout:
@@ -685,6 +746,10 @@ def main():
         sys.exit(1)
 
     run_nums = sorted(set(args.run_nums))
+    try:
+        mode = bind_beam_inputs(mode, run_nums, args.beam_evidence, args.history_dir, args.particle)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     if args.dry_run:
         failed = []
         for run_num in run_nums:
