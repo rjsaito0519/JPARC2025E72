@@ -222,8 +222,16 @@ class D5MainCycleTests(unittest.TestCase):
                 "--bcin-max-iter", "4", "--bcin-runlist", str(self.bcin_list)]
         if only_pass is not None:
             argv += ["--only-pass", str(only_pass)]
+
+        def bcout_snapshot():
+            from common.lib import dcgeo_scope
+            root = self.roots["BcOut"]
+            return dcgeo_scope.snapshot(self.geometry)["BcOut"], root.read_bytes(), self.embedded[root]
+
+        before = bcout_snapshot()
         with patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as error:
             align.main()
+        self.assertEqual(bcout_snapshot(), before, "D5 iteration modified BcOut")
         self.assertEqual(error.exception.code, expected)
         self.assertFalse(self.positions, "D5 position checks were not consumed")
         self.assertFalse(self.fits, "BLC1 tuning/checks were not consumed")
@@ -257,6 +265,7 @@ class D5MainCycleTests(unittest.TestCase):
             calls.append(True)
             if len(calls) == 1:
                 # Model a position-only Ofs update from the bounded translation.
+                self.events.append(("translation_apply", self.offset))
                 self.write_geometry(".02")
                 return True
             return original(*args)
@@ -265,10 +274,20 @@ class D5MainCycleTests(unittest.TestCase):
             self.run_main(0, only_pass=2)
         self.assertEqual(len(self.position_successes()), 1)
         self.assertEqual(self.position_successes()[0].args[2], "pos[pass=2]")
-        self.assertEqual([e[0] for e in self.events if e[0] == "pos"], ["pos", "pos"])
-        bcin_i = next(i for i,e in enumerate(self.events) if e[:2] == ("decode", "BcIn"))
-        verify_i = next(i for i,e in enumerate(self.events) if e[:2] == ("fit", "d5_align_verify"))
-        self.assertLess(bcin_i, verify_i, "translation closure must decode BcIn before final verification")
+        self.assertEqual(self.events, [
+            ("ref", ".01"), ("decode", "normal", ".01"),
+            ("decode", "reference", ".01"), ("pos", ".01"),
+            ("translation_apply", ".01"),
+            ("ref", ".02"), ("decode", "normal", ".02"),
+            ("decode", "reference", ".02"), ("decode", "BcIn", ".02"),
+            ("pos", ".02"), ("fit", "d5_align_verify", ".02"),
+            ("translation_no_update", ".02"),
+            ("median", 1, ".02"), ("median", 2, ".02"),
+        ])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(json.loads(self.marker.read_text())["pass"], 2)
+        for name in ("normal", "reference", "BcIn"):
+            self.assertEqual(self.embedded[self.roots[name]], self.geometry.read_text(), name)
 
     def test_existing_convergence_reverification_emits_its_own_success(self):
         self.fits = [("d5_align_verify", 0, None)]
