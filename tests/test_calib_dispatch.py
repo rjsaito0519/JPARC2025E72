@@ -1011,6 +1011,25 @@ p.write_text(json.dumps(st) + '\\n')
         self.assertEqual(state['hold']['reason'], 'mid-chain flag')
         self.assertFalse((self.root / 'next').exists())
 
+    def test_dispatch_replays_missing_approval_and_revoke_once(self):
+        self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)
+        self.seed_subject_files(hodo=True, dc=True)
+        path = self.primary_state_path()
+        for action in ("approve", "revoke"):
+            result = self.dispatch_extra(action, "--note" if action == "approve" else "--reason", "QA")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            event = json.loads(path.read_bytes())["last_approval_event"]
+            self.assertEqual(event["event"], action)
+            journal = next(p / "approval_journal.jsonl" for p in path.parents
+                           if (p / "approval_journal.jsonl").is_file())
+            lines = journal.read_bytes().splitlines(keepends=True)
+            self.assertEqual(json.loads(lines[-1]), event)
+            journal.write_bytes(b"".join(lines[:-1]))
+            for _ in range(2):
+                retry = self.dispatch_extra(action)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertEqual(journal.read_bytes(), b"".join(lines))
+
     def test_revoke_matches_saved_subject_without_decode_files(self):
         self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)
         self.seed_subject_files(hodo=True, dc=True)

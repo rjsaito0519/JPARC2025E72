@@ -1892,10 +1892,33 @@ def _resolve_revocation(run, expected_subject_sha=None):
     return matches[0] if len(matches) == 1 else (None, "")
 
 
+def _persist_decision(run, state, lane, event):
+    import uuid
+
+    row = dict(event, event_id=uuid.uuid4().hex, at=state["updated_at"], lane=lane or None)
+    state["last_approval_event"] = row
+    write_state(run, state, lane=lane)
+    calib_approval.append_approval_journal(run, row)
+
+
+def _replay_decision(run, lane, state):
+    if not isinstance(state, dict) or "last_approval_event" not in state:
+        return
+    row = state["last_approval_event"]
+    if (not isinstance(row, dict) or not row.get("event_id") or not row.get("at")
+            or row.get("lane") != (lane or None) or row.get("event") not in ("approve", "revoke")):
+        raise ValueError("invalid saved approval event")
+    calib_approval.append_approval_journal(run, row)
+
+
 def _with_approval_state(cfg, expected_subject_sha, action, *args):
     """Never apply a decision to a different lane while holding the first lock."""
     resolve = _resolve_revocation if action is _do_revoke_locked else resolve_approval_state
     run = cfg["run"]
+    # Replay before resolving: a completed revoke no longer matches an approved lane.
+    _replay_decision(run, "", read_state(run, lane=""))
+    for path in iter_lane_state_paths(run):
+        _replay_decision(run, path.parent.name, read_state_file(path))
     state, lane = resolve(run, expected_subject_sha=expected_subject_sha)
     if state is None:
         if expected_subject_sha:
@@ -1905,6 +1928,7 @@ def _with_approval_state(cfg, expected_subject_sha, action, *args):
         current, current_lane = resolve(run, expected_subject_sha=expected_subject_sha)
         if current_lane != lane:
             runner.fail(f"run{run:05d}: approval lane changed; reload the latest QA message")
+        _replay_decision(run, lane, current)
         return action(cfg, current, lane, expected_subject_sha, *args)
 
 
@@ -2026,18 +2050,16 @@ def _do_approve_locked(cfg, st, state_lane, expected_subject_sha, note, via, use
     st["status"] = calib_approval.STATUS_APPROVED
     st["finished"] = True
     st["updated_at"] = utc_now()
-    write_state(cfg["run"], st, lane=state_lane)
-    sync_hodo_group_status(
-        cfg["run"], st, "approved", exit_code=st.get("rc"),
-    )
-    calib_approval.append_approval_journal(cfg["run"], {
+    _persist_decision(cfg["run"], st, state_lane, {
         "event": "approve",
         "subject_sha": sha,
         "via": via,
         "user_id": user_id,
         "note": note,
-        "lane": state_lane or None,
     })
+    sync_hodo_group_status(
+        cfg["run"], st, "approved", exit_code=st.get("rc"),
+    )
     run_complete = sync_coordinator_completion(cfg["run"])
     sync_run_ledger(cfg["run"], st, lane=state_lane)
     if via in ("cli", "slack") and state_lane in ("hodo", "bcin", "bcout", "d5"):
@@ -2131,12 +2153,10 @@ def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
     st["finished"] = True
     previous = st.pop("approval", None)
     st["updated_at"] = utc_now()
-    write_state(cfg["run"], st, lane=state_lane)
-    calib_approval.append_approval_journal(cfg["run"], {
+    _persist_decision(cfg["run"], st, state_lane, {
         "event": "revoke",
         "subject_sha": previous.get("subject_sha") if isinstance(previous, dict) else None,
         "reason": reason,
-        "lane": state_lane or None,
     })
     sync_hodo_group_status(
         cfg["run"], st, "awaiting_final_approval", exit_code=st.get("rc"),

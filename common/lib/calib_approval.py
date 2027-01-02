@@ -261,7 +261,18 @@ def append_approval_journal(run: int, event: dict[str, Any]) -> None:
         if size and os.pread(fh.fileno(), 1, size - 1) != b"\n":
             raise ValueError(f"incomplete approval journal tail: {path}")
         os.fchmod(fh.fileno(), 0o640)
-        fh.write(payload)
+        recorded = False
+        if row.get("event_id"):
+            fh.seek(0)
+            for line in fh:
+                prior = json.loads(line)
+                if prior.get("event_id") == row["event_id"]:
+                    if prior != row:
+                        raise ValueError("conflicting approval journal event")
+                    recorded = True
+            fh.seek(0, os.SEEK_END)
+        if not recorded:
+            fh.write(payload)
         fh.flush()
         os.fsync(fh.fileno())
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
