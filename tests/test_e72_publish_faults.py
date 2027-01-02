@@ -190,6 +190,29 @@ class PublishFaultTests(unittest.TestCase):
         self.assertTrue(failed, "current directory fsync fault must be injected")
         self.assertEqual(old, Path(os.readlink(self.current)))
 
+    def test_particle_failure_does_not_switch_other_current_and_retry_recovers(self):
+        kaon = dict(self.fixture.doc,
+                    candidate=dict(self.fixture.doc["candidate"], particle="K-"),
+                    dc_group=[dict(item, particle="K-") for item in self.fixture.doc["dc_group"]])
+        pi_current = self.current
+        k_current = self.fixture.data / "run12345_DC_K.current"
+
+        def fail_after_switch(point):
+            if point == "switched":
+                raise RuntimeError("fixture Pi failure after current switch")
+
+        with self.assertRaisesRegex(RuntimeError, "fixture Pi failure"):
+            tx.publish_group(self.fixture.doc, self.fixture.history, failpoint=fail_after_switch)
+        self.assertFalse(pi_current.is_symlink())
+        self.assertFalse(k_current.is_symlink())
+
+        k_result = tx.publish_group(kaon, self.fixture.history)
+        self.assertEqual(k_current.readlink(), Path(k_result["generation"]))
+        pi_result = tx.publish_group(self.fixture.doc, self.fixture.history)
+        self.assertFalse(pi_result["recovered"])
+        self.assertEqual(pi_current.readlink(), Path(pi_result["generation"]))
+        self.assertNotEqual(k_current.readlink(), pi_current.readlink())
+
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX process semantics")
     def test_killed_after_current_switch_is_recovered_on_retry(self):
         real_link = tx._atomic_link
@@ -211,6 +234,112 @@ class PublishFaultTests(unittest.TestCase):
         result = tx.publish_group(self.fixture.doc, self.fixture.history)
         self.assertTrue(result["recovered"])
         self.assertEqual(first_target, Path(os.readlink(self.current)))
+
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX process semantics")
+    def test_same_run_different_processes_serialize_and_retry_without_cross_rollback(self):
+        from multiprocessing import Pipe, Process
+        from python.e72.workflow import locking
+
+        directory = self.fixture.scratch / ".promotion-locks"
+        held_parent, held_child = Pipe(duplex=False)
+        release_child, release_parent = Pipe(duplex=False)
+        attempted_parent, attempted_child = Pipe(duplex=False)
+        result_parent, result_child = Pipe(duplex=False)
+
+        def holder():
+            with locking.lock_run(12345, "bcin", lock_dir=directory):
+                held_child.send("held")
+                release_child.recv()
+
+        def publisher():
+            real_locked_path = locking.locked_path
+            def observe(path):
+                attempted_child.send(str(path))
+                return real_locked_path(path)
+            try:
+                with patch.object(locking, "locked_path", side_effect=observe):
+                    result_child.send(tx.publish_group(self.fixture.doc, self.fixture.history))
+            except BaseException as exc:
+                result_child.send({"error": repr(exc)})
+
+        first = Process(target=holder)
+        second = Process(target=publisher)
+        try:
+            first.start()
+            self.assertTrue(held_parent.poll(5), "lock holder did not report acquisition")
+            self.assertEqual(held_parent.recv(), "held")
+            second.start()
+            self.assertTrue(attempted_parent.poll(5), "publisher did not reach the shared lock")
+            self.assertEqual(attempted_parent.recv(), str(locking.lock_path(12345, "bcin", lock_dir=directory)))
+            self.assertTrue(second.is_alive(), "the second process must wait on the shared lock")
+            release_parent.send("release")
+            first.join(5)
+            second.join(10)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            self.assertTrue(result_parent.poll(1), "publisher did not return a result")
+            result = result_parent.recv()
+            self.assertNotIn("error", result)
+            self.assertTrue(result["published"])
+            self.assertEqual(self.current.readlink(), Path(result["generation"]))
+        finally:
+            try:
+                release_parent.send("release")
+            except (BrokenPipeError, OSError):
+                pass
+            for process in (first, second):
+                if process.is_alive():
+                    process.terminate()
+                if process.pid is not None:
+                    process.join(5)
+            for connection in (held_parent, held_child, release_child, release_parent,
+                               attempted_parent, attempted_child, result_parent, result_child):
+                connection.close()
+
+    def test_old_current_remains_readable_and_new_current_has_no_mixed_artifacts(self):
+        old = tx.publish_group(self.fixture.doc, self.fixture.history)
+        old_generation = Path(old["generation"])
+        old_bytes = {name: (old_generation / name).read_bytes()
+                     for name in ("bcin.root", "bcout.root", "d5.root", "bcin.conf", "bcin.yaml",
+                                  "bcout.conf", "bcout.yaml", "d5.conf", "d5.yaml")}
+
+        new_dir = self.fixture.scratch / "run12345" / "g2"
+        new_dir.mkdir(mode=0o750)
+        new_doc = dict(self.fixture.doc, candidate=dict(self.fixture.doc["candidate"], generation="g2"))
+        new_doc["dc_group"] = []
+        for member in self.fixture.doc["dc_group"]:
+            component = member["component"]
+            values = dict(member, generation="g2")
+            for kind, suffix in (("conf", "conf"), ("yaml", "yaml")):
+                path = new_dir / f"{component}.{suffix}"
+                path.write_text(f"new g2 {component} {kind}\n", encoding="utf-8")
+                values["artifacts"] = dict(values["artifacts"], **{
+                    kind: {"path": str(path), "sha256": tx._digest(path)}})
+            root = new_dir / f"{component}.root"
+            root.write_bytes(f"new g2 {component}\n".encode())
+            values["root_path"] = str(root)
+            values["root_sha256"] = tx._digest(root)
+            new_doc["dc_group"].append(values)
+
+        def interrupt(point):
+            if point == "prepared":
+                raise RuntimeError("stop before current switch")
+
+        with self.assertRaisesRegex(RuntimeError, "stop before current switch"):
+            tx.publish_group(new_doc, self.fixture.history, failpoint=interrupt)
+        self.assertEqual(self.current.readlink(), old_generation)
+        self.assertEqual({name: (old_generation / name).read_bytes() for name in old_bytes}, old_bytes)
+
+        result = tx.publish_group(new_doc, self.fixture.history)
+        new_generation = Path(result["generation"])
+        self.assertEqual(self.current.readlink(), new_generation)
+        expected = {f"{item['component']}.{kind}": Path(item["artifacts"][kind]["path"]).read_bytes()
+                    for item in new_doc["dc_group"] for kind in ("conf", "yaml")}
+        expected.update({f"{item['component']}.root": Path(item["root_path"]).read_bytes()
+                         for item in new_doc["dc_group"]})
+        self.assertEqual({name: (new_generation / name).read_bytes() for name in expected}, expected)
+        self.assertEqual({name: (old_generation / name).read_bytes() for name in old_bytes}, old_bytes)
 
 
 if __name__ == "__main__":
