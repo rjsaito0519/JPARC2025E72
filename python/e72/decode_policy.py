@@ -59,7 +59,12 @@ def load_runlist_yaml(raw: str | bytes):
 
 
 def _abs(value: object, workdir: Path) -> Path:
-    path = Path(str(value)).expanduser()
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise PolicyError("runlist path must be a nonempty string without NUL")
+    # Only WORKDIR expands ~. Normalizing '..' across a symlink changes the target.
+    path = Path(value)
+    if value.startswith("~") or ".." in path.parts or value.endswith(("/", "/.")):
+        raise PolicyError(f"ambiguous runlist path: {value!r}")
     return Path(os.path.abspath(path if path.is_absolute() else workdir / path))
 
 

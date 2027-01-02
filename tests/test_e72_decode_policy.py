@@ -117,6 +117,19 @@ class E72DecodePolicyTests(unittest.TestCase):
             plan = policy.inspect_runlist(self.runlist)
         self.assertEqual(str(root), plan["rows"][0]["root"])
 
+    def test_manager_paths_must_not_change_during_preflight(self):
+        root = self.scratch / "run01234" / "g1" / "run01234_Hodo_Pi.root"
+        self.write(root, "calib")
+        doc = yaml.safe_load(self.runlist.read_text(encoding="utf-8"))
+        row = next(iter(doc["RUN"].values()))
+        for field, value in (("bin", "~/bin/Hodoscope"), ("conf", "link/../analyzer.conf"),
+                             ("data", ["rawdata/run01234.dat"]), ("root", str(root) + "/")):
+            with self.subTest(field=field), patch.dict(row, {field: value}):
+                self.runlist.write_text(yaml.safe_dump(doc), encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "runlist path"):
+                    policy.inspect_runlist(self.runlist, calib=True, generation="g1")
+        self.assertFalse(root.parent.exists())
+
     def test_effective_defaults_and_run_overrides(self):
         root = self.scratch / "run01234" / "g1" / "run01234_Hodo_Pi.root"
         self.write(root, "calib")
