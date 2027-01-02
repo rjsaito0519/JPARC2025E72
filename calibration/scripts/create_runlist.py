@@ -274,39 +274,46 @@ def migrate_tpchit_root(run_num: int, dry_run: bool = False):
             print(f"         {p}")
         return False
 
-    if dest_file.exists() and dest_file.is_file():
-        if symlink_path.is_symlink() and symlink_path.resolve() == dest_file.resolve():
+    if dest_file.exists() or dest_file.is_symlink():
+        if (dest_file.is_file() and not dest_file.is_symlink()
+                and symlink_path.is_symlink()
+                and symlink_path.resolve() == dest_file.resolve()):
             print(colored(f"[OK] run {run_num:05d}: already migrated", "green"))
             return True
-        if not real_files:
-            print(colored(f"[OK] run {run_num:05d}: dest exists, fixing symlink", "green"))
-            if not dry_run:
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                if symlink_path.exists() or symlink_path.is_symlink():
-                    symlink_path.unlink()
-                os.symlink(dest_file.resolve(), symlink_path)
-                if legacy_path.exists() or legacy_path.is_symlink():
-                    legacy_path.unlink()
-            return True
+        print(colored(
+            f"[SKIP] run {run_num:05d}: canonical destination is occupied; preserving existing files and links",
+            "yellow",
+        ))
+        return False
 
     if not real_files:
         print(colored(f"[SKIP] run {run_num:05d}: no source ROOT found", "yellow"))
         return False
 
     src = real_files[0]
+    for link in (symlink_path, legacy_path):
+        if link.exists() or link.is_symlink():
+            if link.resolve() != src.resolve():
+                print(colored(
+                    f"[SKIP] run {run_num:05d}: legacy path is occupied by an unrelated file or link; preserving it",
+                    "yellow",
+                ))
+                return False
     print(colored(f"[MOVE] run {run_num:05d}: {src.name} -> {dest_file}", "cyan"))
     if dry_run:
         return True
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     if dest_file.exists() or dest_file.is_symlink():
-        dest_file.unlink()
+        print(colored(f"[SKIP] run {run_num:05d}: canonical destination appeared; preserving it", "yellow"))
+        return False
     shutil.move(str(src), str(dest_file))
 
-    for p in (symlink_path, legacy_path):
-        if p.exists() or p.is_symlink():
-            p.unlink()
+    if symlink_path.is_symlink():
+        symlink_path.unlink()
     os.symlink(dest_file.resolve(), symlink_path)
+    if legacy_path.is_symlink():
+        legacy_path.unlink()
     return True
 
 
