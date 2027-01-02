@@ -59,6 +59,38 @@ def _acl_entries(path):
     return {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
+def _verify_had_sks_access(path, gid, required):
+    path = Path(path)
+    info = path.stat()
+    entries = _acl_entries(path)
+    mask = "rwx"
+    for entry in entries:
+        if entry.startswith("mask::"):
+            mask = entry.split("::", 1)[1]
+            break
+    group_permissions = []
+    for entry in entries:
+        if entry.startswith("group:"):
+            _, group_name, permissions = entry.split(":", 2)
+            if group_name == "had_sks" or (not group_name and info.st_gid == gid):
+                group_permissions.append(permissions)
+    if not group_permissions:
+        group_permissions = [entry.split("::", 1)[1] for entry in entries
+                             if entry.startswith("other::")]
+    effective = set()
+    for permissions in group_permissions:
+        effective.update(set(permissions) & set(mask))
+    if not set(required) <= effective:
+        raise PermissionError(f"had_sks lacks effective {required} on Param history path: {path}")
+
+
+def _verify_parent_chain(path, gid):
+    for parent in reversed(Path(path).parents):
+        if not parent.is_dir():
+            raise PermissionError(f"Param history parent is not a directory: {parent}")
+        _verify_had_sks_access(parent, gid, "x")
+
+
 def _verify_history_directory(path, gid):
     path = Path(path)
     try:
@@ -69,8 +101,7 @@ def _verify_history_directory(path, gid):
     if (not stat.S_ISDIR(info.st_mode) or path.is_symlink() or info.st_gid != gid
             or mode & 0o050 != 0o050 or mode & 0o027):
         raise PermissionError(f"unsafe Param history directory: {path}")
-    if not os.access(path, os.R_OK | os.X_OK):
-        raise PermissionError(f"Param history directory is not readable/traversable: {path}")
+    _verify_had_sks_access(path, gid, "rx")
     if _acl_entries(path) != {"user::rwx", "group::r-x", "other::---"}:
         raise PermissionError(f"unexpected ACL on Param history directory: {path}")
     return True
@@ -78,11 +109,9 @@ def _verify_history_directory(path, gid):
 
 def _ensure_history_directory(path, gid):
     path = Path(path)
+    _verify_parent_chain(path, gid)
     if _verify_history_directory(path, gid):
         return
-    for parent in reversed(path.parents):
-        if not parent.is_dir() or not os.access(parent, os.X_OK):
-            raise PermissionError(f"Param history parent is not traversable: {parent}")
     try:
         path.mkdir(mode=0o2750)
     except FileExistsError:

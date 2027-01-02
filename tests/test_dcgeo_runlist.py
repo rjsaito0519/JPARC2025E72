@@ -25,6 +25,7 @@ class DcgeoRunlistTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.multiple(create.config, **paths, SUB_DIR='e72').start()
         self.template = paths['PARAM_DIR']/'DCGEO/example/DCGeomParam_e72_example'
+        patch('common.lib.param._verify_parent_chain').start()
         self.template.parent.mkdir(parents=True)
         self.template.write_text('1001 BLC2a-U1 0 0 0 0 0 0 0 .2 16 -5 .35\n')
         conf = paths['PARAM_DIR']/'conf/example/analyzer_e72_example1.conf'

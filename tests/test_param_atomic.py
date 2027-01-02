@@ -31,11 +31,12 @@ class AtomicParameterTests(unittest.TestCase):
         before = self.target.read_bytes()
         backup = self.base / "backup"
         with patch.object(param.config, "BACKUP_DIR", backup):
-            with patch.object(param.os, "fsync", side_effect=[None, OSError(errno.EDQUOT, "quota")]):
-                pf = param.ParamFile(self.target)
-                pf.update({"101-0-0": [123]}, key_len=3, start_col=3)
-                with self.assertRaises(OSError):
-                    pf.write()
+            with patch.object(param, "_verify_parent_chain"):
+                with patch.object(param.os, "fsync", side_effect=[None, OSError(errno.EDQUOT, "quota")]):
+                    pf = param.ParamFile(self.target)
+                    pf.update({"101-0-0": [123]}, key_len=3, start_col=3)
+                    with self.assertRaises(OSError):
+                        pf.write()
         self.assertEqual(before, self.target.read_bytes())
         copies = [p for p in backup.rglob("*") if p.is_file()]
         self.assertEqual(1, len(copies))
@@ -53,15 +54,16 @@ class AtomicParameterTests(unittest.TestCase):
                 return fixed
 
         with patch.object(param.config, "BACKUP_DIR", backup_root):
-            with patch.object(param, "datetime", SimpleNamespace(datetime=FixedDateTime)):
-                first = param.backup_file(self.target)
-                self.target.write_text("new parameter\n")
-                with self.assertRaises(FileExistsError):
-                    param.backup_file(self.target)
-                executable = self.base / "executable_param"
-                executable.write_text("parameter\n")
-                executable.chmod(0o740)
-                executable_copy = param.backup_file(executable)
+            with patch.object(param, "_verify_parent_chain"):
+                with patch.object(param, "datetime", SimpleNamespace(datetime=FixedDateTime)):
+                    first = param.backup_file(self.target)
+                    self.target.write_text("new parameter\n")
+                    with self.assertRaises(FileExistsError):
+                        param.backup_file(self.target)
+                    executable = self.base / "executable_param"
+                    executable.write_text("parameter\n")
+                    executable.chmod(0o740)
+                    executable_copy = param.backup_file(executable)
 
         gid = grp.getgrnam("had_sks").gr_gid
         self.assertEqual(b"original parameter\n", first.read_bytes())
@@ -73,6 +75,19 @@ class AtomicParameterTests(unittest.TestCase):
             self.assertEqual(gid, info.st_gid)
             self.assertEqual(0, info.st_mode & 0o007)
             self.assertEqual(0o050, info.st_mode & 0o050)
+
+    def test_had_sks_parent_access_uses_effective_acl_and_allows_other_rx(self):
+        path = self.base / "parent"
+        path.mkdir()
+        gid = grp.getgrnam("had_sks").gr_gid
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_gid=gid + 1)):
+            with patch.object(param, "_acl_entries", return_value={
+                    "user::rwx", "group::---", "other::r-x"}):
+                param._verify_had_sks_access(path, gid, "x")
+        with patch.object(param, "_acl_entries", return_value={
+                "user::rwx", "group:had_sks:r-x", "mask::r--", "other::r-x"}):
+            with self.assertRaises(PermissionError):
+                param._verify_had_sks_access(path, gid, "x")
 
     def test_backup_rejects_group_inaccessible_root_without_fallback(self):
         self.target.write_text("original parameter\n")
@@ -102,10 +117,11 @@ class AtomicParameterTests(unittest.TestCase):
         alias = self.base / "alias"
         alias.symlink_to(self.target.name)
         with patch.object(param.config, "BACKUP_DIR", self.base / "backup"):
-            pf = param.ParamFile(alias)
-            pf.update({"101-0-0": [123]}, key_len=3, start_col=3)
-            expected = pf.serialized_text().encode()
-            pf.write()
+            with patch.object(param, "_verify_parent_chain"):
+                pf = param.ParamFile(alias)
+                pf.update({"101-0-0": [123]}, key_len=3, start_col=3)
+                expected = pf.serialized_text().encode()
+                pf.write()
         self.assertTrue(alias.is_symlink())
         self.assertEqual(expected, self.target.read_bytes())
         self.assertEqual(0o640, self.target.stat().st_mode & 0o777)
