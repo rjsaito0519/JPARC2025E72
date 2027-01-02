@@ -418,6 +418,26 @@ class BuildSubjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not representative"):
             calib_approval.build_subject(1, st)
 
+    def test_replaced_root_with_same_token_invalidates_new_qa(self):
+        import os
+        path = self.data / "run00001_BcIn.root"
+        path.write_bytes(b"abc")
+        path.chmod(0o640)
+        original = path.stat()
+        session = qa_session.begin(1, "fixture", [], input_path=path)
+        decode = calib_approval._decode_entry(path, "BcIn")
+        self.assertTrue(qa_session.matches_input(session, decode))
+        other = self.data / "replacement.root"
+        other.write_bytes(b"xyz")
+        other.chmod(0o640)
+        os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
+        other.replace(path)
+        self.assertEqual(session["input_token"], qa_session.input_token(path))
+        self.assertFalse(qa_session.matches_input(session, decode))
+        self.assertTrue(qa_session.matches_input({"input_token": decode["token"]}, decode))
+        path.unlink()
+        self.assertFalse(qa_session.matches_input(session, decode))
+
     def test_matching_digest_does_not_hide_changed_saved_subject(self):
         current = {"families": ["d5"], "suffix": "K", "decodes": [{"token": "original"}]}
         pinned = calib_approval.subject_sha(current)

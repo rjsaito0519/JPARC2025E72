@@ -630,6 +630,7 @@ def _latest_qa_manifests(
                     "manifest": path.name,
                     "finished_at": data.get("finished_at"),
                     "input_token": data.get("input_token"),
+                    **({"input_identity": data["input_identity"]} if "input_identity" in data else {}),
                     "output_shas": [
                         {"name": o.get("name"), "sha": o.get("sha")}
                         for o in (data.get("outputs") or [])
@@ -759,7 +760,8 @@ def _qa_correspondence_missing(
             continue
         dec_key = _decode_key_for_qa(family, chamber)
         dec = decode_by_key.get(dec_key) if dec_key else None
-        if dec is None or dec.get("token") != tok:
+        if (row.get("input_identity") != data.get("input_identity")
+                or not qa_session.matches_input(data, dec)):
             missing.append(f"qa_input:{label}")
             row["checks_ok"] = False
             continue

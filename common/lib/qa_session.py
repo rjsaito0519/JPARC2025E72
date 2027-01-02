@@ -38,11 +38,29 @@ def file_sha256(path: Path | str, n: int = 16) -> str:
 
 
 #_____________________________________________________________________________
-def input_token(path: Path | str) -> str:
-    """Id of an input ROOT (name + size + mtime_ns)."""
+def input_identity(path: Path | str) -> dict[str, Any]:
+    """Detect replacement across QA and approval without hashing a large ROOT on every poll."""
     path = Path(path)
     st = path.stat()
-    return f"{path.name}:{st.st_size}:{st.st_mtime_ns}"
+    return {"token": f"{path.name}:{st.st_size}:{st.st_mtime_ns}",
+            "inode": st.st_ino, "ctime_ns": st.st_ctime_ns}
+
+
+def input_token(path: Path | str) -> str:
+    """Id of an input ROOT (name + size + mtime_ns)."""
+    return input_identity(path)["token"]
+
+
+def matches_input(manifest, decode):
+    if not decode or not manifest.get("input_token") or decode.get("token") != manifest["input_token"]:
+        return False
+    if "input_identity" not in manifest:
+        return True
+    try:
+        current = input_identity(decode["path"])
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    return current == manifest["input_identity"] and current["token"] == decode["token"]
 
 
 #_____________________________________________________________________________
@@ -67,11 +85,14 @@ def begin(
     started = _utc_now()
     exec_id = f"{started.replace(':', '').replace('-', '')}_{secrets.token_hex(4)}"
     tok = None
+    identity = None
     if input_path is not None:
         ip = Path(input_path)
         if ip.is_file():
-            tok = input_token(ip)
+            identity = input_identity(ip)
+            tok = identity["token"]
     return {
+        **({"input_identity": identity} if identity is not None else {}),
         "exec_id": exec_id,
         "run": int(run),
         "label": str(label),
@@ -223,6 +244,7 @@ def write_manifest(
         "label": session.get("label"),
         "meta": session.get("meta") or {},
         "input_token": session.get("input_token"),
+        **({"input_identity": session["input_identity"]} if "input_identity" in session else {}),
         "sources": sources,
         "outputs": outputs,
         "params": params,
