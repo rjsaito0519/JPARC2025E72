@@ -200,6 +200,11 @@ def main(argv: list[str] | None = None) -> int:
                                "identity": identity, "component": component}
                 else:
                     checked = check_promotion(document)
+                    if component in _GROUP:
+                        from .publication_transaction import _validate_group
+                        _need("root_sha256" in candidate and "artifacts" in candidate,
+                              "Beam approval requires candidate ROOT, conf and YAML bindings")
+                        _validate_group(document)
                 path = append_event(args.history_dir, {"kind": "human_approval", "decision": args.record_approval,
                     "reviewer": args.reviewer, "decision_record": args.decision_record,
                     "candidate_digest": checked["candidate_digest"], "run": checked["identity"]["run"],

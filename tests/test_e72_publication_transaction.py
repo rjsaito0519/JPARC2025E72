@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from python.e72.storage import publication_transaction as tx, promotion, publisher
 from python.e72.storage.promotion import PromotionError
-from python.e72.provenance.history import append_event
 
 
 class PublicationTransactionTests(unittest.TestCase):
@@ -37,6 +36,24 @@ class PublicationTransactionTests(unittest.TestCase):
             conf.chmod(0o640)
             yaml.chmod(0o640)
             self.doc["dc_group"].append({"component": comp, "run": 12345, "particle": "pi-", "generation": "g1", "qa": {"passed": True}, "root_path": str(path), "root_sha256": hashlib.sha256(body).hexdigest(), "artifacts": {"conf": {"path": str(conf), "sha256": hashlib.sha256(conf.read_bytes()).hexdigest()}, "yaml": {"path": str(yaml), "sha256": hashlib.sha256(yaml.read_bytes()).hexdigest()}}})
+
+    def test_group_rejects_unrelated_candidate_bindings(self):
+        first, second, _ = self.doc["dc_group"]
+        for field in ("root_path", "root_sha256", "artifacts"):
+            with self.subTest(field=field):
+                candidate = {**first, field: second[field]}
+                with self.assertRaisesRegex(PromotionError, "differs from selected"):
+                    tx.publish_group({**self.doc, "candidate": candidate}, self.history)
+        self.assertFalse((self.data / "run12345_DC.current").is_symlink())
+
+    def test_group_rejects_one_root_for_two_detectors(self):
+        first, second, _ = self.doc["dc_group"]
+        alias = self.run_dir / "duplicate.root"
+        os.link(first["root_path"], alias)
+        second.update(root_path=str(alias), root_sha256=first["root_sha256"])
+        with self.assertRaisesRegex(PromotionError, "distinct ROOT files"):
+            tx.publish_group(self.doc, self.history)
+        self.assertFalse((self.data / "run12345_DC.current").is_symlink())
 
     def test_retry_preserves_previous_after_switch_and_rejects_wrong_journal(self):
         import json
@@ -121,12 +138,30 @@ class PublicationTransactionTests(unittest.TestCase):
                     "formal_root_path": str(self.decode / "run12345" / "result.root"),
                     "dependencies": {"nodes": {"target": {"depends_on": []}}, "changes": [],
                                      "decisions": {}, "component_nodes": {"bcin": ["target"]}}}
-        digest = promotion.evidence_digest(document)
-        append_event(self.history, {"kind": "human_approval", "decision": "approve", "candidate_digest": digest})
+        import json
+        from python.e72.provenance.history import read_events
+
+        evidence = self.base / "evidence.json"
+        args = [str(evidence), "--history-dir", str(self.history)]
+        approve = args + ["--record-approval", "approve", "--reviewer", "fixture",
+                          "--decision-record", "fixture-review"]
+        wrong = {**document, "candidate": {**record, "root_sha256": "0" * 64}}
+        evidence.write_text(json.dumps(wrong), encoding="utf-8")
+        evidence.chmod(0o640)
+        self.assertEqual(promotion.main(approve), 2)
+        self.assertEqual(read_events(self.history), [])
+        evidence.write_text(json.dumps(document), encoding="utf-8")
+        self.assertEqual(promotion.main(approve), 0)
+        decision, = read_events(self.history)
+        self.assertEqual(decision["candidate_digest"], promotion.evidence_digest(document))
+        self.assertEqual(decision["decision"], "approve")
         with patch.object(publisher, "_root_healthy", return_value=True):
-            result = publisher.publish(document, self.history)
-        self.assertTrue(result["published"])
-        self.assertTrue((self.data / "run12345_DC.current").is_symlink())
+            self.assertEqual(promotion.main(args + ["--publish"]), 0)
+        current = self.data / "run12345_DC.current"
+        self.assertTrue(current.is_symlink())
+        for item in document["dc_group"]:
+            root = current / (item["component"] + ".root")
+            self.assertEqual(hashlib.sha256(root.read_bytes()).hexdigest(), item["root_sha256"])
 
     def test_group_identity_and_member_digest_are_enforced(self):
         self.doc["dc_group"][2]["particle"] = "K-"

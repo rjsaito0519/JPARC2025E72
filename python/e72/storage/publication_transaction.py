@@ -91,6 +91,11 @@ def _validate_group(document: object) -> tuple[int, str, dict[str, dict]]:
     by_component = {item.get("component"): item for item in members if isinstance(item, dict)}
     if set(by_component) != set(_COMPONENTS):
         raise PromotionError("DC group must contain exactly BcIn, BcOut and D5")
+    selected = by_component[document["component"]]
+    for field in ("root_path", "root_sha256", "artifacts"):
+        if field in identity and identity[field] != selected.get(field):
+            raise PromotionError(f"candidate {field} differs from selected DC group member")
+    seen_files = set()
     for component, item in by_component.items():
         if (item.get("run"), item.get("particle"), item.get("generation")) != (run, particle, generation):
             raise PromotionError("DC group members must have the same run, particle and generation")
@@ -104,6 +109,11 @@ def _validate_group(document: object) -> tuple[int, str, dict[str, dict]]:
         scratch = Path(config.SCRATCH_DIR).absolute() / f"run{run:05d}" / generation
         if not source.is_absolute() or source.parent != scratch or source.is_symlink() or not source.is_file():
             raise PromotionError(f"{component} candidate is outside its immutable generation")
+        info = source.stat()
+        file_id = (info.st_dev, info.st_ino)
+        if file_id in seen_files:
+            raise PromotionError("DC group members must use distinct ROOT files")
+        seen_files.add(file_id)
         if _digest(source) != expected:
             raise PromotionError(f"{component} candidate digest mismatch")
         artifacts = item.get("artifacts")
