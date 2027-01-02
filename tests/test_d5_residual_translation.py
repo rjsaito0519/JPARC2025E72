@@ -188,6 +188,35 @@ class NativeWorkflowTests(unittest.TestCase):
         if "-o" in argv:Path(argv[argv.index("-o")+1]).write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
     def run_method(self,**kw):
         return self.w.execute(2652,"K",work_dir=self.base/"work",**kw)
+    def test_other_receipt_during_evaluation_prevents_adoption(self):
+        receipt=self.w.evidence_path(2652,"K")
+        other={"state":"other_generation","budget_s_total_um":4.}
+        def evaluate(*args):
+            self.w.write(receipt,other)
+            return {"paired_rank0":100,"physical_hit_matching":False}
+        with patch.object(self.w,"paired_report",side_effect=evaluate):
+            with self.assertRaisesRegex(ValueError,"receipt or journal changed"):
+                self.run_method(apply=True)
+        self.assertEqual(self.w.read(receipt),other)
+        self.assertFalse(self.w.pending_path(2652,"K").exists())
+        self.assertEqual(self.geo.read_bytes(),self.original)
+
+    def test_journal_created_during_neutral_evaluation_is_preserved(self):
+        from common.lib import d5_alignment_proof
+        self.center=0.
+        proof=d5_alignment_proof.position_evidence_path(2652)
+        proof.parent.mkdir(parents=True,exist_ok=True);proof.write_text("{}")
+        journal=self.w.pending_path(2652,"K")
+        def load(*args,**kwargs):
+            self.w.write(journal,{"phase":"prepared"})
+            return {}
+        with patch.object(d5_alignment_proof,"load_position_evidence",side_effect=load):
+            with self.assertRaisesRegex(ValueError,"receipt or journal changed"):
+                self.run_method(apply=True)
+        self.assertEqual(self.w.read(journal),{"phase":"prepared"})
+        self.assertFalse(self.w.evidence_path(2652,"K").exists())
+        self.assertEqual(self.geo.read_bytes(),self.original)
+
     def test_repeated_apply_reuses_verified_receipt_without_new_epoch(self):
         first=self.run_method(apply=True)
         paths=(self.geo,self.w.pending_path(2652,"K"),self.w.evidence_path(2652,"K"))

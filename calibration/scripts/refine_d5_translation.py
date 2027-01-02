@@ -228,6 +228,21 @@ def persist_receipt(run,particle,result):
 def pending_path(run,particle):
     return evidence_path(run,particle).with_suffix(".pending.json")
 
+def decision_snapshot(run,particle):
+    """Bind the cumulative budget to both records under the parameter lock."""
+    records=[]
+    for path in (evidence_path(run,particle),pending_path(run,particle)):
+        require(not path.is_symlink(),"indirect D5 translation record")
+        records.append(digest(path) if path.exists() else None)
+    return tuple(records)
+
+
+def check_decision_snapshot(context):
+    identity=context["identity"]
+    require(decision_snapshot(identity["run"],identity["particle"])==context["decision_snapshot"],
+            "translation receipt or journal changed during evaluation")
+
+
 def recover_apply(run,particle,context):
     path=pending_path(run,particle)
     if not path.exists():return None
@@ -459,7 +474,9 @@ def retain_valid_baseline(run,particle,context,work,baseline,roots,result,raw_ev
                 Path(guard["txt"]),Path(guard["pdf"]),work/"probe0.metrics.json",
                 work/"probe_minus.metrics.json",work/"probe_plus.metrics.json",*roots])
             require(validate_current_receipt(run,particle,retained),"retained baseline receipt is not current")
-            if apply:retained=persist_receipt(run,particle,retained)
+            if apply:
+                check_decision_snapshot(context)
+                retained=persist_receipt(run,particle,retained)
         return retained
     except (OSError,ValueError,KeyError,TypeError) as error:
         result["baseline_retention_blocked"]=str(error)
@@ -502,6 +519,13 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
     recovery=recover_apply(run,particle,context) if apply else None
     if recovery:return recovery
     budget=0.
+    if apply:
+        with exclusive_param_lock(context["fields"]["DCGEO"]):
+            context["decision_snapshot"]=decision_snapshot(run,particle)
+            journal=pending_path(run,particle)
+            if journal.exists():
+                require(read(journal).get("phase") in ("completed","rolled_back"),
+                        "unresolved translation journal before evaluation")
     receipt=evidence_path(run,particle)
     require(not receipt.is_symlink(),"indirect translation receipt; cannot establish budget")
     if receipt.exists():
@@ -516,6 +540,7 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
         require(math.isfinite(budget) and abs(budget)<=5.,"invalid translation budget")
         if apply and old.get("identity")==identity:
             with exclusive_param_lock(context["fields"]["DCGEO"]):
+                check_decision_snapshot(context)
                 require(current_evidence(run,particle) and read(receipt)==old,
                         "current translation receipt invalid or changed; no retry")
                 return dict(old,state="existing_current_evidence",previous_state=old["state"],applied=False)
@@ -580,12 +605,17 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
             write(work/"result.json",result)
             return result
         if apply:
-            blocked,reason=run_d5.position_write_blocked(run)
-            require(not blocked,"existing manual gate blocks receipt: "+str(reason))
-            require(baseline_proof_path.read_bytes()==baseline_proof_bytes
-                    and d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)==baseline_proof,
-                    "baseline position proof changed before receipt")
-            result=persist_receipt(run,particle,result)
+            with exclusive_param_lock(source_geometry):
+                check_decision_snapshot(context)
+                require(source_context(run,particle)["identity"]==identity,"source changed before neutral receipt")
+                require(all(digest(path)==value for path,value in result["artifacts"].items()),
+                        "translation evidence changed before neutral receipt")
+                blocked,reason=run_d5.position_write_blocked(run)
+                require(not blocked,"existing manual gate blocks receipt: "+str(reason))
+                require(baseline_proof_path.read_bytes()==baseline_proof_bytes
+                        and d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)==baseline_proof,
+                        "baseline position proof changed before receipt")
+                result=persist_receipt(run,particle,result)
         return result
     s=response["q_um"][2]
     candidate=trial(context,m,work,"candidate",s)
@@ -619,6 +649,7 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
         require(source_context(run,particle)["identity"]==identity,"source changed before apply")
         from hashlib import sha256
         with exclusive_param_lock(source_geometry):
+            check_decision_snapshot(context)
             require(source_context(run,particle)["identity"]==identity,"inputs changed before atomic apply")
             before=identity["parameters"]["DCGEO"]
             original=source_geometry.read_bytes()
