@@ -377,6 +377,7 @@ struct FillResult
   TH1D* h_mmass_sel = nullptr;
   TH2D* h_sqrts_costh = nullptr;
   Long64_t n_sel = 0;
+  std::string error;
 };
 
 TH2D*
@@ -421,24 +422,42 @@ FillHistograms(TTree* t, Int_t nb_cos, Double_t xlo, Double_t xhi)
   Double_t d5_momentum = 0., cos_theta_cm = 0.;
   Int_t effective_ntTpc = 0;
 
+  struct RequiredBranch { const char* name; void* address; };
+  const RequiredBranch required[] = {
+    {"mmass", &mmass}, {"effective_ntTpc", &effective_ntTpc},
+    {"diff_angle", &diff_angle}, {"close_dist", &close_dist},
+    {"d5_momentum", &d5_momentum}, {"cos_theta_cm", &cos_theta_cm}
+  };
   t->SetBranchStatus("*", 0);
-  t->SetBranchStatus("mmass", 1);
-  t->SetBranchStatus("effective_ntTpc", 1);
-  t->SetBranchStatus("diff_angle", 1);
-  t->SetBranchStatus("close_dist", 1);
-  t->SetBranchStatus("d5_momentum", 1);
-  t->SetBranchStatus("cos_theta_cm", 1);
-
-  t->SetBranchAddress("mmass", &mmass);
-  t->SetBranchAddress("effective_ntTpc", &effective_ntTpc);
-  t->SetBranchAddress("diff_angle", &diff_angle);
-  t->SetBranchAddress("close_dist", &close_dist);
-  t->SetBranchAddress("d5_momentum", &d5_momentum);
-  t->SetBranchAddress("cos_theta_cm", &cos_theta_cm);
+  for (const auto& branch : required) {
+    if (!t->GetBranch(branch.name)) {
+      out.error = std::string("Missing required branch: ") + branch.name;
+      std::cerr << out.error << "\n";
+      t->SetBranchStatus("*", 1);
+      t->ResetBranchAddresses();
+      return out;
+    }
+    t->SetBranchStatus(branch.name, 1);
+    const Int_t status = t->SetBranchAddress(branch.name, branch.address);
+    if (status < 0) {
+      out.error = std::string("Branch type/address mismatch for: ") + branch.name
+                  + " (SetBranchAddress status " + std::to_string(status) + ")";
+      std::cerr << out.error << "\n";
+      t->SetBranchStatus("*", 1);
+      t->ResetBranchAddresses();
+      return out;
+    }
+  }
 
   const Long64_t n = t->GetEntries();
   for (Long64_t i = 0; i < n; ++i) {
-    t->GetEntry(i);
+    if (t->GetEntry(i) <= 0) {
+      out.error = "GetEntry failed at entry " + std::to_string(i);
+      std::cerr << out.error << "\n";
+      t->SetBranchStatus("*", 1);
+      t->ResetBranchAddresses();
+      return out;
+    }
     PrintProgress(i + 1, n, "fill");
 
     if (!(mmass > 0.))
@@ -545,6 +564,8 @@ main(int argc, char** argv)
   // Temporary: open acceptance with a placeholder index after fill for p mean.
   // Fill first with default [-1,1]/50, then re-project if needed — keep 50 bins.
   auto fill = FillHistograms(t, kNCosBins, -1., 1.);
+  if (!fill.error.empty())
+    return 1;
   if (fill.n_sel <= 0) {
     std::cerr << "No events after selection cut.\n";
     return 1;
