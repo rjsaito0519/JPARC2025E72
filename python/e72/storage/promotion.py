@@ -107,7 +107,7 @@ def _dependency_check(document: object, component: str) -> dict:
     return {"nodes": nodes, "impact": result["impact"], "formally_usable": True}
 
 
-def verify_slack_beam(document: dict, *, check_content: bool = True) -> None:
+def verify_slack_beam(document: dict, *, check_content: bool = True, adopted: bool = False) -> None:
     """Bind explicit lane decisions to the reviewed ROOTs, never to a Slack message alone."""
     from common.lib import calib_approval as qa, qa_session
     from .publication_transaction import beam_current_path
@@ -132,11 +132,14 @@ def verify_slack_beam(document: dict, *, check_content: bool = True) -> None:
         subject = approval.get("subject")
         _need(isinstance(subject, dict) and approval.get("subject_sha") == pins[lane] == qa.subject_sha(subject),
               f"{lane} Slack subject changed")
+        _need(beam_current_path(run, subject.get("suffix")) == beam_current_path(run, member["particle"]),
+              f"{lane} reviewed particle differs")
+        if adopted:
+            # resolve_beam has verified all nine published files. Scratch may be offline.
+            continue
         current = qa.build_subject(run, state)
         _need(not qa.subject_missing(current) and qa.approval_subject_matches(approval, current),
               f"{lane} QA is stale")
-        _need(beam_current_path(run, subject.get("suffix")) == beam_current_path(run, member["particle"]),
-              f"{lane} reviewed particle differs")
         decodes = [d for d in subject.get("decodes", []) if isinstance(d, dict)
                    and str(d.get("key")).lower() == lane]
         _need(len(decodes) == 1 and isinstance(decodes[0].get("path"), str), f"{lane} reviewed ROOT missing")
@@ -285,6 +288,8 @@ def resolve_beam(document: object, history_dir: Path) -> dict:
     _need(any(event.get("kind") == "promotion" and event.get("status") == "success"
               and event.get("transaction") == digest and event.get("current_path") == str(link)
               for event in events), "missing successful Beam publication")
+    if "slack_subjects" in document:
+        verify_slack_beam(document, adopted=True)
     _need(_safe_current(link) == generation, "Beam changed during verification")
     return {"read_only": True, "run": run, "particle": particle, "transaction": digest, "roots": roots}
 

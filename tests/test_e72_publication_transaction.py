@@ -75,6 +75,23 @@ class PublicationTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(PromotionError, "not approved"):
                 tx.publish_group(self.doc, self.history, failpoint=revoke)
             self.assertFalse((self.data / "run12345_DC_Pi.current").is_symlink())
+            with self.assertRaisesRegex(PromotionError, "not approved"):
+                promotion.verify_slack_beam(self.doc, adopted=True)
+            path.write_text(json.dumps(state), encoding="utf-8")
+            self.doc["candidate"].update(input_sha256="a" * 64, conf_sha256="b" * 64,
+                                         param_sha256="c" * 64, binary_sha256="d" * 64)
+            result = tx.publish_group(self.doc, self.history)
+            event = {"run": 12345, "component": "bcin", "candidate_digest": result["transaction"]}
+            append_event(self.history, dict(event, kind="human_approval", decision="approve"))
+            append_event(self.history, dict(event, kind="promotion", status="success",
+                                            transaction=result["transaction"], current_path=result["current_path"]))
+            self.run_dir.rename(self.scratch / "offline")
+            with patch.object(qa, "build_subject", side_effect=AssertionError("scratch reopened")):
+                resolved = promotion.resolve_beam(self.doc, self.history)
+                self.assertEqual(resolved["transaction"], result["transaction"])
+                revoke("prepared")
+                with self.assertRaisesRegex(PromotionError, "not approved"):
+                    promotion.resolve_beam(self.doc, self.history)
 
     def test_particle_switch_and_retry_preserve_other_particle_and_legacy(self):
         legacy = self.data / "run12345_DC.current"
