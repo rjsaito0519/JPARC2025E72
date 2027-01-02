@@ -181,10 +181,36 @@ class NativeWorkflowTests(unittest.TestCase):
             text="position_fit_ok 1\n"
             for key in ("dy_a","dy_b","ddxu"):text+=key+"_fit_ok 1\n"+key+"_fit_status 0\n"
             text+=f"dy_a_mm {self.position_value}\ndy_b_mm 0\ndy_a_err_mm .001\ndy_b_err_mm .001\nblc1_ab_opposite_shift_s_mm 0\n"
+            text+=f"run {argv[1]}\nbeam_flag K window (beam_flag=2)\n"
+            for key,flag in (("d5_root","--d5"),("d5ref_root","--d5ref"),("dcgeo","--dcgeo"),("matrix","--mtx")):
+                text+=f"{key} {argv[argv.index(flag)+1]}\n"
             out.write_text(text)
-        if "-o" in argv:Path(argv[argv.index("-o")+1]).write_bytes(b"%PDF- fake private QA")
+        if "-o" in argv:Path(argv[argv.index("-o")+1]).write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
     def run_method(self,**kw):
         return self.w.execute(2652,"K",work_dir=self.base/"work",**kw)
+    def test_changed_qa_after_prepare_blocks_geometry_write(self):
+        write=self.w.write
+        def change(path,data):
+            write(path,data)
+            if path==self.w.pending_path(2652,"K") and data.get("phase")=="prepared":
+                Path(data["result"]["qa_pdf"]).write_bytes(b"replaced")
+        with patch.object(self.w,"write",side_effect=change):
+            with self.assertRaisesRegex(ValueError,"translation evidence changed"):
+                self.run_method(apply=True)
+        self.assertEqual(self.geo.read_bytes(),self.original)
+        self.assertFalse(self.w.evidence_path(2652,"K").exists())
+
+    def test_third_geometry_during_receipt_is_not_overwritten(self):
+        third=self.original+b"\n# independent change\n"
+        def interrupt(*args):
+            self.geo.write_bytes(third)
+            raise OSError("receipt interrupted")
+        with patch.object(self.w,"persist_receipt",side_effect=interrupt):
+            with self.assertRaisesRegex(OSError,"receipt interrupted"):
+                self.run_method(apply=True)
+        self.assertEqual(self.geo.read_bytes(),third)
+        self.assertEqual(self.w.read(self.w.pending_path(2652,"K"))["phase"],"prepared")
+
     def test_two_native_stages_full_guards_apply_and_current_proof(self):
         result=self.run_method(apply=True)
         self.assertEqual([len(x) for x in self.calls],[3,2])

@@ -460,6 +460,21 @@ def reuse_probe(plan_path,context,events,s):
     require(receipt["native_status"]=="DONE" and Path(plan["root"]).stat().st_size==receipt["bytes"],"cache not verified DONE")
     return plan["root"]
 
+def replace_geometry(path,payload,current_sha,target_sha):
+    """Install only the pinned geometry under the caller's parameter lock."""
+    staged=path.with_name(path.name+".translation."+secrets.token_hex(12))
+    stream=staged.open("xb")
+    try:
+        with stream:
+            os.fchmod(stream.fileno(),0o640)
+            stream.write(payload);stream.flush();os.fsync(stream.fileno())
+        require(digest(staged)==target_sha,"staged geometry differs from pinned input")
+        require(not path.is_symlink() and digest(path)==current_sha,"geometry changed before replacement")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,prepare_only=False,reuse=None):
     require(type(events) is int and 0<events<=100000,"probe events must be a positive integer <=100000")
     context=source_context(run,particle);identity=context["identity"]
@@ -571,11 +586,16 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
         blocked,reason=run_d5.position_write_blocked(run)
         require(not blocked,"existing manual gate blocks translation: "+str(reason))
         require(source_context(run,particle)["identity"]==identity,"source changed before apply")
-        original=source_geometry.read_bytes();before=digest(source_geometry)
-        (work/"geometry_before_apply").write_bytes(original)
+        from hashlib import sha256
         with exclusive_param_lock(source_geometry):
             require(source_context(run,particle)["identity"]==identity,"inputs changed before atomic apply")
-            require(digest(candidate["geometry"])==candidate["geometry_sha256"],"candidate changed before apply")
+            before=identity["parameters"]["DCGEO"]
+            original=source_geometry.read_bytes()
+            require(sha256(original).hexdigest()==before,"source changed before backup")
+            proposed=Path(candidate["geometry"]).read_bytes()
+            after=candidate["geometry_sha256"]
+            require(sha256(proposed).hexdigest()==after,"candidate changed before apply")
+            (work/"geometry_before_apply").write_bytes(original)
             expected_identity=json.loads(json.dumps(identity))
             expected_identity["parameters"]["DCGEO"]=candidate["geometry_sha256"]
             pending_result=json.loads(json.dumps(result))
@@ -588,17 +608,22 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
             write(pending_path(run,particle),{"phase":"prepared","history":history,"before_identity":identity,
                   "before_sha256":before,"after_sha256":candidate["geometry_sha256"],
                   "expected_identity":expected_identity,"result":pending_result})
-            temporary=source_geometry.with_name(source_geometry.name+".translation.tmp")
+            replaced=False
             try:
-                temporary.write_bytes(Path(candidate["geometry"]).read_bytes());temporary.replace(source_geometry)
+                blocked,reason=run_d5.position_write_blocked(run)
+                require(not blocked,"manual gate changed before replacement: "+str(reason))
+                require(all(digest(path)==value for path,value in result["artifacts"].items()),
+                        "translation evidence changed before replacement")
+                require(source_context(run,particle)["identity"]==identity,"inputs changed after prepare")
+                replace_geometry(source_geometry,proposed,before,after)
+                replaced=True
                 accepted_identity=source_context(run,particle)["identity"]
-                expected_identity=json.loads(json.dumps(identity))
-                expected_identity["parameters"]["DCGEO"]=digest(source_geometry)
-                require(accepted_identity==expected_identity,"non-geometry input changed during apply")
+                require(accepted_identity==expected_identity,"input or geometry changed during apply")
                 result.update(state="applied",accepted=True,applied=True,identity=accepted_identity)
                 result=persist_receipt(run,particle,result)
             except BaseException:
-                temporary.write_bytes(original);temporary.replace(source_geometry)
+                if replaced and digest(source_geometry)==after:
+                    replace_geometry(source_geometry,original,after,before)
                 if digest(source_geometry)==before:
                     pending=read(pending_path(run,particle));pending["phase"]="rolled_back"
                     pending["reason"]="verified_geometry_rollback";write(pending_path(run,particle),pending)
