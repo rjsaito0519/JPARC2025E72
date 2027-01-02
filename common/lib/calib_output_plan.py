@@ -162,7 +162,8 @@ def plan_decode(runlist):
     """Resolve exact effective-YAML outputs without creating or modifying paths."""
     yml = Path(runlist).expanduser().resolve()
     raw = yml.read_bytes()
-    doc = yaml.safe_load(raw)
+    from python.e72.decode_policy import load_runlist_yaml
+    doc = load_runlist_yaml(raw)
     if not isinstance(doc, dict) or not isinstance(doc.get("RUN"), dict) or not doc["RUN"]:
         raise ValueError(f"effective runlist has no RUN map: {yml}")
     workdir = Path(str(doc.get("WORKDIR", config.ANALYZER_DIR))).expanduser()

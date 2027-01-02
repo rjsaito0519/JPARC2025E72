@@ -35,6 +35,29 @@ class PolicyError(ValueError):
     """The runlist cannot be proven safe for the selected output scope."""
 
 
+class _RunlistLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor):
+        # Check explicit keys before YAML merge expansion or dict assignment.
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                raise PolicyError("runlist keys must be scalar")
+            value = "<<" if key.tag == "tag:yaml.org,2002:merge" else self.construct_object(key)
+            if value in seen:
+                raise PolicyError(f"duplicate runlist key at line {key.start_mark.line + 1}")
+            seen.add(value)
+        return node
+
+
+def load_runlist_yaml(raw: str | bytes):
+    """Read one safe YAML document without silently overwriting entries."""
+    try:
+        return yaml.load(raw, Loader=_RunlistLoader)
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise PolicyError(f"invalid runlist YAML: {type(exc).__name__}") from exc
+
+
 def _abs(value: object, workdir: Path) -> Path:
     path = Path(str(value)).expanduser()
     return Path(os.path.abspath(path if path.is_absolute() else workdir / path))
@@ -168,7 +191,7 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
         raise PolicyError("study CASE must be a simple name without path components")
     source = Path(runlist).expanduser().resolve(strict=True)
     try:
-        doc = yaml.safe_load(source.read_text(encoding="utf-8"))
+        doc = load_runlist_yaml(source.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise PolicyError(f"cannot read effective runlist: {type(exc).__name__}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("RUN"), dict) or not doc["RUN"]:
@@ -302,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if not result["errors"] else 1
         source = Path(args.runlist).expanduser().resolve(strict=True)
-        doc = yaml.safe_load(source.read_text(encoding="utf-8"))
+        doc = load_runlist_yaml(source.read_text(encoding="utf-8"))
         if not isinstance(doc, dict) or not isinstance(doc.get("RUN"), dict) or not doc["RUN"]:
             raise PolicyError("effective runlist must contain a non-empty RUN mapping")
         scope = "study" if args.study is not None else "calib" if args.calib else "formal"

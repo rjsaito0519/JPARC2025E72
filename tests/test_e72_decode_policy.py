@@ -11,6 +11,29 @@ from python.e72 import decode_policy as policy
 
 
 class E72DecodePolicyTests(unittest.TestCase):
+    def test_duplicate_keys_refused_before_planning_or_submission(self):
+        from common.lib import calib_output_plan
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        for raw in ("RUN: {}\nRUN: {}\n",
+                    "RUN: {run01234: {}, run01234: {}}",
+                    "RUN: {run01234: {root: first.root, root: second.root}}",
+                    "RUN: {run01234: {max_loop: 10, max_loop: -1}}"):
+            with self.subTest(raw=raw):
+                self.runlist.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "duplicate runlist key"):
+                    calib_output_plan.plan_decode(self.runlist)
+                for option in ("--plan", "--check"):
+                    with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(policy.main([str(self.runlist), option]), 2)
+                    self.assertIn("duplicate runlist key", err.getvalue())
+                    self.assertEqual(out.getvalue(), "")
+
+    def test_yaml_merge_allows_an_explicit_override(self):
+        raw = "DEFAULT: &d {unit: 1}\nRUN: {run01234: {<<: *d, unit: 2}}"
+        self.assertEqual(policy.load_runlist_yaml(raw)["RUN"]["run01234"]["unit"], 2)
+
     def setUp(self):
         parent = Path(os.environ["TMPDIR"]).resolve(strict=True)
         allowed = (Path("/group/had/sks/Users") / getpass.getuser() / "tmp").resolve(strict=True)
