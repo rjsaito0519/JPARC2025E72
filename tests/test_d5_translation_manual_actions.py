@@ -64,7 +64,7 @@ class ManualActionsTests(unittest.TestCase):
         self.assertEqual(button["confirm"]["confirm"]["text"], "警告を承知して採用")
         text = blocks[0]["text"]["text"]
         self.assertIn(WARNING, text)
-        self.assertIn("再実行または警告付き採用", text)
+        self.assertIn("警告を確認して手動採用できます", text)
         self.assertNotIn("この周回は要確認として記録したまま次の周回へ進めます", text)
         self.assertNotIn("原因を解決して", text)
         self.assertNotIn("Refit してください", text)

@@ -1,8 +1,11 @@
 """Trace --only-pass continuation separately from final D5 convergence."""
 import json
+from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_d5_cycle_main import D5MainCycleTests
 import iterate_d5_align as align
 
@@ -10,7 +13,6 @@ import iterate_d5_align as align
 class D5IterationTrace90Tests(unittest.TestCase):
     """Reuse the existing hermetic cycle fixture without duplicating its suite."""
 
-    TEXT = D5MainCycleTests.TEXT
     setUp = D5MainCycleTests.setUp
     p = D5MainCycleTests.p
     run_main = D5MainCycleTests.run_main

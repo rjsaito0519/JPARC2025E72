@@ -276,7 +276,7 @@ class HumanApprovalChannelTests(unittest.TestCase):
                     "resolve_approval_state": lambda *a, **kw: (state, "d5"),
                     "collect_lane_statuses": lambda run: {"d5": "awaiting_final_approval"},
                     "calib_lanes": types.SimpleNamespace(lane_complete_for_deps=lambda status: True),
-                    "runner": types.SimpleNamespace(EXIT_OK=0, info=mock.Mock()),
+                    "runner": types.SimpleNamespace(EXIT_OK=0, info=mock.Mock(), warn=mock.Mock()),
                     "write_state": mock.Mock(), "sync_hodo_group_status": mock.Mock(),
                     "sync_coordinator_completion": lambda run: False, "sync_run_ledger": mock.Mock(),
                 }

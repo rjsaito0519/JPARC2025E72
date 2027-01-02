@@ -2324,6 +2324,34 @@ def exit_check_action_blocks(
     blocked_reason = continue_block_reason(int(run), hold_context)
     if is_d5_translation_exit(step_s, lane, reason):
         diagnostic = d5_translation_exit_diagnostic(run, step_s, lane, reason)
+        if "checked_no_benefit_position_pending" in reason:
+            preview = d5_manual_action_preview(run, step_s, int(index), hold_s,
+                                               lane=lane, reason=reason)
+            text = (
+                gate_context(int(run), step_s, int(index), lane=lane, suppress_next=True)
+                + "\n【D5位置確認待ち】\n" + str(diagnostic)
+            )
+            if preview:
+                text += "\nパラメータ更新は保留のままです。警告を確認して手動採用できます。\n"
+                text += preview["warning"]
+                return [{"type": "section", "text": {"type": "mrkdwn", "text": text}}, {
+                    "type": "actions", "block_id": f"calib_exit_check_{run_s}_{int(index)}",
+                    "elements": [{
+                        "type": "button", "action_id": "calib_d5_accept_warning",
+                        "text": {"type": "plain_text", "text": "警告付きで採用・完了"},
+                        "style": "primary", "value": f"{run_s}:{hold_s}:{preview['sha']}",
+                        "confirm": {
+                            "title": {"type": "plain_text", "text": "未収束のD5を手動採用"},
+                            "text": {"type": "mrkdwn", "text": (
+                                preview["warning"] + "\n現在のQAと定数を確認し、未収束の警告を残して採用します。"
+                                "収束扱いにはしません。")},
+                            "confirm": {"type": "plain_text", "text": "警告を承知して採用"},
+                            "deny": {"type": "plain_text", "text": "戻る"},
+                        },
+                    }],
+                }]
+            text += "\n警告付き採用は、現在の証跡またはQA配信を確認できないため表示しません。"
+            return [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
         if "blocked_candidate_validation" in reason:
             preview = d5_manual_action_preview(run, step_s, int(index), hold_s,
                                                lane=lane, reason=reason)

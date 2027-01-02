@@ -24,6 +24,12 @@ CURRENT_WORKFLOW_EQUIVALENCES = frozenset({
      "93eaf8496f1d07aaefabcb75dac576d642c9eed9f4aef96e524a23fd0a4d1966"),
     ("7d993c60848d814516a37ce4f217ddc63104ee82a74834861db0c86b4361d851",
      "93eaf8496f1d07aaefabcb75dac576d642c9eed9f4aef96e524a23fd0a4d1966"),
+    # 2027-01-02 seals immutable generations and retains a validated unchanged
+    # baseline. Probe/fit definitions, thresholds, and candidate writes are unchanged.
+    ("04244681d7d42239cad6e05ace79c06570b2123d5c06cdb8ddbe6754a24492bb",
+     "113054fa04baea142a99c47d39531e8ece56355c87c268153def7e7ef50d528d"),
+    ("7d993c60848d814516a37ce4f217ddc63104ee82a74834861db0c86b4361d851",
+     "113054fa04baea142a99c47d39531e8ece56355c87c268153def7e7ef50d528d"),
 })
 
 BUDGET_CODE_PAIRS = frozenset({

@@ -156,7 +156,7 @@ class RetainedBaselineTests(unittest.TestCase):
         archive=Path(evidence["receipt_generation_path"])
         current=self.w.source_context(2652,"K")["identity"]
         self.assertEqual(current["algorithm"],
-            "93eaf8496f1d07aaefabcb75dac576d642c9eed9f4aef96e524a23fd0a4d1966")
+            "113054fa04baea142a99c47d39531e8ece56355c87c268153def7e7ef50d528d")
         evidence["identity"]["algorithm"]=(
             "04244681d7d42239cad6e05ace79c06570b2123d5c06cdb8ddbe6754a24492bb")
         archived={k:v for k,v in evidence.items() if k!="receipt_generation_sha256"}
