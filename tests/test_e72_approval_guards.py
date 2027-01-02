@@ -1,0 +1,102 @@
+"""Fixture-only regression checks for E72 approval ordering and binding."""
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from python.e72.provenance.history import append_event
+from python.e72.storage import promotion, publisher
+
+
+class ApprovalGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.base.chmod(0o750)
+        self.scratch = self.base / "scratch"
+        self.decode = self.base / "decode"
+        self.data = self.base / "data"
+        self.history = self.base / "history"
+        self.candidate_dir = self.scratch / "run12345" / "g1"
+        self.candidate_dir.mkdir(parents=True, mode=0o750)
+        for directory in (self.decode / "run12345", self.data):
+            directory.mkdir(parents=True, mode=0o750)
+        self.root = self.candidate_dir / "candidate.root"
+        self.root.write_bytes(b"non-sensitive approval guard fixture")
+        self.root.chmod(0o640)
+        self.config_patch = patch.multiple(
+            promotion.config, SCRATCH_DIR=self.scratch, DECODE_DIR=self.decode, DATA_DIR=self.data
+        )
+        self.config_patch.start()
+        self.addCleanup(self.config_patch.stop)
+
+    def document(self):
+        record = {
+            "run": 12345, "particle": "pi-", "generation": "g1",
+            "input_sha256": "a" * 64, "conf_sha256": "b" * 64,
+            "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
+            "root_path": str(self.root),
+            "root_sha256": hashlib.sha256(self.root.read_bytes()).hexdigest(),
+            "qa": {"passed": True}, "machine_check": True,
+            "coverage": {"expected": 1, "segments": [{"skip": 0, "max_loop": 1,
+                "processed": 1, "saved": 1, "split_ok": True}],
+                "merge": {"ok": True}, "root": {"checked": True, "healthy": True}},
+        }
+        return {"schema": 1, "dry_run": True, "component": "tpc",
+                "candidate": record, "adopted": dict(record),
+                "formal_root_path": str(self.decode / "run12345" / "run12345_TPC.root"),
+                "data_link_path": str(self.data / "run12345_TPC.root"),
+                "dependencies": {"nodes": {"target": {"depends_on": []}}, "changes": [],
+                    "decisions": {}, "component_nodes": {"tpc": ["target"]}}}
+
+    def decision(self, document, value):
+        append_event(self.history, {"kind": "human_approval", "decision": value,
+            "reviewer": "fixture-reviewer", "decision_record": "fixture decision",
+            "candidate_digest": promotion.evidence_digest(document)})
+
+    def test_later_rejection_invalidates_prior_approval(self):
+        document = self.document()
+        self.decision(document, "approve")
+        self.decision(document, "reject")
+        with patch.object(publisher, "_root_healthy", return_value=True):
+            with self.assertRaisesRegex(promotion.PromotionError, "no human approval remains valid"):
+                publisher.publish(document, self.history)
+        self.assertFalse(Path(document["formal_root_path"]).exists())
+
+    def test_evidence_mutation_after_approval_requires_new_decision(self):
+        document = self.document()
+        self.decision(document, "approve")
+        document["candidate"]["qa"]["note"] = "changed after approval"
+        with patch.object(publisher, "_root_healthy", return_value=True):
+            with self.assertRaisesRegex(promotion.PromotionError, "no human approval remains valid"):
+                publisher.publish(document, self.history)
+        self.assertFalse(Path(document["formal_root_path"]).exists())
+
+    def test_beam_group_member_changes_the_approval_digest(self):
+        document = self.document()
+        document["component"] = "bcin"
+        document["dc_group"] = [
+            {"component": component, "run": 12345, "particle": "pi-", "generation": "g1",
+             "root_path": f"/fixture/{component}.root", "root_sha256": component[0] * 64,
+             "qa": {"passed": True}}
+            for component in ("bcin", "bcout", "d5")
+        ]
+        approved_digest = promotion.evidence_digest(document)
+        document["dc_group"][1]["root_sha256"] = "f" * 64
+        self.assertNotEqual(approved_digest, promotion.evidence_digest(document))
+
+    def test_approval_after_rejection_allows_exact_bound_evidence(self):
+        document = self.document()
+        self.decision(document, "reject")
+        self.decision(document, "approve")
+        with patch.object(publisher, "_root_healthy", return_value=True):
+            result = publisher.publish(document, self.history)
+        self.assertTrue(result["published"])
+        self.assertEqual(0o640, Path(result["formal_root_path"]).stat().st_mode & 0o777)
+
+
+if __name__ == "__main__":
+    unittest.main()

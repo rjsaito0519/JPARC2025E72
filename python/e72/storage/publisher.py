@@ -128,12 +128,12 @@ def publish(document: object, history_dir: Path) -> dict:
                 raise PromotionError("candidate ROOT sha256 does not match evidence")
             if not _root_healthy(Path(checked["candidate_root"])):
                 raise PromotionError("candidate ROOT is unhealthy")
-            approvals = [event for event in read_events(history_dir)
+            decisions = [event.get("decision") for event in read_events(history_dir)
                          if event.get("kind") == "human_approval"
                          and event.get("candidate_digest") == event_base["candidate_digest"]
-                         and event.get("decision") == "approve"]
-            if not approvals:
-                raise PromotionError("no human approval is bound to this candidate digest")
+                         and event.get("decision") in {"approve", "reject"}]
+            if not decisions or decisions[-1] != "approve":
+                raise PromotionError("no human approval remains valid for this candidate digest")
             root = Path(checked["formal_root_path"])
             alias = Path(document.get("data_link_path", _alias_for(root, Path(config.DATA_DIR))))
             if alias.parent != Path(config.DATA_DIR).absolute():
