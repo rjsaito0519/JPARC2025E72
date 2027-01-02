@@ -11,6 +11,33 @@ from python.e72.storage import promotion, publisher
 
 
 class ApprovalGuardTests(unittest.TestCase):
+    def test_cli_rejection_survives_missing_candidate_and_restoration(self):
+        import json
+        from python.e72.provenance.history import read_events
+
+        document = self.document()
+        evidence = self.base / "evidence.json"
+        evidence.write_text(json.dumps(document), encoding="utf-8")
+        evidence.chmod(0o640)
+        args = [str(evidence), "--history-dir", str(self.history), "--reviewer", "fixture",
+                "--decision-record", "fixture-review", "--record-approval"]
+        self.assertEqual(promotion.main(args + ["approve"]), 0)
+        offline = self.root.with_suffix(".offline")
+        self.root.rename(offline)
+        try:
+            self.assertEqual(promotion.main(args + ["approve"]), 2)
+            self.assertEqual(promotion.main(args + ["reject"]), 0)
+        finally:
+            offline.rename(self.root)
+        events = read_events(self.history)
+        self.assertEqual([event["decision"] for event in events], ["approve", "reject"])
+        self.assertTrue(all(event["candidate_digest"] == promotion.evidence_digest(document)
+                            for event in events))
+        with patch.object(publisher, "_root_healthy", return_value=True):
+            with self.assertRaisesRegex(promotion.PromotionError, "no human approval remains valid"):
+                publisher.publish(document, self.history)
+        self.assertFalse(Path(document["formal_root_path"]).exists())
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(self.tmp.cleanup)
