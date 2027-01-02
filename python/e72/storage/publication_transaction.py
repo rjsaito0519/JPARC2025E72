@@ -120,6 +120,27 @@ def _validate_group(document: object) -> tuple[int, str, dict[str, dict]]:
     return run, hashlib.sha256(payload).hexdigest(), by_component
 
 
+def _recover_group_journal(journal: Path, transaction: str, run: int, generation: Path) -> None:
+    """Finish a switched transaction without losing its original rollback target."""
+    if journal.is_symlink():
+        raise PromotionError("refusing symlinked group journal")
+    try:
+        prior = json.loads(journal.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PromotionError("cannot recover group publication without a valid journal") from exc
+    if (not isinstance(prior, dict) or prior.get("transaction") != transaction
+            or prior.get("run") != run or prior.get("generation") != str(generation)
+            or prior.get("phase") not in ("prepared", "committed") or "previous" not in prior):
+        raise PromotionError("group journal does not match the active publication")
+    previous = prior["previous"]
+    if previous is not None and (
+            not isinstance(previous, str) or Path(previous).parent != generation.parent
+            or Path(previous).name == ".." or Path(previous) == generation):
+        raise PromotionError("invalid previous generation in group journal")
+    if prior["phase"] == "prepared":
+        _atomic_json(journal, {**prior, "phase": "committed"})
+
+
 def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dict:
     """Stage an immutable triplet then switch one current symlink; retries recover by digest."""
     run, transaction, members = _validate_group(document)
@@ -180,7 +201,7 @@ def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dic
             stage = None
             _fsync_dir(generation.parent)
         if already_current:
-            _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "generation": str(generation), "previous": str(old_target) if old_target else None})
+            _recover_group_journal(journal, transaction, run, generation)
             return {"published": True, "recovered": True, "current_path": str(current), "generation": str(generation), "transaction": transaction}
         _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "prepared", "generation": str(generation), "previous": str(old_target) if old_target else None})
         if failpoint:

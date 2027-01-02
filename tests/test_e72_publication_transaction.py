@@ -38,6 +38,29 @@ class PublicationTransactionTests(unittest.TestCase):
             yaml.chmod(0o640)
             self.doc["dc_group"].append({"component": comp, "run": 12345, "particle": "pi-", "generation": "g1", "qa": {"passed": True}, "root_path": str(path), "root_sha256": hashlib.sha256(body).hexdigest(), "artifacts": {"conf": {"path": str(conf), "sha256": hashlib.sha256(conf.read_bytes()).hexdigest()}, "yaml": {"path": str(yaml), "sha256": hashlib.sha256(yaml.read_bytes()).hexdigest()}}})
 
+    def test_retry_preserves_previous_after_switch_and_rejects_wrong_journal(self):
+        import json
+
+        previous = self.decode / "run12345" / ".e72-publications" / "prior"
+        previous.mkdir(parents=True, mode=0o750)
+        current = self.data / "run12345_DC.current"
+        current.symlink_to(previous)
+        result = tx.publish_group(self.doc, self.history)
+        journal = self.history / "transactions" / (result["transaction"] + ".json")
+        committed = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(committed["previous"], str(previous))
+        # Simulate death after replacing current but before committing the journal.
+        tx._atomic_json(journal, {**committed, "phase": "prepared"})
+        for _ in range(2):
+            self.assertTrue(tx.publish_group(self.doc, self.history)["recovered"])
+            self.assertEqual(json.loads(journal.read_text(encoding="utf-8")), committed)
+        invalid = {**committed, "transaction": "unrelated"}
+        tx._atomic_json(journal, invalid)
+        with self.assertRaises(PromotionError):
+            tx.publish_group(self.doc, self.history)
+        self.assertEqual(json.loads(journal.read_text(encoding="utf-8")), invalid)
+        self.assertEqual(os.readlink(current), result["generation"])
+
     def test_one_current_switch_and_idempotent_retry(self):
         result = tx.publish_group(self.doc, self.history)
         current = self.data / "run12345_DC.current"
