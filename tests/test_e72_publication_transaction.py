@@ -185,6 +185,25 @@ class PublicationTransactionTests(unittest.TestCase):
         for item in document["dc_group"]:
             root = current / (item["component"] + ".root")
             self.assertEqual(hashlib.sha256(root.read_bytes()).hexdigest(), item["root_sha256"])
+        # Formal readers must not need the original scratch tree after publication.
+        self.run_dir.rename(self.scratch / "offline")
+        before = read_events(self.history)
+        self.assertEqual(promotion.main(args + ["--resolve-beam"]), 0)
+        pinned = promotion.resolve_beam(document, self.history)
+        self.assertEqual(set(pinned["roots"]), {"bcin", "bcout", "d5"})
+        for path in pinned["roots"].values():
+            self.assertEqual(Path(path).parent, current.resolve())
+        self.assertEqual(read_events(self.history), before)
+        with patch.object(tx, "_safe_current", side_effect=[current.resolve(), None]):
+            self.assertEqual(promotion.main(args + ["--resolve-beam"]), 2)
+        artifact = current.resolve() / "d5.yaml"
+        original = artifact.read_bytes()
+        artifact.write_bytes(b"modified")
+        self.assertEqual(promotion.main(args + ["--resolve-beam"]), 2)
+        artifact.write_bytes(original)
+        reject = ["reject" if word == "approve" else word for word in approve]
+        self.assertEqual(promotion.main(reject), 0)
+        self.assertEqual(promotion.main(args + ["--resolve-beam"]), 2)
 
     def test_group_identity_and_member_digest_are_enforced(self):
         self.doc["dc_group"][2]["particle"] = "K-"

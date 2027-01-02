@@ -167,10 +167,73 @@ def check_promotion(document: object, *, for_publish: bool = False) -> dict:
             "formal_root_written": False, "candidate_digest": evidence_digest(document)}
 
 
+def resolve_beam(document: object, history_dir: Path) -> dict:
+    """Pin one committed triplet without reopening any scratch input."""
+    from ..provenance.history import read_events
+    from .publication_transaction import beam_current_path, _safe_current
+
+    components = ("bcin", "bcout", "d5")
+    _need(isinstance(document, dict) and document.get("component") in components, "expected Beam evidence")
+    candidate = document.get("candidate")
+    _need(isinstance(candidate, dict), "candidate is required")
+    identity = _identity(candidate)
+    run, particle = identity["run"], identity["particle"]
+    digest = evidence_digest(document)
+    link = beam_current_path(run, particle)
+    base = Path(config.DECODE_DIR).absolute() / f"run{run:05d}"
+    generation = base / ".e72-publications" / digest
+    _need(not base.is_symlink() and not generation.parent.is_symlink()
+          and _safe_current(link) == generation, "Beam generation is not current")
+
+    def metadata(path):
+        _need(not path.is_symlink() and path.is_file(), f"missing or indirect metadata: {path}")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        _need(isinstance(value, dict), "invalid Beam metadata")
+        return value
+
+    journal = metadata(Path(history_dir) / "transactions" / f"{digest}.json")
+    _need(journal.get("phase") == "committed" and journal.get("transaction") == digest
+          and journal.get("run") == run and journal.get("generation") == str(generation),
+          "Beam transaction is not committed")
+    group = document.get("dc_group")
+    _need(isinstance(group, list) and len(group) == 3 and all(isinstance(m, dict) for m in group),
+          "invalid Beam group")
+    roots = {}
+    hashes = {}
+    for item in group:
+        name = item.get("component")
+        _need(name in components and name not in roots and item.get("run") == run
+              and item.get("particle") == particle and item.get("generation") == identity["generation"],
+              "inconsistent Beam group")
+        artifacts = item.get("artifacts")
+        _need(isinstance(artifacts, dict), "missing Beam artifacts")
+        for ext in ("root", "conf", "yaml"):
+            path = generation / f"{name}.{ext}"
+            binding = artifacts.get(ext)
+            _need(ext == "root" or isinstance(binding, dict), "missing artifact binding")
+            expected = item.get("root_sha256") if ext == "root" else binding.get("sha256")
+            _need(not path.is_symlink() and path.is_file() and _file_sha256(path) == expected,
+                  f"published artifact mismatch: {path.name}")
+        roots[name] = str(generation / f"{name}.root")
+        hashes[name] = item["root_sha256"]
+    _need(metadata(generation / "manifest.json") == {"transaction": digest, "run": run, "members": hashes},
+          "Beam manifest mismatch")
+    events = [event for event in read_events(history_dir) if event.get("candidate_digest") == digest
+              and event.get("run") == run and event.get("component") == document["component"]]
+    decisions = [event.get("decision") for event in events if event.get("kind") == "human_approval"]
+    _need(decisions and decisions[-1] == "approve", "Beam approval missing or revoked")
+    _need(any(event.get("kind") == "promotion" and event.get("status") == "success"
+              and event.get("transaction") == digest and event.get("current_path") == str(link)
+              for event in events), "missing successful Beam publication")
+    _need(_safe_current(link) == generation, "Beam changed during verification")
+    return {"read_only": True, "run": run, "particle": particle, "transaction": digest, "roots": roots}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check eligibility, record a decision, or publish an approved E72 generation")
     parser.add_argument("evidence", type=Path, help="promotion evidence JSON")
     modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--resolve-beam", action="store_true", help="verify the adopted Beam triplet and return pinned paths")
     modes.add_argument("--dry-run", action="store_true", help="check eligibility without writing")
     modes.add_argument("--publish", action="store_true", help="recheck under lock and publish")
     modes.add_argument("--record-approval", choices=("approve", "reject"), help="record an explicit human decision")
@@ -180,7 +243,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         document = json.loads(args.evidence.read_text(encoding="utf-8"))
-        if args.record_approval:
+        if args.resolve_beam:
+            if not args.history_dir:
+                parser.error("--resolve-beam requires --history-dir")
+            result = resolve_beam(document, args.history_dir)
+        elif args.record_approval:
             if not args.history_dir or not (args.reviewer or "").strip() or not (args.decision_record or "").strip():
                 parser.error("--record-approval requires --history-dir, --reviewer, and --decision-record")
             from ..provenance.history import append_event
