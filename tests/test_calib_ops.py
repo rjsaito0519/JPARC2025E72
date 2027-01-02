@@ -183,6 +183,19 @@ class CalibOpsTests(unittest.TestCase):
         self.assertIn("status ok", msg)
 
 
+    def test_revoke_forwards_slack_reviewer_and_subject(self):
+        yml = self.ops.session_yml(7)
+        yml.parent.mkdir(parents=True, exist_ok=True)
+        yml.write_text("run: 7\nsteps: []\n", encoding="utf-8")
+        with mock.patch.object(self.ops.subprocess, "run", return_value=mock.Mock(
+                returncode=0, stdout="revoked", stderr="")) as invoke:
+            ok, message = self.ops.run_dispatch("revoke", 7, user_id="U2", subject_sha="prior", reason="review")
+        self.assertTrue(ok, message)
+        cmd = invoke.call_args.args[0]
+        for flag, expected in (("--via", "slack"), ("--user-id", "U2"),
+                               ("--subject-sha", "prior"), ("--reason", "review")):
+            self.assertEqual(cmd[cmd.index(flag) + 1], expected)
+
     def test_approval_waits_for_native_exit_without_deadline(self):
         for rc in (0, 7):
             with self.subTest(returncode=rc):

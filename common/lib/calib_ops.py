@@ -716,13 +716,14 @@ def run_dispatch(
     if command == "decide" and user_id:
         cmd += ["--user-id", user_id]
     if command in ("approve", "approve-warning", "revoke"):
-        if command in ("approve", "approve-warning"):
-            cmd += ["--via", "slack"]
-            if user_id:
-                cmd += ["--user-id", str(user_id)]
-            if command == "approve-warning":
-                from . import calib_approval
-                cmd += ["--note", calib_approval.D5_TRANSLATION_WARNING_ACK_NOTE]
+        cmd += ["--via", "slack"]
+        if user_id:
+            cmd += ["--user-id", str(user_id)]
+        if command == "approve-warning":
+            from . import calib_approval
+            cmd += ["--note", calib_approval.D5_TRANSLATION_WARNING_ACK_NOTE]
+        if command == "revoke" and reason:
+            cmd += ["--reason", str(reason)]
         if subject_sha:
             cmd += ["--subject-sha", str(subject_sha)]
     if command == "hold":

@@ -2142,12 +2142,14 @@ def _do_approve_locked(cfg, st, state_lane, expected_subject_sha, note, via, use
 
 
 #_____________________________________________________________________________
-def do_revoke(cfg, reason, expected_subject_sha=None):
-    return _with_approval_state(cfg, expected_subject_sha, _do_revoke_locked, reason)
+def do_revoke(cfg, reason, expected_subject_sha=None, *, via="cli", user_id=None):
+    if via == "slack" and not (user_id or "").strip():
+        runner.fail("Slack revocation requires a user ID")
+    return _with_approval_state(cfg, expected_subject_sha, _do_revoke_locked, reason, via, user_id)
 
 
 #_____________________________________________________________________________
-def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
+def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason, via, user_id):
     reason = (reason or "manual revoke").strip() or "manual revoke"
     expected = str(expected_subject_sha or "").strip()
     if _prior_review_matches(st, state_lane, expected):
@@ -2156,6 +2158,7 @@ def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
         st["updated_at"] = utc_now()
         _persist_decision(cfg["run"], st, state_lane, {
             "event": "revoke", "subject_sha": expected, "reason": reason,
+            "via": via, "user_id": user_id,
             "revoked_event_id": previous["event_id"], "suffix": previous.get("suffix"),
         })
         runner.info(f"run{cfg['run']:05d}: prior approval revoked ({reason})")
@@ -2195,6 +2198,7 @@ def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
     st["updated_at"] = utc_now()
     _persist_decision(cfg["run"], st, state_lane, {
         "event": "revoke",
+        "via": via, "user_id": user_id,
         "subject_sha": previous.get("subject_sha") if isinstance(previous, dict) else None,
         "reason": reason,
     })
@@ -4063,7 +4067,7 @@ def main():
     if a.command == "revoke":
         if a.dry_run:
             runner.warn("--dry-run ignored for revoke")
-        do_revoke(cfg, a.reason, a.subject_sha)
+        do_revoke(cfg, a.reason, a.subject_sha, via=a.via, user_id=a.user_id)
     if a.command == "flag-channel":
         if a.dry_run:
             runner.warn("--dry-run ignored for flag-channel")
