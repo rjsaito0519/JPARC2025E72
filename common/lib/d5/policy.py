@@ -21,7 +21,7 @@ class PolicyDecision:
 
 def _finite(value) -> bool:
     try:
-        return math.isfinite(float(value))
+        return not isinstance(value, bool) and math.isfinite(float(value))
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -49,9 +49,9 @@ def evaluate_position(measurement, history: Sequence[float], settings: Mapping) 
     }
     values = {key: get(source_names[key], get(key)) for key in source_names}
     if isinstance(measurement, Mapping):
-        common_error = measurement.get("dy_err")
-        values["dy_a_err_mm"] = measurement.get("dy_err_a", common_error)
-        values["dy_b_err_mm"] = measurement.get("dy_err_b", common_error)
+        common_error = measurement.get("dy_err", measurement.get("common_dy_error_mm"))
+        values["dy_a_err_mm"] = measurement.get("dy_err_a", measurement.get("dy_a_err_mm", common_error))
+        values["dy_b_err_mm"] = measurement.get("dy_err_b", measurement.get("dy_b_err_mm", common_error))
     else:
         common_error = get("common_dy_error_mm")
     for key in ("dy_a_mm", "dy_b_mm", "dy_a_err_mm", "dy_b_err_mm", "shift_s_mm"):
@@ -112,7 +112,7 @@ def evaluate_final_residual(metrics: Mapping[str, Sequence[Mapping]], mode: str)
         rows = metrics.get(chamber)
         wanted = {(f"BLC{expected}{side}", plane) for side in ("a", "b") for plane in range(8)}
         actual = set()
-        if rows is None:
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
             reasons.append("median_unavailable")
             targets.append(chamber)
             details = metrics.get("unavailable_details", {})
@@ -120,8 +120,10 @@ def evaluate_final_residual(metrics: Mapping[str, Sequence[Mapping]], mode: str)
                 targets.append(str(details[chamber]))
             continue
         for row in rows:
+            if not isinstance(row, Mapping):
+                continue
             detector, plane = row.get("detector"), row.get("plane")
-            if isinstance(detector, str) and isinstance(plane, int):
+            if isinstance(detector, str) and isinstance(plane, int) and not isinstance(plane, bool):
                 actual.add((detector, plane))
                 value = row.get("median_um")
                 label = f"{detector}/{row.get('name', plane)}"

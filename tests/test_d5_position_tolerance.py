@@ -16,6 +16,29 @@ import run_d5 as d5
 import iterate_d5_align as align
 
 
+class D5PolicyInputTests(unittest.TestCase):
+    def test_side_errors_and_invalid_medians(self):
+        from common.lib.d5.policy import evaluate_final_residual, evaluate_position
+
+        m = dict(dy_a_mm=0.012, dy_b_mm=0.0, dy_a_err_mm=0.007, dy_b_err_mm=0.001,
+                 shift_s_mm=0.0, common_dy_error_mm=0.001)
+        result = evaluate_position(m, (), {})
+        self.assertEqual(result, evaluate_position(SimpleNamespace(**m), (), {}))
+        self.assertEqual(result.reason_codes, ("uncertain_outside_tolerance",))
+        self.assertEqual(evaluate_position(dict(m, dy_a_err_mm=None), (), {}).outcome, "check")
+        rows = {name: [dict(detector=name + side, plane=i, median_um=0.0)
+                       for side in "ab" for i in range(8)] for name in ("BLC1", "BLC2")}
+        rows["BLC1"][0]["median_um"] = 5.1
+        self.assertEqual(evaluate_final_residual(rows, "manual").outcome, "manual_review")
+        first = rows["BLC2"][0]
+        for bad in (None, dict(first, plane=False), dict(first, median_um=True)):
+            rows["BLC2"][0] = bad
+            for mode in ("manual", "automatic"):
+                decision = evaluate_final_residual(rows, mode)
+                self.assertEqual(decision.outcome, "stop")
+                self.assertEqual(set(decision.reason_codes), {"median_outside", "median_unavailable"})
+
+
 class D5HardToleranceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="d5-hard-tol-")
