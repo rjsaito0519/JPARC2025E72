@@ -235,6 +235,51 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
             "execution": "disabled; dry-run only"}
 
 
+def _check_beam_dst(entry, defaults, binary, conf, root, run, workdir):
+    """Recheck the effective input list and its approval at preflight time."""
+    contracts = {"DstTPCHitBcOutTracking": ["TPC", "BcOut"],
+                 "DstKpScattering": ["TPCHelix", "D5"],
+                 "DstTpcDedxPidSamples": ["TPCHelix", "D5"]}
+    required = contracts.get(Path(binary).name) or contracts.get(Path(binary).resolve().name)
+    keys = entry.get("dstin", defaults.get("dstin", []))
+    if required is None:
+        if not isinstance(keys, list) or any(str(k).lower() in ("bcin", "bcout", "d5") for k in keys):
+            raise PolicyError("unrecognized Beam DST input contract")
+        return
+    directory = root.parent / "inputs"
+    value = entry.get("dstin_root", defaults.get("dstin_root"))
+    if keys != required or not value or _abs(value, workdir) != directory or directory.is_symlink():
+        raise PolicyError("Beam DST requires the generation's pinned input directory and exact input order")
+    from python.e72.storage.promotion import resolve_beam
+    from python.e72.storage.publication_transaction import beam_current_path
+    try:
+        receipt = directory / "beam.json"
+        if receipt.is_symlink() or not receipt.is_file():
+            raise ValueError("missing Beam receipt")
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+        history, evidence = Path(record["history"]), Path(record["evidence"])
+        if not history.is_absolute() or not evidence.is_absolute() or not evidence.is_file():
+            raise ValueError("invalid Beam reference")
+        result = resolve_beam(json.loads(evidence.read_text(encoding="utf-8")), history)
+        particle = record["particle"]
+        if (result["run"] != run or result["transaction"] != record["transaction"]
+                or particle not in ("K", "Pi")
+                or beam_current_path(run, result["particle"]) != beam_current_path(run, particle)):
+            raise ValueError("Beam identity changed")
+        geometry = [line.split()[1:] for line in Path(conf).read_text(encoding="utf-8").splitlines()
+                    if line.split()[:1] == ["DCGEO:"]]
+        if geometry != [[f"param/DCGEO/{config.SUB_DIR}/DCGeomParam_run{run:05d}_{particle}"]]:
+            raise ValueError("DST geometry does not match the Beam particle")
+        for key in required:
+            link = directory / f"run{run:05d}_{key}.root"
+            if not link.is_symlink() or not link.is_file():
+                raise ValueError(f"missing pinned input: {key}")
+            if key == required[-1] and link.readlink() != Path(result["roots"][key.lower()]).resolve(strict=True):
+                raise ValueError(f"wrong Beam generation: {key}")
+    except (ValueError, TypeError, OSError, KeyError, RuntimeError) as exc:
+        raise PolicyError(f"run{run:05d}: invalid Beam DST input: {exc}") from exc
+
+
 def _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_roots):
     if not isinstance(entry, dict) or "root" not in entry:
         raise PolicyError(f"RUN entry {key!r} must be a mapping with root")
@@ -289,6 +334,7 @@ def _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_
         if parent == expected_parent or parent == parent.parent:
             break
         parent = parent.parent
+    _check_beam_dst(entry, defaults, binary, conf, root, run, workdir)
     lane = _lane_for_binary(binary)
     if scope == "formal":
         _verify_formal_approval(run, lane)

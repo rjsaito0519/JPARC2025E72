@@ -198,7 +198,7 @@ def bind_beam_inputs(mode, runs, evidence, history, particle):
     from python.e72.storage.promotion import resolve_beam
     from python.e72.storage.publication_transaction import beam_current_path
 
-    bindings = {}
+    bindings, receipts = {}, {}
     for path in evidence:
         result = resolve_beam(json.loads(path.read_text(encoding="utf-8")), history)
         run = result["run"]
@@ -207,7 +207,9 @@ def bind_beam_inputs(mode, runs, evidence, history, particle):
         if beam_current_path(run, result["particle"]) != beam_current_path(run, particle):
             raise ValueError(f"run{run:05d}: wrong Beam particle")
         bindings[run] = result["roots"]
-    return dict(mode, particle=particle, beam_roots=bindings,
+        receipts[run] = {"history": str(history.absolute()), "evidence": str(path.absolute()),
+                         "transaction": result["transaction"], "particle": particle}
+    return dict(mode, particle=particle, beam_roots=bindings, beam_receipts=receipts,
                 yml_prefix=f"{mode['yml_prefix']}_{particle}")
 
 
@@ -237,6 +239,10 @@ def pin_dst_inputs(run_num, mode, generation):
         if not target.is_file():
             raise ValueError(f"not a regular DST input: {target}")
         (directory / f"run{run_num:05d}_{key}.root").symlink_to(target)
+    import json
+    with (directory / "beam.json").open("x", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o640)
+        json.dump(mode["beam_receipts"][run_num], stream, sort_keys=True, allow_nan=False)
     return directory
 
 

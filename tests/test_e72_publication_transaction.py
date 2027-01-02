@@ -212,6 +212,26 @@ class PublicationTransactionTests(unittest.TestCase):
         self.assertEqual(legacy.readlink(), tpc)
         with self.assertRaises(ValueError):
             dst.dst_input_path(12345, mode, "BcOut")
+        from python.e72 import decode_policy as policy
+        conf = self.base / "dst.conf"
+        conf.write_text(f"DCGEO: {dst.beam_geometry(12345, bound)}\n", encoding="utf-8")
+        conf.chmod(0o640)
+        entry = {"dstin": mode["dstin"], "dstin_root": str(inputs)}
+        def verify(row):
+            policy._check_beam_dst(row, {}, mode["bin"], conf, self.scratch / "out.root", 12345, self.base)
+        verify(entry)
+        for changed in (dict(entry, dstin_root=str(self.data)), dict(entry, dstin=["TPC"]),
+                        dict(entry, dstin=list(reversed(mode["dstin"])))):
+            with self.assertRaises(policy.PolicyError):
+                verify(changed)
+        selected = inputs / legacy.name
+        selected.unlink()
+        selected.symlink_to(legacy)
+        with self.assertRaises(policy.PolicyError):
+            verify(entry)
+        selected.unlink()
+        selected.symlink_to(Path(pinned["roots"]["bcout"]).resolve())
+        verify(entry)
         self.assertEqual(read_events(self.history), before)
         with patch.object(tx, "_safe_current", side_effect=[current.resolve(), None]):
             self.assertEqual(promotion.main(args + ["--resolve-beam"]), 2)
