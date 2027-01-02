@@ -185,7 +185,7 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
     """Validate paths and scope without writing files or starting a decode."""
     if (calib and study is not None) or (calib and generation is None) or (not calib and generation is not None):
         raise PolicyError("--calib requires --generation; generation cannot be combined with --study or formal scope")
-    if generation is not None and not CASE_RE.fullmatch(generation):
+    if generation not in (None, "@run") and not CASE_RE.fullmatch(generation):
         raise PolicyError("calibration generation must be a simple name without path components")
     if study is not None and not CASE_RE.fullmatch(study):
         raise PolicyError("study CASE must be a simple name without path components")
@@ -308,6 +308,10 @@ def _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_
         if any(word in label for word in ("_tdc", "_drift", "_hdprm", "_t0")):
             raise PolicyError(f"formal output contains a non-final stage label: {key}")
     elif scope == "calib":
+        if generation == "@run":
+            generation = root.parent.name
+            if not re.fullmatch(r"generation[0-9]{4,}", generation) or not root.parent.is_dir():
+                raise PolicyError(f"expected an allocated generation directory for {run_tag}")
         base = Path(config.SCRATCH_DIR) / run_tag / str(generation)
         expected_parent = base
     else:
@@ -326,12 +330,13 @@ def _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_
         raise PolicyError(f"output target is already present ({state}); preserving it: {root}")
     # Inspect all ancestors so an intermediate symlink cannot redirect a
     # lexically in-scope path outside the selected storage tree.
+    storage_root = base.parent if scope == "formal" else base.parent.parent
     parent = root.parent
     while True:
         status = _status(parent)
         if status not in ("missing", "directory"):
             raise PolicyError(f"output parent is not a real directory: {parent}")
-        if parent == expected_parent or parent == parent.parent:
+        if parent == storage_root or parent == parent.parent:
             break
         parent = parent.parent
     _check_beam_dst(entry, defaults, binary, conf, root, run, workdir)
@@ -358,7 +363,8 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--calib", action="store_true", help="full-statistics calibration scratch output")
     mode.add_argument("--study", metavar="CASE", help="partial-statistics disposable study output")
-    parser.add_argument("--generation", metavar="NAME", help="required with --calib; isolate a calibration generation")
+    parser.add_argument("--generation", metavar="NAME",
+                        help="required with --calib; use @run with --check for allocated per-run generations")
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--plan", "--dry-run", action="store_true",
                          help="print the reassigned YAML plan; never submits or starts a decode")

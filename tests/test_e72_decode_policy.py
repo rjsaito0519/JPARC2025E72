@@ -68,6 +68,28 @@ class E72DecodePolicyTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
+    def test_allocated_generations_are_checked_per_run_without_writes(self):
+        rows = {}
+        for run, generation in ((1234, "generation0001"), (1235, "generation0017")):
+            tag = f"run{run:05d}"
+            data = self.data.with_name(tag + ".dat")
+            data.write_bytes(b"fixture")
+            root = self.scratch / tag / generation / f"{tag}_Hodo_Pi.root"
+            root.parent.mkdir(parents=True, mode=0o750)
+            rows[tag] = dict(root=str(root), bin=str(self.binary), conf=str(self.conf),
+                             data=str(data), unit=2500)
+        self.runlist.write_text(yaml.safe_dump({"WORKDIR": str(self.base), "RUN": rows}), encoding="utf-8")
+        args = [str(self.runlist), "--calib", "--check", "--generation"]
+        self.assertEqual(policy.main(args + ["@run"]), 0)
+        self.assertEqual(policy.main(args + ["generation0001"]), 2)
+        self.assertFalse(any(Path(row["root"]).exists() for row in rows.values()))
+        parent = self.scratch / "run01235"
+        moved = self.base / "outside"
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+        self.assertEqual(policy.main(args + ["@run"]), 2)
+        self.assertEqual(list((moved / "generation0017").iterdir()), [])
+
     def write(self, root, scope, label="run01234_Pi_hdphc_hodo:"):
         self.runlist.write_text(yaml.safe_dump({
             "WORKDIR": str(self.base),
