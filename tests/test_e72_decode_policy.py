@@ -67,6 +67,50 @@ class E72DecodePolicyTests(unittest.TestCase):
         for item in self.patches:
             item.start()
             self.addCleanup(item.stop)
+    def _check_generated_cli(self, path, rows, generation):
+        import json
+        import shutil
+        import subprocess
+        import sys
+
+        # A patch of generator.config does not cross the subprocess boundary.
+        repo = Path(__file__).resolve().parents[1]
+        isolated = self.base / ("validator_" + generation.name)
+        for package in ("bin", "python/e72", "common", "common/lib"):
+            directory = isolated / package
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "__init__.py").touch()
+        for relative in ("bin/e72-decode", "python/e72/decode_policy.py", "common/lib/config.py"):
+            shutil.copyfile(repo / relative, isolated / relative)
+        settings = isolated / "common/lib/paths.py"
+        defaults = ("from pathlib import Path\n"
+                    f"ANALYZER_DIR = Path({str(self.base)!r})\n"
+                    "PARAM_DIR = ANALYZER_DIR / 'param'\n"
+                    "DATA_DIR = OUTPUT_DIR = BACKUP_DIR = WORK_DIR = ANALYZER_DIR\n"
+                    "DECODE_DIR = DATA_DIR / 'root'\n"
+                    "DISPOSABLE_ROOT = DATA_DIR / 'disposable_root'\n")
+        before = path.read_bytes()
+
+        def check(scratch):
+            settings.write_text(defaults + f"SCRATCH_DIR = Path({str(scratch)!r})\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-B", str(isolated / "bin/e72-decode"), "--calib", "--check",
+                 "--generation", "@run", str(path)], cwd=self.base, text=True, timeout=20,
+                capture_output=True, env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+            self.assertEqual(path.read_bytes(), before)
+            for row in rows.values():
+                self.assertFalse(os.path.lexists(row["root"]))
+            return result
+
+        rejected = check(self.base / "wrong_scratch")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("ROOT path escapes selected calib directory", rejected.stdout + rejected.stderr)
+        accepted = check(self.scratch)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr + accepted.stdout)
+        report = json.loads(accepted.stdout)
+        self.assertEqual(report["errors"], [])
+        self.assertCountEqual([(r["root"], r["conf"]) for r in report["rows"]],
+                              [(r["root"], r["conf"]) for r in rows.values()])
 
     def test_calibration_yaml_pins_stage_conf_and_inputs(self):
         from calibration.scripts import create_runlist as generator
@@ -99,6 +143,7 @@ class E72DecodePolicyTests(unittest.TestCase):
                 path, _, _ = generator.setup_calibration_run(1234, mode, ["Pi_tdc", "Pi_resi"], None, None)
                 rows = yaml.safe_load(path.read_text(encoding="utf-8"))["RUN"]
                 self.assertEqual(len(rows), 2)
+                self._check_generated_cli(path, rows, generation)
                 for row in rows.values():
                     conf = Path(row["conf"])
                     self.assertEqual(conf.parent, generation)
