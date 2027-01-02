@@ -1011,6 +1011,22 @@ p.write_text(json.dumps(st) + '\\n')
         self.assertEqual(state['hold']['reason'], 'mid-chain flag')
         self.assertFalse((self.root / 'next').exists())
 
+    def test_revoke_matches_saved_subject_without_decode_files(self):
+        self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)
+        self.seed_subject_files(hodo=True, dc=True)
+        approved = self.dispatch_extra("approve", "--note", "reviewed")
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        path = self.primary_state_path()
+        before = path.read_bytes()
+        digest = json.loads(before)["approval"]["subject_sha"]
+        self.data.rename(self.data.with_name("offline_decode"))
+        wrong = self.dispatch_extra("revoke", "--subject-sha", digest + "0")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertEqual(path.read_bytes(), before)
+        result = self.dispatch_extra("revoke", "--subject-sha", digest)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(path.read_bytes())["status"], "awaiting_final_approval")
+
     def test_approve_and_revoke(self):
         state = self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)
         self.assertTrue(state['finished'])

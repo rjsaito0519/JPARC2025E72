@@ -1869,16 +1869,40 @@ def sync_coordinator_completion(run):
 
 
 #_____________________________________________________________________________
+def _resolve_revocation(run, expected_subject_sha=None):
+    """Match the saved decision even if the original QA files are offline."""
+    if expected_subject_sha is None:
+        return resolve_approval_state(run)
+    expected = str(expected_subject_sha).strip()
+    if not expected:
+        return None, ""
+    rows = [("", read_state(run, lane=""))]
+    rows.extend((path.parent.name, read_state_file(path)) for path in iter_lane_state_paths(run))
+    matches = []
+    for lane, state in rows:
+        if not isinstance(state, dict) or state.get("status") != calib_approval.STATUS_APPROVED:
+            continue
+        saved = state.get("approval")
+        if not isinstance(saved, dict) or saved.get("subject_sha") != expected:
+            continue
+        subject = saved.get("subject")
+        if not isinstance(subject, dict) or calib_approval.subject_sha(subject) != expected:
+            return None, ""
+        matches.append((state, lane))
+    return matches[0] if len(matches) == 1 else (None, "")
+
+
 def _with_approval_state(cfg, expected_subject_sha, action, *args):
     """Never apply a decision to a different lane while holding the first lock."""
+    resolve = _resolve_revocation if action is _do_revoke_locked else resolve_approval_state
     run = cfg["run"]
-    state, lane = resolve_approval_state(run, expected_subject_sha=expected_subject_sha)
+    state, lane = resolve(run, expected_subject_sha=expected_subject_sha)
     if state is None:
         if expected_subject_sha:
             runner.fail(f"run{run:05d}: approval subject changed; reload the latest QA message")
         runner.fail(f"run{run:05d}: not started; no approval state")
     with locked_path(state_path(run, lane=lane)):
-        current, current_lane = resolve_approval_state(run, expected_subject_sha=expected_subject_sha)
+        current, current_lane = resolve(run, expected_subject_sha=expected_subject_sha)
         if current_lane != lane:
             runner.fail(f"run{run:05d}: approval lane changed; reload the latest QA message")
         return action(cfg, current, lane, expected_subject_sha, *args)
@@ -2105,11 +2129,12 @@ def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
         sys.exit(runner.EXIT_OK)
     st["status"] = calib_approval.STATUS_AWAITING
     st["finished"] = True
-    st.pop("approval", None)
+    previous = st.pop("approval", None)
     st["updated_at"] = utc_now()
     write_state(cfg["run"], st, lane=state_lane)
     calib_approval.append_approval_journal(cfg["run"], {
         "event": "revoke",
+        "subject_sha": previous.get("subject_sha") if isinstance(previous, dict) else None,
         "reason": reason,
         "lane": state_lane or None,
     })
