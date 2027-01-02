@@ -153,9 +153,9 @@ def _recover_group_journal(journal: Path, transaction: str, run: int, generation
 
 def beam_current_path(run: int, particle: str) -> Path:
     """Never fall back to the legacy particle-independent DC pointer."""
-    if particle in ("K", "K-", "k", "k-"):
+    if particle in ("K", "K-", "k", "k-", "kaon"):
         suffix = "K"
-    elif particle in ("Pi", "Pi-", "pi", "pi-"):
+    elif particle in ("Pi", "Pi-", "pi", "pi-", "pion"):
         suffix = "Pi"
     else:
         raise PromotionError("Beam publication requires a K or Pi particle")

@@ -93,6 +93,14 @@ class PublicationTransactionTests(unittest.TestCase):
                 with self.assertRaisesRegex(PromotionError, "not approved"):
                     promotion.resolve_beam(self.doc, self.history)
 
+    def test_qa_particle_names_choose_the_same_link_as_param_suffixes(self):
+        for suffix, names in (("K", ("K", "K-", "k", "k-", "kaon")),
+                              ("Pi", ("Pi", "Pi-", "pi", "pi-", "pion"))):
+            for name in names:
+                with self.subTest(name=name):
+                    link = tx.beam_current_path(12345, name)
+                    self.assertEqual(link.name, f"run12345_DC_{suffix}.current")
+
     def test_particle_switch_and_retry_preserve_other_particle_and_legacy(self):
         legacy = self.data / "run12345_DC.current"
         legacy.symlink_to("unmanaged")
