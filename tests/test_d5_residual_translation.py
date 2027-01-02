@@ -188,6 +188,29 @@ class NativeWorkflowTests(unittest.TestCase):
         if "-o" in argv:Path(argv[argv.index("-o")+1]).write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
     def run_method(self,**kw):
         return self.w.execute(2652,"K",work_dir=self.base/"work",**kw)
+    def test_repeated_apply_reuses_verified_receipt_without_new_epoch(self):
+        first=self.run_method(apply=True)
+        paths=(self.geo,self.w.pending_path(2652,"K"),self.w.evidence_path(2652,"K"))
+        snapshot=[(p.stat().st_ino,p.read_bytes()) for p in paths]
+        for _ in range(2):
+            result=self.run_method(apply=True)
+            self.assertEqual(result["state"],"existing_current_evidence")
+            self.assertEqual(result["previous_state"],"applied")
+            self.assertFalse(result["applied"])
+            self.assertEqual(result["budget_s_total_um"],first["budget_s_total_um"])
+            self.assertEqual([(p.stat().st_ino,p.read_bytes()) for p in paths],snapshot)
+            self.assertEqual(len(self.calls),2)
+
+    def test_unknown_policy_does_not_reset_budget(self):
+        path=self.w.evidence_path(2652,"K")
+        self.w.write(path,{"policy":"unknown","budget_s_total_um":4.})
+        before=path.read_bytes()
+        with self.assertRaisesRegex(ValueError,"budget cannot be reset"):
+            self.run_method(apply=True)
+        self.assertFalse(self.calls)
+        self.assertEqual(path.read_bytes(),before)
+        self.assertEqual(self.geo.read_bytes(),self.original)
+
     def test_prepare_and_apply_conflict_before_recovery(self):
         with patch.object(self.w,"source_context",side_effect=AssertionError("input read")):
             with self.assertRaisesRegex(ValueError,"mutually exclusive"):

@@ -502,13 +502,23 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
     recovery=recover_apply(run,particle,context) if apply else None
     if recovery:return recovery
     budget=0.
-    if evidence_path(run,particle).exists():
-        old=read(evidence_path(run,particle))
-        if old.get("policy")==POLICY:
-            require(d5_evidence_receipt.valid_previous_budget(run,particle,old,identity),
-                    "previous evidence missing; translation budget cannot be reset")
-            budget=float(old.get("budget_s_total_um",0.))
-    require(math.isfinite(budget) and abs(budget)<=5.,"invalid translation budget")
+    receipt=evidence_path(run,particle)
+    require(not receipt.is_symlink(),"indirect translation receipt; cannot establish budget")
+    if receipt.exists():
+        old=read(receipt)
+        require(isinstance(old,dict) and old.get("policy")==POLICY,
+                "unknown translation policy; budget cannot be reset")
+        require(d5_evidence_receipt.valid_previous_budget(run,particle,old,identity),
+                "previous evidence missing; translation budget cannot be reset")
+        raw_budget=old.get("budget_s_total_um")
+        require(type(raw_budget) in (int,float),"invalid translation budget")
+        budget=float(raw_budget)
+        require(math.isfinite(budget) and abs(budget)<=5.,"invalid translation budget")
+        if apply and old.get("identity")==identity:
+            with exclusive_param_lock(context["fields"]["DCGEO"]):
+                require(current_evidence(run,particle) and read(receipt)==old,
+                        "current translation receipt invalid or changed; no retry")
+                return dict(old,state="existing_current_evidence",previous_state=old["state"],applied=False)
     work,generation=generation_work_dir(run,particle,identity,events,requested=work_dir)
     m=snapshot(context,work)
     source_geometry=context["fields"]["DCGEO"];baseline=run_d5.d5_root(run,particle)
