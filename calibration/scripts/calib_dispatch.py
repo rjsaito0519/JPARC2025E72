@@ -635,7 +635,18 @@ def write_state(run, payload, *, lane=None):
     path = state_path(run, lane=lane)
     path.parent.mkdir(parents=True, exist_ok=True)
     from common.lib import calib_recovery
-    write_json(path, calib_recovery.stamp_state(path, payload))
+    with locked_path(path):
+        if payload.get("status") in ("running", "stopped"):
+            # Fresh step payloads do not include the preceding decision. Never copy
+            # approval status or QA inputs into the new scratch generation.
+            previous = read_state_file(path) if path.is_file() else None
+            payload = dict(payload)
+            payload.pop("last_approval_event", None)
+            if isinstance(previous, dict) and previous.get("status") in ("approved", "running", "stopped"):
+                event = previous.get("last_approval_event")
+                if isinstance(event, dict) and event.get("event") == "approve":
+                    payload["last_approval_event"] = event
+        write_json(path, calib_recovery.stamp_state(path, payload))
     return path
 
 
@@ -2053,6 +2064,7 @@ def _do_approve_locked(cfg, st, state_lane, expected_subject_sha, note, via, use
     _persist_decision(cfg["run"], st, state_lane, {
         "event": "approve",
         "subject_sha": sha,
+        "suffix": subject.get("suffix"),
         "via": via,
         "user_id": user_id,
         "note": note,

@@ -89,6 +89,17 @@ class PublicationTransactionTests(unittest.TestCase):
             with patch.object(qa, "build_subject", side_effect=AssertionError("scratch reopened")):
                 resolved = promotion.resolve_beam(self.doc, self.history)
                 self.assertEqual(resolved["transaction"], result["transaction"])
+                journal = self.base / "calib/run12345/approval_journal.jsonl"
+                decision = dict(event="approve", event_id="qa1", lane=lane, via="slack", user_id="fixture",
+                                subject_sha=pins[lane], suffix="Pi", at="2026-12-01T00:00:00Z")
+                journal.write_text(json.dumps(decision) + "\n", encoding="utf-8")
+                for status in ("running", "stopped"):
+                    path.write_text(json.dumps(dict(status=status, last_approval_event=decision)), encoding="utf-8")
+                    self.assertEqual(promotion.resolve_beam(self.doc, self.history)["transaction"], result["transaction"])
+                with journal.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(dict(decision, event="revoke", event_id="qa2")) + "\n")
+                with self.assertRaisesRegex(PromotionError, "not approved in journal"):
+                    promotion.resolve_beam(self.doc, self.history)
                 revoke("prepared")
                 with self.assertRaisesRegex(PromotionError, "not approved"):
                     promotion.resolve_beam(self.doc, self.history)

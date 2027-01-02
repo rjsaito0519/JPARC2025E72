@@ -124,6 +124,29 @@ def verify_slack_beam(document: dict, *, check_content: bool = True, adopted: bo
         raw = path.read_bytes()
         snapshots[path] = raw
         state = json.loads(raw)
+        if adopted and isinstance(state, dict) and state.get("status") in ("running", "stopped"):
+            # A scratch rerun cannot authorize a switch. Retain only the pinned decision.
+            event = state.get("last_approval_event")
+            _need(not state.get("hold") and not state.get("unverified") and isinstance(event, dict)
+                  and event.get("event_id") and event.get("event") == "approve" and event.get("lane") == lane
+                  and event.get("via") == "slack" and str(event.get("user_id") or "").strip()
+                  and event.get("subject_sha") == pins[lane] and pins[lane], f"{lane} is not approved")
+            _need(beam_current_path(run, event.get("suffix")) == beam_current_path(run, member["particle"]),
+                  f"{lane} reviewed particle differs")
+            journal = directory.parent / "approval_journal.jsonl"
+            _need(journal.is_file() and not journal.is_symlink(), "missing approval journal")
+            if journal not in snapshots:
+                snapshots[journal] = journal.read_bytes()
+            history = snapshots[journal]
+            _need(history.endswith(b"\n"), "incomplete approval journal")
+            latest = None
+            for line in history.splitlines():
+                row = json.loads(line)
+                _need(isinstance(row, dict), "invalid approval journal row")
+                if row.get("lane") == lane and row.get("event") in ("approve", "revoke"):
+                    latest = row
+            _need(latest == event, f"{lane} is not approved in journal")
+            continue
         _need(isinstance(state, dict) and state.get("status") == qa.STATUS_APPROVED
               and not state.get("hold") and not state.get("unverified"), f"{lane} is not approved")
         approval = state.get("approval")
