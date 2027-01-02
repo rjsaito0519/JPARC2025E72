@@ -111,6 +111,79 @@ class E72DecodePolicyTests(unittest.TestCase):
         self.assertEqual(report["errors"], [])
         self.assertCountEqual([(r["root"], r["conf"]) for r in report["rows"]],
                               [(r["root"], r["conf"]) for r in rows.values()])
+        return report
+
+    def test_d5_denied_backup_preserves_matrix(self):
+        from calibration.scripts import create_runlist as generator
+
+        matrix = self.base / "D5TransferMatrix_run02710"
+        original = b"CentralMomentum: 0.735\n"
+        matrix.write_bytes(original)
+        with patch.object(generator, "backup_file", side_effect=PermissionError("denied")) as backup:
+            generator.set_central_momentum(matrix, 0.735)
+            backup.assert_not_called()
+            with self.assertRaises(PermissionError):
+                generator.set_central_momentum(matrix, 0.736)
+            backup.assert_called_once_with(matrix)
+        self.assertEqual(matrix.read_bytes(), original)
+
+    def test_d5_and_bcout_generated_calibration_checks(self):
+        from calibration.scripts import create_runlist as generator
+
+        param = self.base / "param"
+        user = param / "USER/e72/UserParam_run02710"
+        user.parent.mkdir(parents=True)
+        matrix = param / "TM/D5TransferMatrix_example.param"
+        matrix.parent.mkdir()
+        matrix.write_bytes(b"CentralMomentum: 0.735\n")
+        template = param / "example.conf"
+        runlists = self.base / "runmanager/runlist"
+        (runlists / "e72").mkdir(parents=True)
+        (runlists / "myexample.yml").write_text("DEFAULT: {}\nRUN:\n", encoding="utf-8")
+        (self.base / "rawdata/run02710.dat").write_bytes(b"fixture input")
+        previous = {}
+        cases = [("d5", ["Pi", "K"], 0.735), ("d5", ["Pi", "K"], 0.735),
+                 ("bcout", ["0"], None)]
+        for index, (stage, suffixes, mom) in enumerate(cases, 1):
+            mode = dict(generator.MODES[stage], tpl_yml="myexample.yml")
+            binary = self.base / "bin" / Path(mode["bin"]).name
+            binary.write_bytes(b"test executable")
+            binary.chmod(0o750)
+            generation = self.scratch / "run02710" / f"generation{index:04d}"
+            generation.mkdir(parents=True, mode=0o750)
+            user.write_bytes(f"input {index}".encode())
+            template.write_text("USER: placeholder\n" + ("D5MTX: placeholder\n" if stage == "d5" else ""),
+                                encoding="utf-8")
+            with (patch.multiple(generator.config, ANALYZER_DIR=self.base, PARAM_DIR=param,
+                                 OUTPUT_DIR=self.base, SUB_DIR="e72", SCRATCH_DIR=self.scratch,
+                                 BACKUP_DIR=self.base / "backup"),
+                  patch.object(generator, "resolve_conf_template", return_value=template),
+                  patch.object(generator, "_run_generation_dir", return_value=generation),
+                  patch.object(generator.calib_hodo_binding, "resolve_group_params", return_value={}),
+                  patch.object(generator.calib_binary_pin, "pin_executable", return_value=str(binary))):
+                path, _, _ = generator.setup_calibration_run(2710, mode, suffixes, None, mom)
+            rows = yaml.safe_load(path.read_text(encoding="utf-8"))["RUN"]
+            report = self._check_generated_cli(path, rows, generation)
+            self.assertEqual(report["scope"], "calib")
+            self.assertFalse(report["writes_performed"])
+            prefix = {"d5": "D5", "bcout": "BcOut"}[stage]
+            expected = [(f"run02710_{s}_{stage}", stage, f"run02710_{prefix}_{s}.root",
+                         f"analyzer_run02710_{stage}_{s}.conf") for s in suffixes]
+            observed = [(r["key"], r["lane"], Path(r["root"]).name, Path(r["conf"]).name)
+                        for r in report["rows"]]
+            self.assertCountEqual(observed, expected)
+            for row in rows.values():
+                conf = Path(row["conf"])
+                self.assertEqual(conf.parent, generation)
+                self.assertEqual(Path(row["root"]).parent, generation)
+                entries = dict(line.split() for line in conf.read_text().splitlines())
+                for key, source in [("USER:", user)] + ([("D5MTX:", matrix)] if stage == "d5" else []):
+                    pinned = Path(entries[key])
+                    self.assertTrue(pinned.is_relative_to(generation))
+                    self.assertEqual(pinned.read_bytes(), source.read_bytes())
+            for old, contents in previous.items():
+                self.assertEqual(old.read_bytes(), contents, str(old))
+            previous.update({p: p.read_bytes() for p in generation.rglob("*") if p.is_file()})
 
     def test_calibration_yaml_pins_stage_conf_and_inputs(self):
         from calibration.scripts import create_runlist as generator
