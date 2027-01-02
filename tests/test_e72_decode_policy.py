@@ -78,7 +78,7 @@ class E72DecodePolicyTests(unittest.TestCase):
             root.parent.mkdir(parents=True, mode=0o750)
             rows[tag] = dict(root=str(root), bin=str(self.binary), conf=str(self.conf),
                              data=str(data), unit=2500)
-        self.runlist.write_text(yaml.safe_dump({"WORKDIR": str(self.base), "RUN": rows}), encoding="utf-8")
+        self.runlist.write_text(yaml.safe_dump({"WORKDIR": str(self.base), "DEFAULT": {}, "RUN": rows}), encoding="utf-8")
         args = [str(self.runlist), "--calib", "--check", "--generation"]
         self.assertEqual(policy.main(args + ["@run"]), 0)
         self.assertEqual(policy.main(args + ["generation0001"]), 2)
@@ -92,6 +92,7 @@ class E72DecodePolicyTests(unittest.TestCase):
 
     def write(self, root, scope, label="run01234_Pi_hdphc_hodo:"):
         self.runlist.write_text(yaml.safe_dump({
+            "DEFAULT": {},
             "WORKDIR": str(self.base),
             "E72_DECODE_POLICY": {"scope": scope, "full_statistics": True,
                 "partial_statistics": True, "final_parameters": True, "qa_complete": True,
@@ -115,6 +116,32 @@ class E72DecodePolicyTests(unittest.TestCase):
         with patch.object(policy, "_verify_formal_approval"):
             plan = policy.inspect_runlist(self.runlist)
         self.assertEqual(str(root), plan["rows"][0]["root"])
+
+    def test_effective_defaults_and_run_overrides(self):
+        root = self.scratch / "run01234" / "g1" / "run01234_Hodo_Pi.root"
+        self.write(root, "calib")
+        doc = yaml.safe_load(self.runlist.read_text(encoding="utf-8"))
+        row = next(iter(doc["RUN"].values()))
+        defaults = {name: row.pop(name) for name in ("unit", "conf", "data")}
+        defaults["label"] = "run01235_Pi_hdphc_hodo:"
+        row.pop("label", None)
+
+        def inspect():
+            self.runlist.write_text(yaml.safe_dump(doc), encoding="utf-8")
+            return policy.inspect_runlist(self.runlist, calib=True, generation="g1")
+
+        for invalid in (None, [], "bad"):
+            doc["DEFAULT"] = invalid
+            with self.assertRaisesRegex(policy.PolicyError, "DEFAULT"):
+                inspect()
+        doc["DEFAULT"] = defaults
+        with self.assertRaisesRegex(policy.PolicyError, "conflicting run"):
+            inspect()
+        row["label"] = "run01234_Pi_hdphc_hodo:"
+        self.assertEqual(inspect()["rows"][0]["root"], str(root))
+        row["unit"] = None
+        with self.assertRaisesRegex(policy.PolicyError, "positive integer"):
+            inspect()
 
     def test_partial_study_plan_is_checked_without_tempfile(self):
         import io

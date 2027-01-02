@@ -212,7 +212,9 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
     workdir = Path(os.path.realpath(os.path.expanduser(raw_workdir)))
     if not workdir.is_dir():
         raise PolicyError(f"common WORKDIR is not a directory: {workdir}")
-    defaults = doc.get("DEFAULT") if isinstance(doc.get("DEFAULT"), dict) else {}
+    defaults = doc.get("DEFAULT")
+    if not isinstance(defaults, dict):
+        raise PolicyError("DEFAULT must be a mapping")
     if collect_run_errors and defaults.get("bin") is not None:
         _check_input(defaults["bin"], workdir, "common default binary", executable=True)
 
@@ -297,8 +299,10 @@ def _check_beam_dst(entry, defaults, binary, conf, root, run, workdir):
 def _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_roots):
     if not isinstance(entry, dict) or "root" not in entry:
         raise PolicyError(f"RUN entry {key!r} must be a mapping with root")
+    defaults = doc["DEFAULT"]
+    # Match the analyzer manager's shallow update, keeping root explicit per run.
+    entry = {**defaults, **entry}
     run = _run_number(key, entry)
-    defaults = doc.get("DEFAULT") if isinstance(doc.get("DEFAULT"), dict) else {}
     binary = _check_input(entry.get("bin", defaults.get("bin")), workdir,
                           f"binary for {key}", executable=True)
     conf = _check_input(entry.get("conf"), workdir, f"conf for {key}")
