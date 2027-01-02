@@ -391,6 +391,37 @@ class D5PosScoreTests(unittest.TestCase):
         self.assertEqual(state, self.d5.conv.SETTLED)
         rec.assert_called()
 
+    def setUp(self):
+        def fixture_pdf(run, kind, *, kaon=False):
+            return self.d5.txt_dir(run) / "d5_pos_review_run00001_Pi.pdf"
+        source = mock.patch.object(self.d5.d5_qa_slack, "source_path", side_effect=fixture_pdf)
+        source.start()
+        self.addCleanup(source.stop)
+
+    def test_measure_rejects_missing_stale_and_truncated_pdf(self):
+        import os
+        body = ("dy_a_mm 0.001\ndy_b_mm 0.001\ndy_a_err_mm 0.01\ndy_b_err_mm 0.01\n"
+                "blc1_ab_opposite_shift_s_mm 0.001\nddxu_mean_percent 0\ndv_mean_mrad 0\n")
+        for case in ("missing", "stale", "truncated"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as tmp:
+                out = Path(tmp)
+                out.chmod(0o750)
+                path = self._write_pos_txt(out, body)
+                pdf = path.with_suffix(".pdf")
+                if case == "missing":
+                    pdf.unlink()
+
+                def emit(*args, **kwargs):
+                    path.write_bytes(path.read_bytes() + b"\n")
+                    if case == "truncated":
+                        pdf.write_bytes(b"%PDF-1.4\n")
+                    return 0, ""
+
+                with mock.patch.object(self.d5.runner, "sh", side_effect=emit), \
+                     mock.patch.object(self.d5, "txt_dir", return_value=out), \
+                     mock.patch.object(self.d5.calib_anomaly, "remember_check_reason"):
+                    self.assertIsNone(self.d5.measure(1, "Pi"))
+
     def _write_pos_txt(self, directory, body):
         path = Path(directory) / "d5_pos_review_run00001_Pi.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -400,6 +431,9 @@ class D5PosScoreTests(unittest.TestCase):
                     f"dcgeo {self.d5.dcgeo_path(1, 'Pi')}\n")
         identity += "position_fit_ok 1\n" + "".join(
             f"{core}_fit_ok 1\n{core}_fit_status 0\n" for core in ("dy_a", "dy_b", "ddxu"))
+        pdf = path.with_suffix(".pdf")
+        pdf.write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
+        pdf.chmod(0o640)
         path.write_text(identity + body, encoding="utf-8")
         path.chmod(0o640)
         return path

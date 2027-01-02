@@ -40,10 +40,14 @@ class PositionSideErrorTests(unittest.TestCase):
                                 f"dcgeo {run_d5.dcgeo_path(1, 'K')}\n")
                     identity += "position_fit_ok 1\n" + "".join(
                         f"{core}_fit_ok 1\n{core}_fit_status 0\n" for core in ("dy_a", "dy_b", "ddxu"))
+                    pdf = output.with_suffix(".pdf")
+                    pdf.write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
+                    pdf.chmod(0o640)
                     output.write_text(identity + text, encoding="utf-8")
                     return 0, ""
 
                 with patch.object(run_d5, "d5_root", return_value=base / "d5.root"), \
+                     patch.object(run_d5.d5_qa_slack, "source_path", return_value=output.with_suffix(".pdf")), \
                      patch.object(run_d5, "txt_dir", return_value=base), \
                      patch.object(run_d5.runner, "sh", side_effect=fake_runner), \
                      patch.object(run_d5, "pos_hist_path", return_value=base / "history.txt"), \

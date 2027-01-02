@@ -66,6 +66,29 @@ def native_identity(run, particle, normal, reference, geometry, matrix=None):
     return expected
 
 
+def position_pair_stamp(txt, pdf):
+    return position_output_stamp(txt), position_output_stamp(pdf)
+
+
+def read_position_pair(txt, pdf, before, *, profile, expected_identity):
+    """Require both native outputs to be refreshed and stable throughout the read."""
+    after = position_pair_stamp(txt, pdf)
+    for label, old, new in zip(("text", "PDF"), before, after):
+        if new is None or new == old:
+            raise ValueError(f"D5 position {label} not refreshed")
+    with pdf.open("rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise ValueError("invalid D5 position PDF header")
+        stream.seek(max(0, after[1][-1] - 1024))
+        if not stream.read().rstrip().endswith(b"%%EOF"):
+            raise ValueError("incomplete D5 position PDF")
+    result = parse_position(txt.read_text(encoding="utf-8"), profile=profile,
+                            expected_identity=expected_identity)
+    if position_pair_stamp(txt, pdf) != after:
+        raise ValueError("D5 position output changed during read")
+    return result
+
+
 def parse_position(
     text: str,
     *,

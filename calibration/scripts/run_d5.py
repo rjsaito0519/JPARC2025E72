@@ -280,23 +280,21 @@ def measure(run, s):
     """Native BLC2-referenced position measurement."""
     txt = txt_dir(run) / f"d5_pos_review_{run_tag(run)}_{s}.txt"
     txt.parent.mkdir(parents=True, exist_ok=True)
-    from common.lib.d5.measurement import Profile, native_identity, parse_position, position_output_stamp
+    from common.lib.d5.measurement import Profile, native_identity, position_pair_stamp, read_position_pair
 
     normal, reference, geometry = d5_root(run, s), d5_root(run, s, TAG), dcgeo_path(run, s)
     expected = native_identity(run, s, normal, reference, geometry)
     try:
-        before = position_output_stamp(txt)
+        pdf = d5_qa_slack.source_path(run, "pos_review", kaon=(s == "K"))
+        pdf.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+        before = position_pair_stamp(txt, pdf)
         command = [BIN_DIR / "d5_pos_review", run, beam_flag(s), "--d5", normal,
-                   "--d5ref", reference, "--dcgeo", geometry, "--txt", txt]
+                   "--d5ref", reference, "--dcgeo", geometry, "--txt", txt, "-o", pdf]
         rc, _ = runner.sh(shlex.join(map(str, command)), capture=True, check=False)
         if rc != 0:
             return None
-        after = position_output_stamp(txt)
-        if after is None or after == before:
-            raise ValueError("D5 position output not refreshed")
-        measurement = parse_position(txt.read_text(), profile=Profile.STANDARD, expected_identity=expected)
-        if position_output_stamp(txt) != after:
-            raise ValueError("D5 position output changed during read")
+        measurement = read_position_pair(txt, pdf, before, profile=Profile.STANDARD,
+                                         expected_identity=expected)
     except (OSError, ValueError) as exc:
         runner.warn(f"{txt}: {exc}")
         calib_anomaly.remember_check_reason(run, f"d5 pos unusable output ({s})")
