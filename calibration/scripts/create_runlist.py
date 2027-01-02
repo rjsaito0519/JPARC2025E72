@@ -562,6 +562,30 @@ def _study_case_name(value: str) -> str:
     return value
 
 
+def _next_generation_dir(run_parent: Path) -> Path:
+    """Create a fresh numbered generation directory without reusing prior output."""
+    _ensure_new_study_dir(run_parent.parent)
+    _ensure_new_study_dir(run_parent)
+    generation = 1
+    while True:
+        candidate = run_parent / f"generation{generation:04d}"
+        if candidate.exists() or candidate.is_symlink():
+            generation += 1
+            continue
+        _ensure_new_study_dir(candidate)
+        return candidate
+
+
+def _run_generation_dir(run_num: int) -> Path:
+    """Select a fresh calibration scratch generation for a run."""
+    return _next_generation_dir(config.SCRATCH_DIR / f"run{run_num:05d}")
+
+
+def _study_run_dir(run_num: int, study_case: str) -> Path:
+    """Return the isolated TPCHit output directory for one study run."""
+    return config.DISPOSABLE_ROOT / _study_case_name(study_case) / f"run{run_num:05d}"
+
+
 def _acl_lines(path: Path):
     result = subprocess.run(
         ["getfacl", "-cp", str(path)], check=True, text=True,
@@ -656,26 +680,24 @@ def setup_tpchit_run(run_num: int, study_case: str | None = None):
 
     if study_case is not None:
         study_case = _study_case_name(study_case)
-        run_parent = config.DECODE_DIR / run_tag
-        study_parent = run_parent / "study"
-        _ensure_study_dir_chain(run_parent, study_parent)
-        case_dir = study_parent / study_case
-        if case_dir.exists() or case_dir.is_symlink():
-            raise FileExistsError(f"study case already exists; refusing to reuse or overwrite: {case_dir}")
+        case_dir = config.DISPOSABLE_ROOT / study_case
+        _ensure_new_study_dir(config.DISPOSABLE_ROOT)
         _ensure_new_study_dir(case_dir)
-        actual_root_abs = case_dir / root_name
-        conf_path = case_dir / f"analyzer_{run_tag}_tpchit.conf"
-        runlist_target_file = case_dir / f"tpchit_{run_tag}.yml"
+        study_run_dir = _study_run_dir(run_num, study_case)
+        if study_run_dir.exists() or study_run_dir.is_symlink():
+            raise FileExistsError(f"study run output already exists: {study_run_dir}")
+        _ensure_new_study_dir(study_run_dir)
+        actual_root_abs = study_run_dir / root_name
+        conf_path = study_run_dir / f"analyzer_{run_tag}_tpchit.conf"
+        runlist_target_file = study_run_dir / f"tpchit_{run_tag}.yml"
         _write_group_text_new(conf_path, _tpchit_conf_text(run_num))
         conf_ref = str(conf_path)
         symlink_path = None
     else:
         (config.OUTPUT_DIR / "root" / run_tag).mkdir(parents=True, exist_ok=True)
-        (config.SCRATCH_DIR / run_tag).mkdir(parents=True, exist_ok=True)
-        (config.DECODE_DIR / run_tag).mkdir(parents=True, exist_ok=True)
-        actual_root_abs = config.DECODE_DIR / run_tag / root_name
-        symlink_path = config.DATA_DIR / root_name
-        ensure_data_symlink(symlink_path, actual_root_abs)
+        generation_dir = _run_generation_dir(run_num)
+        actual_root_abs = generation_dir / root_name
+        symlink_path = None
         runlist_dir = config.ANALYZER_DIR / "runmanager/runlist"
         runlist_target_file = runlist_dir / config.SUB_DIR / f"{mode['yml_prefix']}_{run_tag}.yml"
         conf_ref = ensure_tpchit_conf(run_num)
@@ -805,7 +827,7 @@ def prepare_hodo_group_parameters(group):
 
 
 def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
-    """Setup one run for hodo/bcin/bcout/d5/d5g4. Returns (yml, link, infos)."""
+    """Setup one run in a fresh scratch generation. Returns (yml, None, infos)."""
     try:
         if mode["yml_prefix"] == "hodo":
             group = hodo_group.group_for_run(run_num)
@@ -835,8 +857,7 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
         mom = calib_runlist.resolve_d5_mom(run_num, mom)
 
     (config.OUTPUT_DIR / "root" / f"run{run_num:05d}").mkdir(parents=True, exist_ok=True)
-    (config.SCRATCH_DIR / f"run{run_num:05d}").mkdir(parents=True, exist_ok=True)
-    (config.DECODE_DIR / f"run{run_num:05d}").mkdir(parents=True, exist_ok=True)
+    generation_dir = _run_generation_dir(run_num)
 
     for param_type in ["conf", "USER", "HDPRM", "HDPHC", "DCTDC", "DCDRFT", "DCGEO", "TM"]:
         (config.PARAM_DIR / param_type / SUB_DIR).mkdir(parents=True, exist_ok=True)
@@ -980,18 +1001,8 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
         else:
             root_name = f"run{run_num:05d}_{prefix}_{suffix_type}_{suffix_head}.root"
 
-        out_dir_abs = (config.DECODE_DIR if is_final else config.SCRATCH_DIR) / f"run{run_num:05d}"
-        actual_root_abs = out_dir_abs / root_name
-
-        if is_d5g4:
-            BEAM_GEANT4_DIR.mkdir(parents=True, exist_ok=True)
-            g4_symlink_path = BEAM_GEANT4_DIR / root_name
-            ensure_data_symlink(g4_symlink_path, actual_root_abs)
-            symlink_path = g4_symlink_path
-        else:
-            symlink_name = f"run{run_num:05d}_{prefix}.root"
-            symlink_path = config.DATA_DIR / symlink_name
-            ensure_data_symlink(symlink_path, actual_root_abs)
+        actual_root_abs = generation_dir / root_name
+        symlink_path = None
 
         all_runs_info.append({
             "run_num": run_num,
@@ -1122,7 +1133,7 @@ def main():
     group.add_argument("--tpchit", action="store_true", help="TPCHit decode")
     parser.add_argument(
         "--study", metavar="CASE",
-        help="Isolate TPCHit output under root/runXXXXX/study/CASE (explicit opt-in)",
+        help="Isolate TPCHit output under disposable_root/CASE/runXXXXX (explicit opt-in)",
     )
     parser.add_argument("--ref", type=int, default=None, help="Use calibrated params from this run")
     parser.add_argument("--mom", type=float, default=None, help="D5 central momentum in GeV/c")
@@ -1190,16 +1201,8 @@ def main():
         if args.study is not None:
             try:
                 _study_case_name(args.study)
-                collisions = [
-                    config.DECODE_DIR / f"run{run_num:05d}" / "study" / args.study
-                    for run_num in run_nums
-                    if (config.DECODE_DIR / f"run{run_num:05d}" / "study" / args.study).exists()
-                    or (config.DECODE_DIR / f"run{run_num:05d}" / "study" / args.study).is_symlink()
-                ]
-                if collisions:
-                    raise FileExistsError("study case already exists: " + ", ".join(map(str, collisions)))
-                if not config.DECODE_DIR.is_dir() or config.DECODE_DIR.is_symlink():
-                    raise FileNotFoundError(f"decode root must exist as a real directory: {config.DECODE_DIR}")
+                if not config.DISPOSABLE_ROOT.is_dir() or config.DISPOSABLE_ROOT.is_symlink():
+                    raise FileNotFoundError(f"disposable root must exist as a real directory: {config.DISPOSABLE_ROOT}")
             except (OSError, ValueError) as error:
                 print(colored(f"Error: study preflight failed: {error}", "red"))
                 sys.exit(1)
