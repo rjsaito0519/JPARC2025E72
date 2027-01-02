@@ -53,13 +53,14 @@ def _atomic_json(path: Path, value: dict) -> None:
 
 def _atomic_link(target: Path, current: Path) -> None:
     current.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-    temp = current.parent / f".{current.name}.{os.getpid()}.pending"
+    temp = current.parent / f".{current.name}.{os.urandom(16).hex()}.pending"
+    temp.symlink_to(target)
     try:
-        temp.symlink_to(target)
         os.replace(temp, current)
-        _fsync_dir(current.parent)
-    finally:
+    except BaseException:
         temp.unlink(missing_ok=True)
+        raise
+    _fsync_dir(current.parent)
 
 
 def _safe_current(current: Path) -> Path | None:
@@ -197,8 +198,10 @@ def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dic
                     if artifact.is_symlink() or not artifact.is_file() or _digest(artifact) != expected:
                         raise PromotionError(f"immutable generation artifact failed verification: {name}")
         else:
-            stage = generation.parent / f".{transaction}.{os.getpid()}.pending"
-            stage.mkdir(mode=0o750)
+            pending = generation.parent / f".{transaction}.{os.urandom(16).hex()}.pending"
+            pending.mkdir(mode=0o750)
+            # Cleanup owns this directory only after exclusive creation succeeds.
+            stage = pending
             for component in _COMPONENTS:
                 item = members[component]
                 for name, source, expected in [

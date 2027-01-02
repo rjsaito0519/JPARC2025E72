@@ -18,6 +18,29 @@ class PublishFaultTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.current = self.fixture.data / "run12345_DC_Pi.current"
 
+    def test_pending_collisions_preserve_other_writers(self):
+        doc = self.fixture.doc
+        _, transaction, _ = tx._validate_group(doc)
+        parent = self.fixture.decode / "run12345" / ".e72-publications"
+        token = bytes(16)
+        pending = parent / f".{transaction}.{token.hex()}.pending"
+        pending.mkdir(parents=True, mode=0o750)
+        marker = pending / "other-writer"
+        marker.write_bytes(b"keep")
+        link = self.current.parent / f".{self.current.name}.{token.hex()}.pending"
+        link.symlink_to(marker)
+        with patch.object(tx.os, "urandom", return_value=token):
+            with self.assertRaises(FileExistsError):
+                tx.publish_group(doc, self.fixture.history)
+            with self.assertRaises(FileExistsError):
+                tx._atomic_link(parent / transaction, self.current)
+        self.assertFalse(self.current.is_symlink())
+        self.assertEqual(marker.read_bytes(), b"keep")
+        self.assertEqual(link.readlink(), marker)
+        result = tx.publish_group(doc, self.fixture.history)
+        self.assertEqual(self.current.readlink(), Path(result["generation"]))
+        self.assertEqual(link.read_bytes(), b"keep")
+
     def test_initial_current_fsync_failure_cleans_alias_and_retry_succeeds(self):
         directory = self.fixture.data.stat()
         real_fsync = tx.os.fsync
