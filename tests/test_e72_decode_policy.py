@@ -327,7 +327,7 @@ class E72DecodePolicyTests(unittest.TestCase):
         self.runlist.write_text(yaml.safe_dump(doc), encoding="utf-8")
         with self.assertRaisesRegex(policy.PolicyError, "event/entry limit"):
             policy.inspect_runlist(self.runlist, calib=True, generation="g1")
-        del doc["DEFAULT"]
+        doc["DEFAULT"] = {}
         next(iter(doc["RUN"].values()))["option"] = "--max-events 2500"
         self.runlist.write_text(yaml.safe_dump(doc), encoding="utf-8")
         with self.assertRaisesRegex(policy.PolicyError, "event/entry limit"):
