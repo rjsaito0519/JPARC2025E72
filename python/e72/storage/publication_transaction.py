@@ -314,11 +314,14 @@ def publish_single(document: dict, history_dir: Path, *, failpoint=None) -> dict
             _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias), "previous_alias": prior.get("previous_alias")})
             return {"published": True, "recovered": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
         raise PromotionError("formal ROOT already exists but its alias is not current")
-    stage = root.parent / f".{root.name}.{transaction}.pending"
+    stage = root.parent / f".{root.name}.{os.urandom(16).hex()}.pending"
+    owned = None
     created_root = False
+    switching = False
     old_alias = os.readlink(alias) if alias.is_symlink() else None
     try:
         with source.open("rb") as src, stage.open("xb") as dst:
+            owned = os.fstat(dst.fileno())
             os.fchmod(dst.fileno(), 0o640)
             shutil.copyfileobj(src, dst, 1024 * 1024)
             dst.flush(); os.fsync(dst.fileno())
@@ -330,17 +333,23 @@ def publish_single(document: dict, history_dir: Path, *, failpoint=None) -> dict
         stage.unlink()
         _fsync_dir(root.parent)
         if failpoint: failpoint("prepared")
+        switching = True
         _atomic_link(root, alias)
         if failpoint: failpoint("switched")
         _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "root": str(root), "alias": str(alias), "previous_alias": old_alias})
         return {"published": True, "formal_root_path": str(root), "data_link_path": str(alias), "root_sha256": expected}
     except BaseException:
-        if created_root:
-            root.unlink(missing_ok=True); _fsync_dir(root.parent)
-        if old_alias is None:
-            if alias.is_symlink(): alias.unlink(); _fsync_dir(alias.parent)
-        else:
-            _atomic_link(Path(old_alias) if Path(old_alias).is_absolute() else alias.parent / old_alias, alias)
+        # Restore the link before removing its target, even on directory fsync failure.
+        if switching and alias.is_symlink() and alias.readlink() == root:
+            if old_alias is None:
+                alias.unlink()
+                _fsync_dir(alias.parent)
+            else:
+                _atomic_link(Path(old_alias), alias)
+        if created_root and root.exists() and os.path.samestat(owned, root.lstat()):
+            root.unlink()
+            _fsync_dir(root.parent)
         raise
     finally:
-        stage.unlink(missing_ok=True)
+        if owned is not None and stage.exists() and os.path.samestat(owned, stage.lstat()):
+            stage.unlink()

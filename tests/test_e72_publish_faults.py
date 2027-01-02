@@ -18,6 +18,39 @@ class PublishFaultTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.current = self.fixture.data / "run12345_DC_Pi.current"
 
+    def test_single_collision_and_rollback_preserve_old_alias(self):
+        root = self.fixture.decode / "run12345" / "run12345_Hodo_Pi.root"
+        root.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+        old = root.with_name("run12345_old.root")
+        old.write_bytes(b"old")
+        alias = self.fixture.data / root.name
+        alias.symlink_to(old)
+        doc = dict(component="hodo", candidate=self.fixture.doc["dc_group"][0],
+                   formal_root_path=str(root), data_link_path=str(alias))
+        token = bytes(16)
+        pending = root.parent / f".{root.name}.{token.hex()}.pending"
+        pending.write_bytes(b"keep")
+        before = alias.lstat()
+        with patch.object(tx.os, "urandom", return_value=token):
+            with self.assertRaises(FileExistsError):
+                tx.publish_single(doc, self.fixture.history)
+        self.assertTrue(os.path.samestat(before, alias.lstat()))
+        self.assertEqual(pending.read_bytes(), b"keep")
+
+        def interrupt(phase):
+            if phase == "switched":
+                self.assertEqual(alias.readlink(), root)
+                raise RuntimeError("stop after switch")
+
+        with self.assertRaisesRegex(RuntimeError, "stop after switch"):
+            tx.publish_single(doc, self.fixture.history, failpoint=interrupt)
+        self.assertFalse(root.exists())
+        self.assertEqual(alias.readlink(), old)
+        self.assertEqual(alias.read_bytes(), b"old")
+        self.assertTrue(tx.publish_single(doc, self.fixture.history)["published"])
+        self.assertEqual(alias.readlink(), root)
+        self.assertEqual(pending.read_bytes(), b"keep")
+
     def test_pending_collisions_preserve_other_writers(self):
         doc = self.fixture.doc
         _, transaction, _ = tx._validate_group(doc)
