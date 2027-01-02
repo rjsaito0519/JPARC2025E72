@@ -88,10 +88,16 @@ def _inside(path: Path, base: Path) -> bool:
 
 
 def _run_number(key: object, entry: dict) -> int:
-    match = RUN_RE.search(f"{key} {entry.get('label', '')}")
-    if not match:
+    numbers = RUN_RE.findall(f"{key} {entry.get('label', '')}")
+    if not numbers:
         raise PolicyError(f"cannot determine run number from entry {key!r}")
-    return int(match.group(1))
+    # The analyzer run manager reads exactly five digits from the raw basename.
+    if any(len(n) != 5 or not n.isascii() for n in numbers):
+        raise PolicyError(f"analyzer requires a five-digit run number: {key!r}")
+    run = int(numbers[0])
+    if len(set(numbers)) != 1 or (isinstance(key, int) and key != run):
+        raise PolicyError(f"conflicting run numbers in RUN key and label: {key!r}")
+    return run
 
 
 def _check_input(value: object, workdir: Path, label: str, *, executable: bool = False) -> str:
@@ -196,11 +202,11 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
         raise PolicyError(f"cannot read effective runlist: {type(exc).__name__}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("RUN"), dict) or not doc["RUN"]:
         raise PolicyError("effective runlist must contain a non-empty RUN mapping")
-    workdir = Path(str(doc.get("WORKDIR", config.ANALYZER_DIR))).expanduser()
-    if not workdir.is_absolute():
-        workdir = source.parent / workdir
-    workdir = Path(os.path.abspath(workdir))
-    if collect_run_errors and not workdir.is_dir():
+    raw_workdir = doc.get("WORKDIR")
+    if not isinstance(raw_workdir, str) or not os.path.isabs(os.path.expanduser(raw_workdir)):
+        raise PolicyError("WORKDIR must be explicit and absolute after home expansion")
+    workdir = Path(os.path.realpath(os.path.expanduser(raw_workdir)))
+    if not workdir.is_dir():
         raise PolicyError(f"common WORKDIR is not a directory: {workdir}")
     defaults = doc.get("DEFAULT") if isinstance(doc.get("DEFAULT"), dict) else {}
     if collect_run_errors and defaults.get("bin") is not None:

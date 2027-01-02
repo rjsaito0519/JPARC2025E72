@@ -531,11 +531,8 @@ def write_dst_runlist(path: Path, mode: dict, runs_info: list):
         tpl_lines = f_tpl.readlines()
 
     with open(path, "w") as f_out:
-        for line in tpl_lines:
-            if line.strip() == "RUN:":
-                break
-            f_out.write(line)
-        f_out.write("RUN:\n")
+        from common.lib.runlist_names import runlist_header
+        f_out.write(runlist_header(tpl_lines, config.ANALYZER_DIR))
         for info in runs_info:
             f_out.write(f"  {info['label']}\n")
             f_out.write(f"    bin: {info['bin']}\n")

@@ -116,6 +116,28 @@ class E72DecodePolicyTests(unittest.TestCase):
             plan = policy.inspect_runlist(self.runlist)
         self.assertEqual(str(root), plan["rows"][0]["root"])
 
+    def test_analyzer_run_and_workdir_are_unambiguous(self):
+        root = self.scratch / "run01234" / "g1" / "run01234_Hodo_hdphc_Pi.root"
+        self.write(root, "calib")
+        doc = yaml.safe_load(self.runlist.read_text(encoding="utf-8"))
+        doc["DEFAULT"] = {}
+        for value in (None, ".", "relative", str(self.base / "missing")):
+            with self.subTest(workdir=value):
+                changed = dict(doc, WORKDIR=value)
+                if value is None:
+                    del changed["WORKDIR"]
+                self.runlist.write_text(yaml.safe_dump(changed), encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "WORKDIR"):
+                    policy.inspect_runlist(self.runlist, calib=True, generation="g1")
+        row = next(iter(doc["RUN"].values()))
+        for key in ("run01235", "run012340", 1235):
+            with self.subTest(key=key):
+                doc["RUN"] = {key: row}
+                self.runlist.write_text(yaml.safe_dump(doc), encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "run number"):
+                    policy.inspect_runlist(self.runlist, calib=True, generation="g1")
+        self.assertFalse(root.exists())
+
     def test_calib_is_confined_to_scratch_run_directory(self):
         root = self.scratch / "run01234" / "g1" / "run01234_Hodo_hdphc_Pi.root"
         self.write(root, "calib")

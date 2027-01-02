@@ -38,6 +38,17 @@ class GenerationTests(unittest.TestCase):
 
 
 class RunlistNameTests(unittest.TestCase):
+    def test_runlist_header_pins_analyzer_and_keeps_defaults(self):
+        import yaml
+        for template, expected in (("WORKDIR: .\nDEFAULT:\n  unit: 20\n", {"unit": 20}), ("", {})):
+            lines = (template + "RUN: # template\n  stale: {}\n").splitlines(True)
+            header = runlist_names.runlist_header(lines, REPO)
+            self.assertEqual(header.count("WORKDIR:"), 1)
+            doc = yaml.safe_load(header + "  run01234: {}\n")
+            self.assertEqual(doc["WORKDIR"], str(REPO.resolve()))
+            self.assertEqual(doc["DEFAULT"], expected)
+            self.assertEqual(doc["RUN"], {"run01234": {}})
+
     def test_d5_collision_pair_has_distinct_names(self):
         first = [2652, 2653, 2656]
         second = [2652, 2655, 2656]

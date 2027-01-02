@@ -36,3 +36,29 @@ def d5_runs_label(run_nums, particle):
     low, high = min(runs), max(runs)
     digest = run_set_digest(runs, particle=particle)
     return f"{low:05d}-{high:05d}_{len(runs)}runs{suffix}_{digest}"
+
+
+def runlist_header(lines, analyzer_dir):
+    """Pin the analyzer cwd for both generated decode and DST runlists."""
+    import json
+    import re
+    from pathlib import Path
+
+    header = []
+    has_defaults = False
+    for line in lines:
+        match = re.match(r'''^(?:["']?)(WORKDIR|DEFAULT|RUN)["']?\s*:''', line)
+        if match:
+            key = match.group(1)
+            if key == "RUN":
+                break
+            if key == "WORKDIR":
+                continue
+            has_defaults = True
+        header.append(line.rstrip("\r\n"))
+    directory = Path(analyzer_dir).expanduser().resolve(strict=True)
+    header.append("WORKDIR: " + json.dumps(str(directory), ensure_ascii=False))
+    if not has_defaults:
+        header.append("DEFAULT: {}")
+    header.append("RUN:")
+    return "\n".join(header) + "\n"
