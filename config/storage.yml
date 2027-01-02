@@ -1,0 +1,20 @@
+version: 1
+# Resolve roots from common.lib.config at runtime; keep host-specific paths out of Git.
+locations:
+  official:
+    source: DECODE_DIR
+    relative: ""
+  calibration:
+    source: SCRATCH_DIR
+    relative: ""
+  study:
+    source: DISPOSABLE_ROOT
+    relative: ""
+  personal_tmp:
+    source: WORK_DIR
+    relative: ""
+    environment: TMPDIR
+policy:
+  required_group: had_sks
+  managed_directory_mode: "0750"
+  managed_file_mode: "0640"
