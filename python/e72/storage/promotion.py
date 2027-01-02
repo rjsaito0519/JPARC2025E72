@@ -5,8 +5,11 @@ import argparse
 import json
 from pathlib import Path
 import re
+import stat
 
+from common.lib import config
 from ..decode.coverage import CoverageError, check_coverage
+from ..provenance.dependencies import evaluate
 
 
 class PromotionError(ValueError):
@@ -14,7 +17,8 @@ class PromotionError(ValueError):
 
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
-_GROUP = {"bcin": "dc", "bcout": "dc", "d5": "dc"}
+_GENERATION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_GROUP = {"bcin", "bcout", "d5"}
 
 
 def _need(condition: bool, message: str) -> None:
@@ -28,29 +32,64 @@ def _identity(record: dict) -> dict:
     result = {key: record.get(key) for key in keys}
     _need(isinstance(result["run"], int) and not isinstance(result["run"], bool) and result["run"] > 0, "run must be a positive integer")
     _need(isinstance(result["particle"], str) and bool(result["particle"].strip()), "particle is required")
-    _need(isinstance(result["generation"], str) and bool(result["generation"].strip()), "generation is required")
+    _need(isinstance(result["generation"], str) and _GENERATION.fullmatch(result["generation"]) is not None, "generation is invalid")
     for key in keys[3:]:
         _need(isinstance(result[key], str) and _HASH.fullmatch(result[key]) is not None, f"{key} must be a lowercase SHA-256")
     return result
 
 
-def _scratch_run_root(value: object, run: int, generation: str) -> Path:
+def _no_symlink_path(path: Path, root: Path) -> None:
+    current = root
+    _need(not root.is_symlink(), "configured storage root is a link")
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise PromotionError("path escapes configured storage root") from exc
+    for part in relative.parts:
+        current = current / part
+        _need(not current.is_symlink(), "storage path contains a symbolic link")
+
+
+def _scratch_candidate(value: object, run: int, generation: str) -> Path:
     _need(isinstance(value, str) and value != "", "candidate.root_path is required")
+    root = Path(config.SCRATCH_DIR).absolute()
     path = Path(value)
-    parts = path.parts
-    _need(path.is_absolute(), "candidate path must be absolute")
-    _need("study" not in parts and "scratch" in parts, "candidate must be in scratch; study is forbidden")
-    _need(f"run{run:05d}" in parts, "candidate path must name the target run")
-    _need(generation in parts, "candidate path must name the target generation")
+    expected = root / f"run{run:05d}" / generation
+    _need(path.is_absolute() and path.parent == expected, "candidate must be directly under its configured run/generation directory")
     _need(path.suffix.lower() == ".root", "candidate path must be a ROOT file")
+    _no_symlink_path(path, root)
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise PromotionError("candidate ROOT file does not exist") from exc
+    _need(stat.S_ISREG(info.st_mode), "candidate must be a regular ROOT file")
     return path
 
 
-def _no_collision(path: Path) -> None:
-    # Inspect existing ancestors and the leaf without following links.
-    for item in (path, *path.parents):
-        _need(not item.is_symlink(), "formal ROOT destination path contains an existing link")
+def _formal_destination(value: object, run: int) -> Path:
+    _need(isinstance(value, str) and value != "", "formal_root_path is required")
+    root = Path(config.DECODE_DIR).absolute()
+    path = Path(value)
+    _need(path.is_absolute() and path.parent == root / f"run{run:05d}", "formal destination must be directly under configured DECODE_DIR/runXXXXX")
+    _need(path.suffix.lower() == ".root", "formal_root_path must be a ROOT path")
+    _no_symlink_path(path, root)
     _need(not path.exists(), "formal ROOT destination already exists")
+    return path
+
+
+def _dependency_check(document: object, component: str) -> dict:
+    _need(isinstance(document, dict), "dependencies is required")
+    mapping = document.get("component_nodes")
+    _need(isinstance(mapping, dict), "dependencies.component_nodes is required")
+    nodes = mapping.get(component)
+    _need(isinstance(nodes, list) and nodes and all(isinstance(node, str) and node for node in nodes), "dependencies must name one or more nodes for the target component")
+    try:
+        result = evaluate({key: value for key, value in document.items() if key != "component_nodes"})
+    except (TypeError, ValueError) as exc:
+        raise PromotionError(f"dependency evidence is invalid: {exc}") from exc
+    _need(all(node in result["nodes"] for node in nodes), "component dependency references an unknown node")
+    _need(all(result["nodes"][node]["formally_usable"] for node in nodes), "component dependencies are stale or require review")
+    return {"nodes": nodes, "impact": result["impact"], "formally_usable": True}
 
 
 def check_promotion(document: object) -> dict:
@@ -67,10 +106,8 @@ def check_promotion(document: object) -> dict:
     if component in _GROUP:
         group = document.get("dc_group")
         _need(isinstance(group, list) and len(group) == 3 and all(isinstance(item, dict) for item in group), "BcIn/BcOut/D5 require one complete dc_group decision")
-        _need({item.get("component") for item in group} == {"bcin", "bcout", "d5"}, "BcIn/BcOut/D5 group members are incomplete or duplicated")
-        generations = {item.get("generation") for item in group}
-        _need(len(group) == 3 and generations == {ci["generation"]}, "BcIn/BcOut/D5 generation mismatch")
-        _need(all(item.get("run") == ci["run"] and item.get("particle") == ci["particle"] for item in group), "BcIn/BcOut/D5 run or particle mismatch")
+        _need({item.get("component") for item in group} == _GROUP, "BcIn/BcOut/D5 group members are incomplete or duplicated")
+        _need(all(item.get("run") == ci["run"] and item.get("particle") == ci["particle"] and item.get("generation") == ci["generation"] for item in group), "BcIn/BcOut/D5 group identity mismatch")
         _need(all(isinstance(item.get("qa"), dict) and item["qa"].get("passed") is True for item in group), "all BcIn/BcOut/D5 QA must pass")
     for label, record in (("candidate", candidate), ("adopted", adopted)):
         qa = record.get("qa")
@@ -86,22 +123,20 @@ def check_promotion(document: object) -> dict:
     adopted_coverage = check_coverage(adopted.get("coverage"))
     _need(coverage["evidence_consistent"] is True and adopted_coverage["evidence_consistent"] is True, "candidate or adopted coverage evidence is inconsistent")
     _need(coverage == adopted_coverage, "candidate and adopted coverage evidence differ")
-    candidate_root = _scratch_run_root(candidate.get("root_path"), ci["run"], ci["generation"])
-    formal = document.get("formal_root_path")
-    _need(isinstance(formal, str) and Path(formal).suffix.lower() == ".root", "formal_root_path must be a ROOT path")
-    formal_path = Path(formal)
-    _need(formal_path.is_absolute(), "formal_root_path must be absolute")
-    _no_collision(formal_path)
+    candidate_root = _scratch_candidate(candidate.get("root_path"), ci["run"], ci["generation"])
+    formal_path = _formal_destination(document.get("formal_root_path"), ci["run"])
+    dependencies = _dependency_check(document.get("dependencies"), component)
     return {"schema": 1, "read_only": True, "eligible": True, "published": False,
             "component": component, "identity": ci, "candidate_root": str(candidate_root),
             "formal_root_path": str(formal_path), "coverage": coverage,
-            "approval_checked": component in {"hodo", "beam_tracking"},
+            "dependencies": dependencies, "approval_checked": component in {"hodo", "beam_tracking"},
             "formal_root_written": False}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check E72 scratch ROOT promotion eligibility (read only)")
     parser.add_argument("evidence", type=Path, help="promotion evidence JSON")
+    parser.add_argument("--dry-run", action="store_true", required=True, help="required; never writes or promotes files")
     args = parser.parse_args(argv)
     try:
         result = check_promotion(json.loads(args.evidence.read_text(encoding="utf-8")))
