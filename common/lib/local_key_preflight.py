@@ -109,9 +109,9 @@ def new_attempt_directory(run: int | None, lane: str, source_name: str = "decode
         base = base / "decode_attempts"
     else:
         base = base / "decode_attempts" / lane
-    base.mkdir(parents=True, exist_ok=True)
+    calib_state_io.ensure_runtime_directory(base)
     attempt = base / f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}_{secrets.token_hex(5)}"
-    attempt.mkdir()
+    calib_state_io.ensure_runtime_directory(attempt, exist_ok=False)
     return attempt
 
 

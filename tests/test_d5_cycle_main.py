@@ -23,20 +23,22 @@ from common.lib import d5_alignment_proof as proof
 
 
 class D5MainCycleTests(unittest.TestCase):
-    TEXT = ("1 BLC1a-U1 0 0 0 0 0 0 0 .2 0 8 {offset}\n"
-            "1001 BLC2a-U1 0 0 0 0 0 0 0 .2 0 5 .02\n")
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="d5-main-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.geometry = self.base / "param" / "DCGEO" / proof.config.SUB_DIR / "DCGeomParam_run00001_K"
         self.geometry.parent.mkdir(parents=True)
+        self.template = self.base / "param" / "DCGEO" / "example" / "DCGeomParam_e72_example"
+        self.template.parent.mkdir(parents=True)
+        source_template = proof.config.PARAM_DIR / "DCGEO" / "example" / "DCGeomParam_e72_example"
+        self.template.write_bytes(source_template.read_bytes())
         self.offset = ".01"
         self.write_geometry(self.offset)
         self.events = []
         self.lock_active = False
         self.positions = [0]
+        self.position_offsets = []
         self.fits = []
         self.medians = {1: 0.0, 2: 0.0}
         self.marker = self.base / "calib" / "d5_converged.txt"
@@ -67,6 +69,8 @@ class D5MainCycleTests(unittest.TestCase):
         self.fit = self.p("iterate_d5_align.iterate_dc_resi.run_fit_loop",
                           side_effect=self.fit_loop)
         self.p("run_d5.dcgeo_path", return_value=self.geometry)
+        self.p("run_d5.require_standard_d5_geometry", return_value=None)
+        self.p("run_d5.copy_matches", return_value=True)
         self.p("run_d5.d5_root", side_effect=lambda run, suffix, tag=None:
                self.roots["reference" if tag else "normal"])
         self.p("run_d5.chamber_root", side_effect=lambda run, chamber, suffix:
@@ -82,6 +86,8 @@ class D5MainCycleTests(unittest.TestCase):
         self.p("iterate_d5_align.dc_residual_summary.read_medians",
                side_effect=self.read_medians)
         self.layer = self.p("run_d5.layer_qa", return_value=True)
+        self.p("run_d5.d5_qa_slack.current_qa_pair", return_value=True)
+        self.p("run_d5.do_qa", return_value=0)
         self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
         self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
@@ -91,6 +97,7 @@ class D5MainCycleTests(unittest.TestCase):
         self.p("refine_d5_translation.source_context", side_effect=self.translation_context)
         self.p("refine_d5_translation.validate_current_receipt", side_effect=self.valid_translation)
         self.p("common.lib.d5_residual_translation.validate_current_receipt", side_effect=self.valid_translation)
+        self.p("common.lib.d5_evidence_receipt.valid_current_receipt", side_effect=self.valid_translation)
         self.progress = self.p("common.lib.calib_progress.note_substage")
         for name in ("info", "warn", "step"):
             self.p("iterate_d5_align.runner." + name)
@@ -153,13 +160,23 @@ class D5MainCycleTests(unittest.TestCase):
 
     def write_geometry(self, offset):
         self.offset = offset
-        self.geometry.write_text(self.TEXT.format(offset=offset))
+        lines = self.template.read_text().splitlines()
+        updated = []
+        for line in lines:
+            fields = line.split("#", 1)[0].split()
+            if len(fields) == 13 and fields[0] == "1" and fields[1] == "BLC1a-U1":
+                fields[12] = str(offset)
+                line = "\t".join(fields)
+            updated.append(line)
+        self.geometry.write_text("\n".join(updated) + "\n")
 
     def driver(self, command, **kwargs):
         words = shlex.split(command)
         operation = words[3]
         self.events.append((operation, self.offset))
         rc = self.positions.pop(0) if operation == "pos" else 0
+        if operation == "pos" and self.position_offsets:
+            self.write_geometry(self.position_offsets.pop(0))
         if operation == "pos" and rc == 0:
             # Simulate the successful external position fit, including its real
             # geometry/ROOT-bound evidence rather than bypassing proof validation.
@@ -238,13 +255,20 @@ class D5MainCycleTests(unittest.TestCase):
         calls = []
         def translation_boundary(*args):
             calls.append(True)
-            return True if len(calls) == 1 else original(*args)
+            if len(calls) == 1:
+                # Model a position-only Ofs update from the bounded translation.
+                self.write_geometry(".02")
+                return True
+            return original(*args)
         with patch.object(align, "run_d5_position_values", return_value={"position_fit_ok": "1"}), \
              patch.object(align, "refine_translation", side_effect=translation_boundary):
             self.run_main(0, only_pass=2)
         self.assertEqual(len(self.position_successes()), 1)
         self.assertEqual(self.position_successes()[0].args[2], "pos[pass=2]")
         self.assertEqual([e[0] for e in self.events if e[0] == "pos"], ["pos", "pos"])
+        bcin_i = next(i for i,e in enumerate(self.events) if e[:2] == ("decode", "BcIn"))
+        verify_i = next(i for i,e in enumerate(self.events) if e[:2] == ("fit", "d5_align_verify"))
+        self.assertLess(bcin_i, verify_i, "translation closure must decode BcIn before final verification")
 
     def test_existing_convergence_reverification_emits_its_own_success(self):
         self.fits = [("d5_align_verify", 0, None)]
@@ -312,11 +336,40 @@ class D5MainCycleTests(unittest.TestCase):
         self.assertEqual(self.offset, ".02")
         self.assertFalse(any(event[0] == "median" for event in self.events))
 
-    def test_last_pass_with_changed_ofs_requires_check(self):
+    def test_last_only_pass_with_bcin_ofs_write_stops_then_resume_redecodes_bcin(self):
+        # The last allowed pass verifies BcIn, whose native residual fit writes a
+        # new BLC1 Ofs. It must stop CHECK without a success marker. On resume,
+        # the stale BcIn decode is replaced before verification and manual warning.
+        self.medians[1] = 5.72
         self.fits = [("d5_align_verify", 0, ".02")]
-        self.run_main(3, only_pass=3)
+        self.run_main(3, only_pass=3, maximum=3)
         self.assertFalse(self.marker.exists())
         self.assertIn("d5_bcin_recheck_required", self.reason.call_args.args[1])
+        self.assertFalse(any(e[:2] == ("decode", "BcIn") for e in self.events))
+
+        self.events.clear()
+        self.positions = [0]
+        self.fits = [("d5_align_verify", 0, None)]
+        self.run_main(0, only_pass=3, maximum=3)
+        bcin_i = next(i for i,e in enumerate(self.events) if e[:2] == ("decode", "BcIn"))
+        verify_i = next(i for i,e in enumerate(self.events) if e[:2] == ("fit", "d5_align_verify"))
+        self.assertLess(bcin_i, verify_i)
+        proof = json.loads(self.marker.read_text())
+        self.assertTrue(proof["manual_review_required"])
+        self.assertIn("BLC1", proof["median_review_reason"])
+        self.assertTrue(align.d5_already_converged(1, True))
+
+        # A later geometry change invalidates the warning proof. The real
+        # --only-pass path must not skip and must refresh BcIn before fitting.
+        self.write_geometry(".03")
+        self.assertFalse(align.d5_already_converged(1, True))
+        self.events.clear()
+        self.positions = [0]
+        self.fits = [("d5_align_verify", 0, None)]
+        self.run_main(0, only_pass=3, maximum=3)
+        bcin_i = next(i for i,e in enumerate(self.events) if e[:2] == ("decode", "BcIn"))
+        verify_i = next(i for i,e in enumerate(self.events) if e[:2] == ("fit", "d5_align_verify"))
+        self.assertLess(bcin_i, verify_i)
 
     def test_outside_median_warns_without_extra_tuning_or_decode(self):
         for blc, median in ((1,5.72),(2,-6.0)):

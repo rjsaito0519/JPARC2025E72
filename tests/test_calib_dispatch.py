@@ -257,6 +257,12 @@ class DispatchTests(unittest.TestCase):
             env=self.env,
         )
 
+    def seed_approved_dc_lanes(self):
+        for lane in ("bcout", "bcin"):
+            path = self.lane_state_path(lane)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"status": "approved", "finished": True}) + "\n")
+
     def lane_state_path(self, lane="hodo"):
         return (
             self.root / "out/calib/run00001/lanes" / lane
@@ -609,6 +615,94 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(state['status'], 'awaiting_final_approval')
         self.assertTrue((self.root / 'next').exists())
 
+    def test_d5_continues_until_converged_before_gate(self):
+        self.seed_approved_dc_lanes()
+        marker = self.root / "out/calib/run00001/d5_converged.txt"
+        passes = self.root / "d5_passes.txt"
+        script = self.scripts / "iterate_d5_align.py"
+        script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"marker = Path({str(marker)!r})\n"
+            f"passes = Path({str(passes)!r})\n"
+            "pass_index = int(sys.argv[sys.argv.index('--only-pass') + 1])\n"
+            "with passes.open('a') as stream: stream.write(f'{pass_index}\\n')\n"
+            "if pass_index == 2:\n"
+            "    marker.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    marker.write_text('pass=2\\n')\n"
+        )
+        self.write_cfg(
+            "  - d5_pass: {pass: 1, allow_skip: true}\n"
+            "  - d5_pass: {pass: 2, allow_skip: true}\n"
+            "  - d5_pass: {pass: 3, allow_skip: true}\n"
+        )
+        proc = self.dispatch_async("start")
+        try:
+            state = self.wait_for_step_gate()
+            self.assertEqual(state["step"], "d5_pass")
+            self.assertEqual(state["index"], 1)
+            self.assertEqual(passes.read_text().splitlines(), ["1", "2"])
+            self.assertTrue(marker.is_file())
+            hold_id = state["hold"].get("id")
+            decided = self.dispatch_extra(
+                "decide", "--action", "continue", "--hold-id", hold_id,
+            )
+            self.assertEqual(decided.returncode, 0, decided.stderr + decided.stdout)
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err + out)
+            final_state = json.loads(self.lane_state_path("d5").read_text())
+            self.assertEqual(final_state["status"], "awaiting_final_approval")
+        finally:
+            self.reap_dispatch_worker(proc)
+
+    def test_d5_refit_clears_convergence_before_extra_round(self):
+        self.seed_approved_dc_lanes()
+        marker = self.root / "out/calib/run00001/d5_converged.txt"
+        attempts = self.root / "d5_refit_marker.txt"
+        script = self.scripts / "iterate_d5_align.py"
+        script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"marker = Path({str(marker)!r})\n"
+            f"attempts = Path({str(attempts)!r})\n"
+            "pass_index = int(sys.argv[sys.argv.index('--only-pass') + 1])\n"
+            "with attempts.open('a') as stream:\n"
+            "    stream.write(f'{pass_index}:{marker.exists()}\\n')\n"
+            "if pass_index == 2:\n"
+            "    marker.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    marker.write_text('pass=2\\n')\n"
+        )
+        self.write_cfg(
+            "  - d5_pass: {pass: 1, allow_skip: true}\n"
+            "  - d5_pass: {pass: 2, allow_skip: true}\n"
+            "  - d5_pass: {pass: 3, allow_skip: true}\n"
+        )
+        proc = self.dispatch_async("start")
+        try:
+            first = self.wait_for_step_gate()
+            self.assertEqual(first["index"], 1)
+            hold_id = first["hold"].get("id")
+            decided = self.dispatch_extra(
+                "decide", "--action", "refit", "--hold-id", hold_id,
+            )
+            self.assertEqual(decided.returncode, 0, decided.stderr + decided.stdout)
+            second = self.wait_for_step_gate()
+            self.assertEqual(second["step"], "d5_pass")
+            self.assertEqual(second["index"], 1)
+            self.assertEqual(
+                attempts.read_text().splitlines(),
+                ["1:False", "2:False", "2:False"],
+            )
+            hold_id = second["hold"].get("id")
+            decided = self.dispatch_extra(
+                "decide", "--action", "continue", "--hold-id", hold_id,
+            )
+            self.assertEqual(decided.returncode, 0, decided.stderr + decided.stdout)
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err + out)
+        finally:
+            self.reap_dispatch_worker(proc)
+
     def test_auto_skips_step_gate(self):
         (self.scripts / "iterate_hodo_chain.py").write_text(
             self._hodo_stub("pass\n"),
@@ -717,12 +811,14 @@ p.write_text(json.dumps(st) + '\\n')
         (self.scripts / "iterate_hodo_chain.py").write_text(
             self._hodo_stub("pass\n"),
         )
-        resumed = self.dispatch("resume")
-        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        resumed = self.dispatch_async("resume")
+        rc = self.drive_until_done(resumed)
+        out, err = resumed.communicate(timeout=5)
+        self.assertEqual(rc, 0, err + out)
         state = self.read_primary_state()
         self.assertEqual(state['status'], 'awaiting_final_approval')
         self.assertTrue((self.root / 'next').exists())
-        self.assertEqual([e['index'] for e in state['steps']], [0, 1])
+        self.assertEqual([e['index'] for e in state['steps']], [0, 0, 1])
 
     def test_dc_step_stops_when_run_user_param_is_missing(self):
         user_param = self.param / "USER" / "e72" / "UserParam_run00001"

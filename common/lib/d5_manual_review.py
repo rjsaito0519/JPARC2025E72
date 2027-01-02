@@ -20,6 +20,47 @@ POLICY = "d5_position_uncertain_human_exception_v1"
 DC_TOLERANCE_MM = 0.005
 THRESHOLD_REASON = "d5_position_threshold_review: completed native QA; no position update"
 
+# One-time, read-only exception review for the exact 3853 candidate/hold.
+# The prior blocked receipt did not contain an artifact SHA map, so every
+# relevant saved output is sealed here and any mismatch disables the UI.
+D5_3853_HOLD_ID = "f893e8cf0285dafa"
+D5_3853_EXECUTION_ID = "3ec8994c501d4ceb488b4ae2"
+D5_3853_GENERATION = "0aaeb92a7d75121514c65857"
+D5_3853_RESULT_GENERATION = "exec_1798424849448593767_4759f47f3018"
+D5_3853_WORKFLOW_OLD = "7d993c60848d814516a37ce4f217ddc63104ee82a74834861db0c86b4361d851"
+D5_3853_WORKFLOW_CURRENT = "04244681d7d42239cad6e05ace79c06570b2123d5c06cdb8ddbe6754a24492bb"
+D5_3853_HELPER_SHA256 = "55564312d77658cdb054337bbb195ffdea5606657ea7dd81267de41b65512f1a"
+D5_3853_METRIC_TOOL_SHA256 = "7ca322814b971e91ea0b5b33641e5623901206ff49d4522e745ba1d8686f443d"
+D5_3853_RESULT_SHA256 = "14d2de7d4589c52ea0d1a7579071e63eb8071b23d4fa1ede3f4da503d981b1f8"
+D5_3853_BASELINE_ROOT_SHA256 = {
+    "d5": "b4e24d25aef7bee5a270efbb6badf8ffe2008bfd19255d9ad46aed923dc200af",
+    "reference": "cdd4de1206c5ae932ff6e29b7841d6b9f620dd92dc1ab087eb3111613d7bb510",
+    "bcin": "6e4e73700dfe0e641c4e86cebbf43bce7fd8c15802873b0197f580e8927430f6",
+    "bcout": "40197059b3d0117fe10835e77ebe290ee98d4c509d4ab2ee6a49e1a049424b85",
+}
+D5_3853_CANDIDATE_ARTIFACT_SHA256 = {
+    "manifest.json": "7a592547d63188c470bfd785ca6fa598791ccc624d2a741cf76b9a82d09c8f10",
+    "candidate.done.json": "64c97badc1fb0b9299fc8b4f7199f205b879304658ceaeddc92267268fe30614",
+    "candidate_qa.pdf": "9bba818f7f0da1fc00e89dbf79dbf4f3b0712e3c2877e62f02b0872f4f1b4104",
+    "candidate.position.txt": "b8994595de2d100e01f7091855058c03283f27c1ed4772ccdb076df1cb85cb69",
+    "candidate.position.pdf": "6c74ac9a0331de314d9c6db48a0738b43fb92a13d37fedccb234a15e2f051291",
+    "baseline_full.metrics.json": "45f8afa268be31812178e2a0061e07ca8ab74f6c002e216abb9e709d7d0519e6",
+    "candidate_full.metrics.json": "a68ce2027f62d5be62f5f0a573b4367777f6682f14f0e779819bec756ce24b7c",
+    "paired_report.json": "c677482b401812931582f7765c74bddc1f84cef74d090ee1edfa8635ce059dfa",
+    "probe0.metrics.json": "203aa080715b8b84e3e3edaa5493cd66506e0baabec2c35e9347b8337f4d85a9",
+    "probe_minus.metrics.json": "669c2b4b13084b45d23e5d092ea61f5c5f1024de5db253e0f3ed014245c1a100",
+    "probe_plus.metrics.json": "edb0d8f4678dd598c036c444c8002517273a1e10d12bd384a378f26009ac5370",
+    "candidate/analyzer.conf": "32cfd1df0a3ad24cfe0a50f50633eb61bf51c73474f23b0766e3d25398c6812c",
+    "candidate/geometry": "581f340fe506c13b6b4c1a56d4ea8a655776c9ff3503f534550c7beb0dba2313",
+    "candidate/run03853_D5_K_candidate.root": "9466a5b399c7e80e96117326c4fc755dfde6a38dfa1048939ae51aba7ad07ecf",
+    "candidate_ref/analyzer.conf": "1cd6f76d195f5c3aa651e141155af881db2cb0769c55e01f418415d38b013218",
+    "candidate_ref/geometry": "6149b3d85cd3b14769ba49cf255b005e1381e49437fb1b61cf875f89b00e5492",
+    "candidate_ref/run03853_D5_K_candidate_ref.root": "5342cf5942caba0f96b9302f41cc3b3137ab8c3cd8766f28486d8769c1418984",
+}
+D5_3853_BASELINE_METRICS_AUDIT_SHA256 = "45f8afa268be31812178e2a0061e07ca8ab74f6c002e216abb9e709d7d0519e6"
+D5_3853_WORK = Path("/group/had/sks/Users/sryuta/JPARC2025E72/scratch_root/d5_translation/run03853/44d02bd4d6d55ca09d4a/exec_1798424849448593767_4759f47f3018")
+D5_3853_BASELINE_METRICS_AUDIT = (Path(__file__).resolve().parents[2] / ".work/d5_method_review_20261226/d5-practical-20261227-01/run_changes/s_only/reference_20261227/analysis_20261228/current_baseline_metrics.json")
+
 
 def _require(value, message):
     if not value:
@@ -350,7 +391,11 @@ def normalize_reason(reason):
     wrapper = "step d5_pass EXIT_CHECK (rc=3): "
     translation = (r"write_blocked:d5_translation "
                    r"checked_no_benefit_position_pending; QA (/[^\s;]+)")
-    if reason.startswith(wrapper) and re.fullmatch(translation, reason[len(wrapper):]):
+    blocked_candidate = (r"write_blocked:d5_translation blocked_candidate_validation; "
+                        r"QA (/[^\s;]+/candidate_qa\.pdf)")
+    if reason.startswith(wrapper) and (
+            re.fullmatch(translation, reason[len(wrapper):])
+            or re.fullmatch(blocked_candidate, reason[len(wrapper):])):
         return reason
     if reason.startswith(wrapper):
         reason = reason[len(wrapper):]
@@ -386,7 +431,148 @@ def _translation_driver():
     return module
 
 
-def _translation_evidence(run, particle, reason, root):
+def _blocked_candidate_3853_evidence(run, particle, reason, root, hold_id, worker_execution):
+    prefix = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+              "blocked_candidate_validation; QA ")
+    if not reason.startswith(prefix):
+        return None
+    _require(run == 3853 and particle == "K", "candidate warning exception is limited to run 3853 K")
+    _require(hold_id == D5_3853_HOLD_ID, "candidate warning hold changed")
+    execution = {
+        "execution_id": D5_3853_EXECUTION_ID, "generation": D5_3853_GENERATION,
+        "lane": "d5", "run": 3853,
+    }
+    _require(worker_execution == execution, "candidate warning execution changed")
+    work = D5_3853_WORK.resolve()
+    qa_path = Path(reason[len(prefix):]).resolve()
+    _require(qa_path == work / "candidate_qa.pdf", "candidate QA path differs from the pinned execution")
+    _require(Path(root).resolve() == Path(d5_alignment_proof.root_paths(run, particle)["d5"]).resolve(),
+             "manual review D5 root differs from current run target")
+
+    result_path, manifest_path = work / "result.json", work / "manifest.json"
+    result = json.loads(result_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    _require(_sha(result_path) == D5_3853_RESULT_SHA256
+             and _sha(manifest_path) == D5_3853_CANDIDATE_ARTIFACT_SHA256["manifest.json"],
+             "candidate result or manifest SHA changed")
+    _require(result.get("run") == 3853 and result.get("particle") == "K"
+             and result.get("state") == "blocked_candidate_validation"
+             and Path(str(result.get("work") or "")).resolve() == work
+             and Path(str(result.get("qa_pdf") or "")).resolve() == qa_path
+             and result.get("accepted") is False and result.get("candidate_accepted") is False
+             and result.get("applied") is False and result.get("improved") is False
+             and result.get("native_roots_unchanged_until_candidate_passes") is True,
+             "candidate scope or nonapplication evidence changed")
+    _require(result.get("generation") == D5_3853_RESULT_GENERATION,
+             "candidate execution generation changed")
+
+    driver = _translation_driver()
+    context = driver.source_context(run, particle)
+    saved_identity = result.get("identity")
+    current_identity = context.get("identity")
+    _require(isinstance(saved_identity, dict) and isinstance(current_identity, dict),
+             "candidate scientific identity is incomplete")
+    _require(saved_identity.get("algorithm") == D5_3853_WORKFLOW_OLD
+             and current_identity.get("algorithm") == D5_3853_WORKFLOW_CURRENT,
+             "candidate workflow is outside the exact reviewed code pair")
+    saved_without_code_path = {k: v for k, v in saved_identity.items() if k not in ("algorithm", "binary_path")}
+    current_without_code_path = {k: v for k, v in current_identity.items() if k not in ("algorithm", "binary_path")}
+    _require(saved_without_code_path == current_without_code_path,
+             "candidate scientific inputs or tool identities differ from current inputs")
+    _require(saved_identity.get("helper") == D5_3853_HELPER_SHA256
+             and saved_identity.get("metric_tool") == D5_3853_METRIC_TOOL_SHA256
+             and saved_identity.get("binary") == "833184a2a1e2360545ebe661a9ce7f21a49ad742b1d9da56c51791d5e0d1c2f8",
+             "candidate helper, metric tool or binary identity changed")
+    saved_binary = Path(saved_identity.get("binary_path", ""))
+    current_binary = Path(current_identity.get("binary_path", ""))
+    _require(saved_binary.is_file() and current_binary.is_file()
+             and (saved_binary.resolve() == current_binary.resolve() or saved_binary.samefile(current_binary))
+             and driver.digest(saved_binary) == saved_identity.get("binary")
+             and driver.digest(current_binary) == current_identity.get("binary"),
+             "candidate binary bytes differ from current bytes")
+    _require(manifest.get("identity") == saved_identity
+             and Path(manifest.get("binary", "")).resolve() == saved_binary.resolve()
+             and Path(manifest.get("raw", "")).resolve() == Path(context["raw"]).resolve(),
+             "candidate manifest scope differs")
+    for key, digest_value in saved_identity["parameters"].items():
+        row = (manifest.get("files") or {}).get(key) or {}
+        _require(row.get("source_sha256") == digest_value
+                 and Path(row.get("source", "")).resolve()
+                 == Path(saved_identity["parameter_paths"][key]).resolve(),
+                 "candidate parameter origin differs")
+    driver.validate_snapshot(manifest)
+
+    expected_checks = {
+        "all32_rms_improved": True, "all32_worst_not_increased": True,
+        "exclusive_rms_not_increased": True, "BLC1_local_5um": True,
+        "BLC2_local_5um": True, "native_position_10um": False,
+    }
+    validation = result.get("validation") or {}
+    position = result.get("position") or {}
+    values = position.get("values") or {}
+    _require(validation.get("passed") is False and validation.get("checks") == expected_checks
+             and position.get("passed") is False and position.get("fit_valid") is True,
+             "candidate must fail only the native position criterion")
+    expected_values = {"dy_a": .00935, "dy_b": .01194, "s": .02329,
+                       "dy_err_a": .01127, "dy_err_b": .00959, "dy_err": .01127}
+    _require(all(isinstance(values.get(k), (int, float)) and not isinstance(values.get(k), bool)
+                 and math.isclose(float(values[k]), v, rel_tol=0., abs_tol=5.e-7)
+                 for k, v in expected_values.items())
+             and math.isclose(float(position.get("tol_mm")), .01, abs_tol=1.e-12)
+             and math.isclose(float(position.get("score")), 2.329, abs_tol=1.e-6),
+             "candidate position values changed")
+    _require(result.get("baseline_retention_blocked") == "current position evidence unavailable",
+             "candidate baseline-retention note changed")
+
+    done = json.loads((work / "candidate.done.json").read_text())
+    tokens = result.get("candidate_input_tokens") or {}
+    trials = done.get("trials") or []
+    _require(len(trials) == 2 and {row.get("label") for row in trials} == {"candidate", "candidate_ref"},
+             "candidate completion receipt trial scope changed")
+    for row in trials:
+        root_path = str(Path(row.get("root", "")).resolve())
+        token = tokens.get(root_path)
+        _require(token is not None and done.get("roots", {}).get(row.get("key")) == token,
+                 "candidate ROOT input tokens differ from its completion receipt")
+    for relative, digest_value in D5_3853_CANDIDATE_ARTIFACT_SHA256.items():
+        artifact = work / relative
+        _require(artifact.is_file() and _sha(artifact) == digest_value,
+                 f"candidate artifact SHA changed: {relative}")
+    with qa_path.open("rb") as stream:
+        _require(stream.read(5) == b"%PDF-", "candidate QA PDF is invalid")
+
+    baseline_metrics = D5_3853_BASELINE_METRICS_AUDIT
+    _require(baseline_metrics.is_file()
+             and _sha(baseline_metrics) == D5_3853_BASELINE_METRICS_AUDIT_SHA256,
+             "independent current baseline metrics audit changed or is missing")
+    baseline_roots = d5_alignment_proof.root_paths(run, particle)
+    _require({key: _sha(baseline_roots[key]) for key in D5_3853_BASELINE_ROOT_SHA256}
+             == D5_3853_BASELINE_ROOT_SHA256,
+             "current baseline ROOT inputs changed")
+    return {
+        "state": result["state"], "hold_id": hold_id, "worker_execution": execution,
+        "identity": saved_identity, "workflow_compatibility": {
+            "saved_algorithm": D5_3853_WORKFLOW_OLD,
+            "current_algorithm": D5_3853_WORKFLOW_CURRENT,
+            "only_algorithm_identity_differs": True,
+        },
+        "result": _pin(result_path), "manifest": _pin(manifest_path),
+        "candidate_artifacts": {name: digest for name, digest in D5_3853_CANDIDATE_ARTIFACT_SHA256.items()},
+        "baseline_roots": {key: _pin(baseline_roots[key]) for key in D5_3853_BASELINE_ROOT_SHA256},
+        "baseline_metrics_audit": _pin(baseline_metrics),
+        "candidate_position": {"values_mm": expected_values, "score": 2.329,
+                                "tolerance_mm": .01, "checks": expected_checks},
+        "candidate_not_applied": True,
+        "candidate_baseline_retention_note": result["baseline_retention_blocked"],
+    }
+
+
+def _translation_evidence(run, particle, reason, root, *, hold_id=None, worker_execution=None):
+    blocked_prefix = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+                      "blocked_candidate_validation; QA ")
+    if reason.startswith(blocked_prefix):
+        return _blocked_candidate_3853_evidence(
+            run, particle, reason, root, hold_id, worker_execution)
     prefix = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
               "checked_no_benefit_position_pending; QA ")
     if not reason.startswith(prefix):
@@ -394,56 +580,99 @@ def _translation_evidence(run, particle, reason, root):
     driver = _translation_driver()
     work = Path(reason[len(prefix):]).resolve()
     base = (Path(config.SCRATCH_DIR) / "d5_translation" / f"run{run:05d}").resolve()
-    _require(work.parent == base and re.fullmatch(r"[0-9a-f]{20}", work.name),
-             "translation QA work is outside its canonical run scope")
+    try:
+        relative = work.relative_to(base)
+    except ValueError:
+        raise ValueError("translation QA work is outside its canonical run scope")
+    if len(relative.parts) == 1:
+        key_dir, generation = relative.parts[0], None
+    elif len(relative.parts) == 2:
+        key_dir, generation = relative.parts
+        _require(re.fullmatch(r"exec_[0-9]+_[0-9a-f]{12}", generation) is not None,
+                 "invalid translation QA generation directory")
+    else:
+        raise ValueError("invalid translation QA work directory depth")
+    _require(re.fullmatch(r"[0-9a-f]{20}", key_dir) is not None,
+             "invalid translation QA identity directory")
     result_path, manifest_path = work / "result.json", work / "manifest.json"
     result = json.loads(result_path.read_text())
     manifest = json.loads(manifest_path.read_text())
     context = driver.source_context(run, particle)
-    identity = context["identity"]
+    current_identity = context["identity"]
+    saved_identity = result.get("identity")
     events = result.get("probe_events")
-    _require(type(events) is int and 0 < events <= 100000, "invalid translation probe scope")
-    key = json.dumps({"identity": identity, "probe_events": events}, sort_keys=True).encode()
-    canonical = (Path(config.SCRATCH_DIR) / "d5_translation" / f"run{run:05d}"
-                 / hashlib.sha256(key).hexdigest()[:20]).resolve()
-    _require(work == canonical and Path(result.get("work", "")).resolve() == work,
-             "translation QA work is not the current canonical execution")
+    _require(isinstance(saved_identity, dict) and type(events) is int
+             and 0 < events <= 100000, "invalid translation identity or probe scope")
+    key = json.dumps({"identity": saved_identity, "probe_events": events}, sort_keys=True).encode()
+    expected_key_dir = hashlib.sha256(key).hexdigest()[:20]
+    _require(key_dir == expected_key_dir and result.get("work")
+             and Path(result["work"]).resolve() == work,
+             "translation QA generation does not match its saved identity")
+
+    saved_current = {key: value for key, value in saved_identity.items() if key != "binary_path"}
+    live_current = {key: value for key, value in current_identity.items() if key != "binary_path"}
+    _require(saved_current == live_current, "translation QA scientific identity differs from current inputs")
+    saved_binary = Path(saved_identity.get("binary_path", ""))
+    current_binary = Path(current_identity.get("binary_path", ""))
+    _require(saved_binary.is_file() and current_binary.is_file()
+             and (saved_binary.resolve() == current_binary.resolve() or saved_binary.samefile(current_binary))
+             and driver.digest(saved_binary) == saved_identity.get("binary")
+             and driver.digest(current_binary) == current_identity.get("binary")
+             and saved_identity.get("binary") == current_identity.get("binary"),
+             "translation QA binary identity differs")
     _require(result.get("run") == run and result.get("particle") == particle
-             and result.get("policy") == driver.POLICY
-             and result.get("identity") == identity and manifest.get("identity") == identity,
-             "translation result/manifest scope or current identity mismatch")
+             and result.get("policy") == driver.POLICY and manifest.get("identity") == saved_identity,
+             "translation result/manifest scope or identity mismatch")
+    _require(Path(root).resolve() == Path(d5_alignment_proof.root_paths(run, particle)["d5"]).resolve(),
+             "manual review D5 root differs from current run target")
+    events = result["probe_events"]
+    _require(all(Path(manifest.get(saved, "")).resolve() == Path(context[current]).resolve()
+                 for saved, current in (("source_conf", "conf"), ("source_runlist", "runlist"),
+                                        ("raw", "raw"))),
+             "translation manifest input origin mismatch")
+    manifest_binary = Path(manifest.get("binary", ""))
+    _require(manifest_binary.is_file()
+             and (manifest_binary.resolve() == current_binary.resolve()
+                  or manifest_binary.samefile(current_binary)),
+             "translation manifest binary target mismatch")
+    for key, digest_value in saved_identity["parameters"].items():
+        row = manifest["files"][key]
+        _require(Path(row["source"]).resolve() == Path(saved_identity["parameter_paths"][key]).resolve()
+                 and row["source_sha256"] == digest_value,
+                 "translation parameter origin mismatch")
+    driver.validate_snapshot(manifest)
+    _require(driver.valid_artifacts(result), "translation artifact changed or missing")
     _require(result.get("state") == "checked_no_benefit_position_pending"
              and result.get("accepted") is False and result.get("applied") is False
              and result.get("improved") is False and result.get("evaluated") is True
              and result.get("baseline_position_passed") is False
              and result.get("weak_dy_suppressed") is True
-             and result.get("native_roots_unchanged_until_candidate_passes") is True
-             and (result.get("response") or {}).get("predicted_benefit") is False,
+             and result.get("native_roots_unchanged_until_candidate_passes") is True,
              "translation is not an unchanged pending-position check")
     _require(abs(_finite(result.get("budget_s_total_um"))) <= 5.,
              "translation budget invalid")
-    _require(all(Path(manifest.get(saved, "")).resolve() == Path(context[current]).resolve()
-                 for saved, current in (("source_conf", "conf"), ("source_runlist", "runlist"),
-                                        ("binary", "binary"), ("raw", "raw"))),
-             "translation manifest input origin mismatch")
-    for key, digest in identity["parameters"].items():
-        row = manifest["files"][key]
-        _require(Path(row["source"]).resolve() == Path(identity["parameter_paths"][key]).resolve()
-                 and row["source_sha256"] == digest, "translation parameter origin mismatch")
-    driver.validate_snapshot(manifest)
-    _require(driver.valid_artifacts(result), "translation artifact changed or missing")
-    required = {str(path.resolve()) for path in (
-        manifest_path, Path(root), work / "baseline_full.metrics.json",
-        work / "probe0.metrics.json", work / "probe_minus.metrics.json",
-        work / "probe_plus.metrics.json",
-    )}
+    response = result.get("response")
+    _require(isinstance(response, dict) and response.get("predicted_benefit") is False,
+             "translation response is incomplete or predicts benefit")
+    probe_rows = [json.loads((work / f"{label}.metrics.json").read_text())
+                  for label in ("probe0", "probe_minus", "probe_plus")]
+    recomputed = driver.solve_s(
+        *probe_rows, step_um=_finite(response.get("step_um")),
+        current_s_um=_finite(response.get("budget_s_before_um")))
+    _require(recomputed == response and recomputed.get("predicted_benefit") is False,
+             "translation response differs from pinned probes or is incomplete")
+    required = {str(manifest_path.resolve()), str(Path(root).resolve()),
+                str((work / "baseline_full.metrics.json").resolve()),
+                str((work / "probe0.metrics.json").resolve()),
+                str((work / "probe_minus.metrics.json").resolve()),
+                str((work / "probe_plus.metrics.json").resolve())}
     _require(required <= set(result["artifacts"]), "translation baseline/manifest evidence incomplete")
-    return {"state": result["state"], "identity": identity,
+    return {"state": result["state"], "identity": saved_identity,
             "result": _pin(result_path), "manifest": _pin(manifest_path),
             "artifacts": result["artifacts"]}
 
 
-def build(run, particle, reason, *, expected_pass=None):
+def build(run, particle, reason, *, expected_pass=None, hold_id=None, worker_execution=None):
     """Build current immutable review metadata, or raise ValueError; never adopt."""
     reason = normalize_reason(reason)
     _require(particle in ("Pi", "K"), "particle must be Pi or K")
@@ -451,11 +680,14 @@ def build(run, particle, reason, *, expected_pass=None):
     tag = f"run{run:05d}"
     roots = d5_alignment_proof.root_paths(run, particle)
     geometry = Path(config.PARAM_DIR) / "DCGEO" / config.SUB_DIR / f"DCGeomParam_{tag}_{particle}"
+    from . import d5_geometry_integrity
+    d5_geometry_integrity.validate_standard_geometry(geometry)
     folder = Path(config.OUTPUT_DIR) / "calib" / tag
     try:
         before = {key: qa_session.input_token(path) for key, path in roots.items()}
         geometry_pin = _pin(geometry)
-        translation = _translation_evidence(run, particle, reason, roots["d5"])
+        translation = _translation_evidence(run, particle, reason, roots["d5"],
+                                              hold_id=hold_id, worker_execution=worker_execution)
         params = _inputs(run, particle, roots, geometry)
         fit, position = _position(run, particle, roots, geometry, folder, reason)
         qa = _qa(run, particle, roots, geometry, fit, expected_pass=expected_pass)
@@ -467,7 +699,8 @@ def build(run, particle, reason, *, expected_pass=None):
                     "automatic_eligible": False, "geometry": geometry_pin, "roots": before,
                     "tracking_params": params, "position": position, "qa": qa, "dc": dc}
         if translation is not None:
-            _require(translation == _translation_evidence(run, particle, reason, roots["d5"]),
+            _require(translation == _translation_evidence(run, particle, reason, roots["d5"],
+                                                                   hold_id=hold_id, worker_execution=worker_execution),
                      "translation evidence changed during manual review")
             evidence["translation"] = translation
         return evidence
@@ -478,10 +711,13 @@ def build(run, particle, reason, *, expected_pass=None):
 def valid(run, particle, evidence, *, expected_pass=None):
     """Recompute every binding, including QA; approval itself does not alter it."""
     try:
+        translation = (evidence.get("translation") or {}) if isinstance(evidence, dict) else {}
         return (isinstance(evidence, dict) and type(evidence.get("schema")) is int
                 and evidence["schema"] == 1
                 and json.dumps(evidence, sort_keys=True, allow_nan=False)
-                == json.dumps(build(run, particle, evidence.get("reason"), expected_pass=expected_pass),
+                == json.dumps(build(run, particle, evidence.get("reason"), expected_pass=expected_pass,
+                                    hold_id=translation.get("hold_id"),
+                                    worker_execution=translation.get("worker_execution")),
                               sort_keys=True, allow_nan=False))
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -496,5 +732,15 @@ def warning(evidence):
             + f"; err_a={values['dy_err_a']*1000:.3f}um, err_b={values['dy_err_b']*1000:.3f}um"
             + f"; 位置基準=±{pos['tolerance_mm']*1000:g}um。位置更新なし。"
             + "人が現在のQAを確認して警告付きで採用。DC Gaussian基準5umを維持。")
+    translation = evidence.get("translation") or {}
+    if translation.get("state") == "blocked_candidate_validation":
+        candidate = translation["candidate_position"]
+        vals = candidate["values_mm"]
+        text += (" 現行定数の測定値は上記です。未適用の+5µm候補は "
+                 + ", ".join(f"{key}={vals[key]*1000:+.2f}µm" for key in ("dy_a", "dy_b", "s"))
+                 + f"（最大={max(abs(vals[k]) for k in ('dy_a','dy_b','s'))*1000:.2f}µm、"
+                 + f"dy_err=max({vals['dy_err_a']*1000:.2f}, {vals['dy_err_b']*1000:.2f})="
+                 + f"{max(vals['dy_err_a'], vals['dy_err_b'])*1000:.2f}µm）で位置基準のみ未達。"
+                 + "ほかの候補検査は通過しました。現行定数と現在のbaseline QAを確認する警告付き暫定判断です。")
     findings = [row["median_review_reason"] for row in evidence["dc"].values() if row["median_review_reason"]]
     return text + (" DC median QA（基準±5um）: " + "; ".join(findings) if findings else "")

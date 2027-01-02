@@ -106,12 +106,12 @@ class TranslationTests(unittest.TestCase):
         workflow=importlib.util.module_from_spec(spec);spec.loader.exec_module(workflow)
         identity={"geometry":"candidate","Res":"fixed"}
         evidence={"policy":method.POLICY,"accepted":True,"identity":identity,"state":"applied"}
-        with patch.object(workflow,"read",return_value=evidence),patch.object(workflow,"source_context",return_value={"identity":identity}),patch.object(workflow,"validate_current_receipt",return_value=True):
+        with patch.object(workflow,"read",return_value=evidence),patch.object(workflow,"source_context",return_value={"identity":identity}),patch.object(workflow.d5_evidence_receipt,"valid_artifacts",return_value=True),patch.object(workflow,"validate_current_receipt",return_value=True):
             self.assertTrue(workflow.current_evidence(2652,"K"))
-        with patch.object(workflow,"read",return_value=evidence),patch.object(workflow,"source_context",return_value={"identity":{"geometry":"changed","Res":"fixed"}}),patch.object(workflow,"validate_current_receipt",return_value=True):
+        with patch.object(workflow,"read",return_value=evidence),patch.object(workflow,"source_context",return_value={"identity":{"geometry":"changed","Res":"fixed"}}),patch.object(workflow.d5_evidence_receipt,"valid_artifacts",return_value=True),patch.object(workflow,"validate_current_receipt",return_value=True):
             self.assertFalse(workflow.current_evidence(2652,"K"))
         evidence["policy"]="old"
-        with patch.object(workflow,"read",return_value=evidence),patch.object(workflow,"source_context",return_value={"identity":identity}),patch.object(workflow,"validate_current_receipt",return_value=True):
+        with patch.object(workflow,"read",return_value=evidence),patch.object(workflow,"source_context",return_value={"identity":identity}),patch.object(workflow.d5_evidence_receipt,"valid_artifacts",return_value=True),patch.object(workflow,"validate_current_receipt",return_value=True):
             self.assertFalse(workflow.current_evidence(2652,"K"))
 
 
@@ -127,11 +127,14 @@ class NativeWorkflowTests(unittest.TestCase):
         self.base=Path(self.temp.name);self.w=workflow_module();self.stack=ExitStack();self.addCleanup(self.stack.close)
         self.analyzer=self.base/"analyzer";self.param=self.analyzer/"param"
         cfg=self.w.config
+        template_source=Path(cfg.PARAM_DIR)/"DCGEO/example/DCGeomParam_e72_example"
         for name,value in (("ANALYZER_DIR",self.analyzer),("PARAM_DIR",self.param),
                            ("OUTPUT_DIR",self.base/"output"),("SCRATCH_DIR",self.base/"scratch"),("SUB_DIR","e72")):
             self.stack.enter_context(patch.object(cfg,name,value))
-        self.geo=self.param/"geometry";self.geo.parent.mkdir(parents=True)
-        self.geo.write_text(geometry());self.original=self.geo.read_bytes()
+        self.geo=self.param/"DCGEO/e72/DCGeomParam_run02652_K";self.geo.parent.mkdir(parents=True)
+        template_copy=self.param/"DCGEO/example"/template_source.name
+        template_copy.parent.mkdir(parents=True,exist_ok=True);template_copy.write_bytes(template_source.read_bytes())
+        self.geo.write_bytes(template_source.read_bytes());self.original=self.geo.read_bytes()
         self.binary=self.analyzer/"D5Tracking";self.binary.write_text("fake pinned binary")
         self.raw=self.analyzer/"rawdata/run02652.dat";self.raw.parent.mkdir(parents=True);self.raw.write_bytes(b"fixed raw")
         (self.raw.parent/"recorder.log").write_text("x 2652 "+"x "*13+"200000\n")
@@ -222,7 +225,7 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(self.w.read(self.w.pending_path(2652,"K"))["phase"],"rolled_back")
         recovered=self.run_method(apply=True)
         self.assertEqual(recovered["state"],"applied")
-        self.assertEqual(len(self.calls),2)
+        self.assertEqual(len(self.calls),4)
     def test_after_write_crash_recovers_without_second_translation_or_decode(self):
         first=self.run_method(apply=True);expected=self.geo.read_bytes()
         pending=self.w.read(self.w.pending_path(2652,"K"));pending["phase"]="prepared"
@@ -247,10 +250,31 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(self.geo.read_bytes(),self.original)
     def test_short_event_bound_and_invalid_requests(self):
         (self.raw.parent/"recorder.log").write_text("x 2652 "+"x "*13+"10000\n")
-        self.run_method(prepare_only=True)
-        self.assertEqual(self.w.read(self.base/"work/result.json")["probe_events"],10000)
+        first=self.run_method(prepare_only=True)
+        self.assertEqual(self.w.read(Path(first["work"])/"result.json")["probe_events"],10000)
         for value in (0,-1,True):
             with self.assertRaises(ValueError):self.run_method(events=value,prepare_only=True)
+    def test_delayed_refine_import_works_with_old_loaded_helper_surface(self):
+        import importlib.util
+        import common.lib.d5_residual_translation as old_helper
+        self.assertFalse(hasattr(old_helper,"valid_receipt_artifacts"))
+        self.assertFalse(hasattr(old_helper,"receipt_identity_matches"))
+        spec=importlib.util.spec_from_file_location(
+            "refine_d5_translation_delayed_compat",REPO/"calibration/scripts/refine_d5_translation.py")
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertTrue(hasattr(module,"d5_evidence_receipt"))
+
+    def test_same_work_base_allocates_immutable_generations(self):
+        first=self.run_method(prepare_only=True)
+        first_dir=Path(first["work"])
+        first_result=(first_dir/"result.json").read_bytes()
+        second=self.run_method(prepare_only=True)
+        self.assertNotEqual(first["work"],second["work"])
+        self.assertTrue(first_dir.is_dir())
+        self.assertEqual((first_dir/"result.json").read_bytes(),first_result)
+        self.assertTrue((Path(second["work"])/"manifest.json").is_file())
+
     def test_partial_full_baseline_rejected(self):
         self.doc["RUN"]["run02652_K_d5"]["nevents"]=10000
         self.runlist.write_text(self.w.yaml.safe_dump(self.doc))
@@ -279,9 +303,25 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual({p.name for p in destinations},{Path(t["root"]).name for t in trials})
         self.assertEqual(len({p.parent for p in destinations}),1)
 
+    def test_nonstandard_geometry_stops_direct_translation_before_decode_or_write(self):
+        changed=[]
+        for line in self.geo.read_text().splitlines():
+            fields=line.split("#",1)[0].split()
+            if len(fields)==13 and fields[0]=="1":
+                fields[4]=str(float(fields[4])+180.0); line="\t".join(fields)
+            changed.append(line)
+        self.geo.write_text("\n".join(changed)+"\n")
+        before=self.geo.read_bytes()
+        with self.assertRaisesRegex(ValueError,"Z current="):
+            self.w.execute(2652,"K",work_dir=self.base/"blocked",apply=True)
+        self.assertEqual(self.geo.read_bytes(),before)
+        self.assertFalse(self.calls)
+
     def test_neutral_requires_valid_position_and_source_stays_fixed(self):
         from common.lib import d5_alignment_proof
         self.center=0.
+        proof_path=d5_alignment_proof.position_evidence_path(2652)
+        proof_path.parent.mkdir(parents=True,exist_ok=True);proof_path.write_text("{}")
         with patch.object(d5_alignment_proof,"load_position_evidence",return_value={}):
             result=self.run_method(apply=True)
         self.assertEqual(result["state"],"checked_no_benefit")
@@ -291,7 +331,13 @@ class NativeWorkflowTests(unittest.TestCase):
     def test_step_budget_survives_epoch_change(self):
         result=self.run_method(apply=True)
         self.assertEqual(result["budget_s_total_um"],2.)
-        self.geo.write_text(self.geo.read_text().replace("\t.2\t","\t.21\t"))
+        changed=[]
+        for line in self.geo.read_text().splitlines():
+            fields=line.split("#",1)[0].split()
+            if len(fields)==13 and fields[0]=="1":
+                fields[9]="0.21"; line="\t".join(fields)
+            changed.append(line)
+        self.geo.write_text("\n".join(changed)+"\n")
         self.assertFalse(self.w.current_evidence(2652,"K"))
         # The former accepted proof still retains the debit; source changes do
         # not turn another2um adjustment into a fresh zero-budget response.

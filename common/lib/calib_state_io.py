@@ -18,6 +18,7 @@ _PROGRESS_RECORDS = {
     "worker_authority.json", "worker_heartbeat.json", "progress.jsonl",
     "d5_translation_K.json", "d5_translation_Pi.json",
     "d5_position_check.json", "d5_converged.txt",
+    "decode_execution.json", "canonical_replace.json",
 }
 
 
@@ -60,10 +61,14 @@ def runtime_record_is_group_readable(relative):
     if relative is None or not re.fullmatch(r"run\d{5,}", relative.parts[0]):
         return False
     return relative.name in _PROGRESS_RECORDS or (
+        relative.name.startswith("cleanup-") and relative.suffix == ".json"
+    ) or (
         relative.name == "state.json" and "executions" in relative.parts
-    ) or (relative.parts[1:2] == ("qa_manifests",)
-          and (len(relative.parts) == 3 and relative.suffix == ".json"
-               or len(relative.parts) == 4 and relative.suffix == ".pdf"))
+    ) or (
+        relative.parts[1:2] == ("qa_manifests",)
+        and (len(relative.parts) == 3 and relative.suffix == ".json"
+             or len(relative.parts) == 4 and relative.suffix == ".pdf")
+    )
 
 
 def _ensure_runtime_directory(path, root, *, exist_ok):

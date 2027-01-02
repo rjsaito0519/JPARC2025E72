@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DISPATCH_SCRIPT = PROJECT_ROOT / "calibration" / "scripts" / "calib_dispatch.py"
 EXTRA_HDPHC_SCRIPT = PROJECT_ROOT / "calibration" / "scripts" / "extra_hdphc_iter.py"
 OPS = (
-    "status", "stop", "resume", "approve", "revoke",
+    "status", "stop", "resume", "approve", "approve-warning", "revoke",
     "hold", "decide", "hdphc-again", "flag", "clear",
     "proceed", "retry", "resi-again", "gate-stop",
     "phc-go", "phc-range", "phc-finish", "d5-again", "d5-accept",
@@ -194,7 +194,7 @@ def parse_calib_text(
         if len(fields) != 3 or not fields[0].isdigit() or int(fields[0]) < 1 or not all(fields[1:]):
             return None, None, "d5-accept requires run:hold_id:evidence_sha from the latest QA", {}
         return op, int(fields[0]), "", {"hold_id": fields[1], "subject_sha": fields[2]}
-    if op in ("approve", "revoke", "d5-again") and ":" in token:
+    if op in ("approve", "approve-warning", "revoke", "d5-again") and ":" in token:
         run_s, sha = token.split(":", 1)
         try:
             run = int(run_s)
@@ -708,17 +708,21 @@ def run_dispatch(
     dispatch_cmd = {
         "flag": "flag-channel",
         "clear": "clear-channel",
+        "approve-warning": "approve",
     }.get(command, command)
     cmd = [sys.executable, str(DISPATCH_SCRIPT), dispatch_cmd, str(yml)]
     if command == "resume" and lane:
         cmd += ["--lane", lane]
     if command == "decide" and user_id:
         cmd += ["--user-id", user_id]
-    if command in ("approve", "revoke"):
-        if command == "approve":
+    if command in ("approve", "approve-warning", "revoke"):
+        if command in ("approve", "approve-warning"):
             cmd += ["--via", "slack"]
             if user_id:
                 cmd += ["--user-id", str(user_id)]
+            if command == "approve-warning":
+                from . import calib_approval
+                cmd += ["--note", calib_approval.D5_TRANSLATION_WARNING_ACK_NOTE]
         if subject_sha:
             cmd += ["--subject-sha", str(subject_sha)]
     if command == "hold":

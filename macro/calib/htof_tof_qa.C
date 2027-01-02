@@ -52,7 +52,7 @@ void htof_tof_qa(const char* out = "htof_tof_qa.pdf",
         if (f.IsZombie()) { printf("Error: cannot open run%s_TPCHelixHTOF.root\n", r.Data()); return; }
         TTreeReader rd("htof", &f);
         TTreeReaderValue<std::vector<Int_t>> pid(rd, "pid"), seg_match(rd, "seg_match"), isb(rd, "is_beam"), isa(rd, "is_accidental"), chg(rd, "charge");
-        TTreeReaderValue<std::vector<Double_t>> seg(rd, "extrap_seg"), dtpi(rd, "dt_pi"), dtp(rd, "dt_p"), m2(rd, "m2"),
+        TTreeReaderValue<std::vector<Double_t>> seg(rd, "extrap_seg"), dtpi(rd, "dt_pi"), dtp(rd, "dt_p"), m2(rd, "mass_square"),
             pv(rd, "p_vtx"), L(rd, "L_sec"), nspi(rd, "nsigma_pi"), nsp(rd, "nsigma_p");
         while (rd.Next()) {
             for (size_t i = 0; i < pid->size(); i++) {

@@ -163,9 +163,12 @@ class ResidualAlignmentIntegrationTests(unittest.TestCase):
         import update_param as update
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             base=Path(tmp);hist=base/"history";root=base/"decoded.root"
-            geometry=base/"geometry";geometry.write_text("private")
+            from common.lib import d5_geometry_integrity
+            geometry=base/"geometry"
+            geometry.write_text(d5_geometry_integrity.standard_template_path().read_text())
             args=SimpleNamespace(blc="BLC1",run=1,chamber="BcIn",suffix="K")
-            pf=SimpleNamespace(path=geometry,get_data_dict=lambda **kw:{"1":[0.]*13})
+            current={str(row_id):[0.]*13 for row_id in range(1,17)}
+            pf=SimpleNamespace(path=geometry,get_data_dict=lambda **kw:current)
             stack.enter_context(patch.dict(os.environ,{"E72_CALIB_STEP":"unit-residual",
                                                        "E72_CALIB_RESIDUAL_PASS":"4"}))
             stack.enter_context(patch.object(update,"decode",return_value=root))
@@ -176,7 +179,7 @@ class ResidualAlignmentIntegrationTests(unittest.TestCase):
             reason=stack.enter_context(patch.object(update.calib_anomaly,"remember_check_reason"))
             for i,value in enumerate([.010,.0085,.00725,.00725,.00725,.00725]):
                 root.write_text("independent decode "+"x"*i)
-                fit.return_value={"1":[value,.2]}
+                fit.return_value={str(row_id):[value,.2] for row_id in range(1,17)}
                 data,states,pending=update.collect_residual(args,pf)
                 expected=conv.SETTLED if i==5 else conv.WRITTEN
                 self.assertEqual(states,[expected])

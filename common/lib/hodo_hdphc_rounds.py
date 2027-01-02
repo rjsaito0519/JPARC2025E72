@@ -110,7 +110,14 @@ def snapshot_round(
                 })
                 continue
             sealed = qa_dir / path.name
-            shutil.copy2(path, sealed)
+            if sealed.is_symlink():
+                # A refit creates a private snapshot and preserves the approved copy.
+                with tempfile.TemporaryDirectory(prefix=".refit-", dir=qa_dir) as staging:
+                    replacement = Path(staging) / sealed.name
+                    shutil.copy2(path, replacement)
+                    os.replace(replacement, sealed)
+            else:
+                shutil.copy2(path, sealed)
             qa_files.append({
                 "name": path.name,
                 "sha": qa_session.file_sha256(sealed),
@@ -156,8 +163,9 @@ def snapshot_round(
 
 
 #_____________________________________________________________________________
-def load_journal(run: int) -> list[dict[str, Any]]:
-    path = journal_path(run)
+def load_journal(run: int, *, path: Path | None = None) -> list[dict[str, Any]]:
+    if path is None:
+        path = journal_path(run)
     if not path.is_file():
         return []
     rows = {}

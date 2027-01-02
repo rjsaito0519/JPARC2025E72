@@ -66,6 +66,12 @@ class D5BlockedFinalUITests(unittest.TestCase):
              mock.patch.object(slack_notify, "try_notify_failure", return_value=(True, "posted")) as post:
             self.assertEqual(ui.notify(3777, self.sha, self.state, self.subject), (True, "posted"))
         self.assertEqual(post.call_args.args[1], "awaiting_final_approval:" + self.sha[:8])
+        self.assertTrue(post.call_args.kwargs["native_blocks"])
+        payload = slack_notify._message_layout(
+            post.call_args.args[2], post.call_args.kwargs["blocks"], native_blocks=True,
+        )
+        self.assertEqual(payload["attachments"], [])
+        self.assertEqual(payload["blocks"], post.call_args.kwargs["blocks"])
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_changed_or_ambiguous_final_subject_never_posts(self):
@@ -85,6 +91,42 @@ class D5BlockedFinalUITests(unittest.TestCase):
              mock.patch.object(ui, "notify", return_value=(True, "review")) as notify:
             self.assertEqual(approval.notify_awaiting_slack(3777, self.sha, self.state), (True, "review"))
         notify.assert_called_once()
+
+    def test_3853_blocked_candidate_shows_only_current_warning_decision(self):
+        reason = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+                  "blocked_candidate_validation; QA /group/.../candidate_qa.pdf")
+        warning = ("現行定数 dy_a=+9.60µm, dy_b=+12.16µm, s=+28.78µm。"
+                   "未適用候補 dy_a=+9.35µm, dy_b=+11.94µm, s=+23.29µm。")
+        with mock.patch.object(approval, "d5_translation_exit_diagnostic", return_value="candidate position failed"), \
+             mock.patch.object(approval, "d5_manual_action_preview",
+                               return_value={"warning": warning, "sha": "review-sha"}):
+            blocks = approval.exit_check_action_blocks(
+                3853, "d5_pass", 1, "f893e8cf0285dafa", lane="d5", reason=reason)
+        text = json.dumps(blocks, ensure_ascii=False)
+        self.assertIn("+28.78µm", text)
+        self.assertIn("+23.29µm", text)
+        self.assertIn("未適用", text)
+        self.assertIn("baseline位置証拠がない", text)
+        self.assertIn("全QAは独立して再照合", text)
+        self.assertNotIn("次へ進む", text)
+        self.assertNotIn("手直ししてやり直し", text)
+        actions = blocks[1]["elements"]
+        self.assertEqual([row["action_id"] for row in actions], ["calib_d5_accept_warning"])
+        self.assertIn("実行者本人", actions[0]["confirm"]["text"]["text"])
+        self.assertIn("本人の警告付き手動承認", actions[0]["confirm"]["text"]["text"])
+
+    def test_3853_blocked_candidate_without_current_preview_keeps_buttons_hidden(self):
+        reason = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+                  "blocked_candidate_validation; QA /group/.../candidate_qa.pdf")
+        with mock.patch.object(approval, "d5_translation_exit_diagnostic", return_value="candidate position failed"), \
+             mock.patch.object(approval, "d5_manual_action_preview", return_value=None):
+            blocks = approval.exit_check_action_blocks(
+                3853, "d5_pass", 1, "f893e8cf0285dafa", lane="d5", reason=reason)
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("警告付き判断ボタンなし", blocks[0]["text"]["text"])
+        self.assertIn("厳密に結び付けられない", blocks[0]["text"]["text"])
+        self.assertIn("candidate position failed", blocks[0]["text"]["text"])
+        self.assertNotIn("calib_d5_accept_warning", json.dumps(blocks))
 
     def test_summary_exposes_current_blocked_final_controls(self):
         key = "awaiting_final_approval:" + self.sha[:8]

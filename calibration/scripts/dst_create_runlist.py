@@ -138,7 +138,7 @@ DEFAULTS = {
     "TPCPRM:": "param/TPCPRM/e72/TPCParam_e72_example",
     "TPCPOS:": "param/TPCPOS/TPCPositionCorrectionMap_e72_1",
     "DCGEO:": "param/DCGEO/example/DCGeomParam_e72_example",
-    "FLDMAP:": "param/FLDMAP/ShsFieldMap_20210526_Extrapolated_TPC0",
+    "FLDMAP:": "/home/had/sryuta/public/fieldmap/ShsFieldMap_20210526_Extrapolated_HS0",
 }
 
 HSFLD_DEFAULTS = {
@@ -221,7 +221,9 @@ def era_conf_name(run_num: int) -> str:
         return "analyzer_e72_example1.conf"
     if run_num < 3642:
         return "analyzer_e72_example2.conf"
-    return "analyzer_e72_example3.conf"
+    if run_num < 4292:
+        return "analyzer_e72_example3.conf"
+    return "analyzer_e72_example4.conf"
 
 
 def find_run_specific(key: str, run_num: int, mode_label: str = None):

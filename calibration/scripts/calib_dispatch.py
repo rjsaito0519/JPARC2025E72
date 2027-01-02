@@ -517,17 +517,28 @@ def next_hodo_phc_round(steps, current_round):
 
 
 #_____________________________________________________________________________
+def d5_convergence_is_current(run, *, kaon=False):
+    """Require a current proof before eliding a successful D5 intermediate gate."""
+    from common.lib import d5_alignment_proof
+
+    try:
+        return d5_alignment_proof.valid(int(run), "K" if kaon else "Pi")
+    except (OSError, ValueError, TypeError, KeyError, ImportError):
+        return False
+
+
+#_____________________________________________________________________________
 def should_gate_after_step(
-    run, name, rc, *, has_next, automatic,
+    run, name, rc, *, has_next, automatic, kaon=False,
     hodo_phc_finished=False, force_hodo_phc_review=False,
 ):
-    """Wait for review after convergence, not after every PHC round."""
+    """Keep human gates for uncertain D5 state; route proven convergence to final QA."""
     if rc != runner.EXIT_OK or automatic:
         return False
     if name == "d5_pass":
-        # The final QA already offers approve/iterate; avoid a second review
-        # gate immediately before it. Earlier convergence gates stay intact.
-        return has_next and d5_converged_path(run).is_file()
+        marker = d5_converged_path(run)
+        return bool(has_next and marker.is_file()
+                    and not d5_convergence_is_current(run, kaon=kaon))
     if name == "hodo_hdphc":
         return has_next and (hodo_phc_finished or force_hodo_phc_review)
     return has_next
@@ -862,11 +873,12 @@ def mark_gate_waiter(run, *, waiting=True):
 
 
 #_____________________________________________________________________________
-def wait_held_decision(run, hold_id, *, poll_s=None, label="gate"):
-    """Block until Slack/CLI decide (or gate-stop) for this hold id.
+def wait_held_decision(run, hold_id, *, poll_s=None, label="gate", require_bot=True):
+    """Block until an allowed Slack/CLI decision (or gate-stop) for this hold id.
 
     Returns 'continue' | 'refit' | 'resi-again' | 'stop'.
-    Used for step_gate and exit_check in-process waits.
+    Diagnostic-only technical holds may wait for the local CLI without starting
+    or requiring the Slack bot.
     """
     if poll_s is None:
         try:
@@ -875,18 +887,24 @@ def wait_held_decision(run, hold_id, *, poll_s=None, label="gate"):
             poll_s = GATE_WAIT_POLL_S
         if poll_s <= 0:
             poll_s = GATE_WAIT_POLL_S
-    from common.lib import slack_bot_ensure
+    if require_bot:
+        from common.lib import slack_bot_ensure
 
-    ok_bot, bot_msg = slack_bot_ensure.ensure_slack_bot(required=True)
-    if not ok_bot:
-        runner.fail(f"slack bot required for {label}: {bot_msg}")
-    runner.info(bot_msg)
-    runner.info(
-        f"waiting for Slack Proceed / Refit / Stop (or resi-again when available) "
-        f"(hold_id={hold_id}; pid={os.getpid()}; "
-        f"cluster bot tmux {slack_bot_ensure.TMUX_SESSION} "
-        f"via shared heartbeat)"
-    )
+        ok_bot, bot_msg = slack_bot_ensure.ensure_slack_bot(required=True)
+        if not ok_bot:
+            runner.fail(f"slack bot required for {label}: {bot_msg}")
+        runner.info(bot_msg)
+        runner.info(
+            f"waiting for Slack Proceed / Refit / Stop (or resi-again when available) "
+            f"(hold_id={hold_id}; pid={os.getpid()}; "
+            f"cluster bot tmux {slack_bot_ensure.TMUX_SESSION} "
+            f"via shared heartbeat)"
+        )
+    else:
+        runner.info(
+            f"waiting for local technical recovery decision only "
+            f"(hold_id={hold_id}; pid={os.getpid()})"
+        )
     mark_gate_waiter(run, waiting=True)
     try:
         while True:
@@ -1642,7 +1660,8 @@ def apply_d5_manual_accept(run, hold_id, evidence_sha, *, user_id=None, stop_wai
         if request and any(request.get(k) != v for k, v in claim.items()):
             runner.fail("manual D5 acceptance was claimed by a different QA/user")
         evidence = d5_manual_review.build(run, calib_approval.particle_suffix(state)[1],
-                                         hold.get("reason") or "")
+                                         hold.get("reason") or "", hold_id=hold_id,
+                                         worker_execution=state.get("worker_execution"))
         if calib_approval.subject_sha(evidence) != evidence_sha:
             runner.fail("viewed D5 evidence changed; reload the latest QA")
         proposal = calib_approval.d5_manual_review_proposal(run, state, evidence)
@@ -1680,7 +1699,8 @@ def apply_d5_manual_accept(run, hold_id, evidence_sha, *, user_id=None, stop_wai
                 or any(request.get(k) != v for k, v in claim.items())):
             runner.fail("D5 hold changed while waiting for worker exit; no acceptance")
         evidence = d5_manual_review.build(run, calib_approval.particle_suffix(state)[1],
-                                         hold.get("reason") or "")
+                                         hold.get("reason") or "", hold_id=hold_id,
+                                         worker_execution=state.get("worker_execution"))
         if calib_approval.subject_sha(evidence) != evidence_sha:
             runner.fail("D5 evidence changed while stopping the waiter; no acceptance")
         proposal = calib_approval.d5_manual_review_proposal(run, state, evidence)
@@ -1933,6 +1953,12 @@ def _do_approve_locked(cfg, note, via, user_id, expected_subject_sha=None):
         if blocked:
             runner.fail(f"run{cfg['run']:05d}: {blocked}; human final QA approval required")
     subject = calib_approval.build_subject(cfg["run"], st)
+    if note and note == getattr(calib_approval, "D5_TRANSLATION_WARNING_ACK_NOTE", None):
+        review = subject.get("d5_alignment_review") or {}
+        if (via != "slack" or not user_id or state_lane != "d5"
+                or st.get("step") != "d5_pass" or st.get("rc") != 0
+                or st.get("d5_manual_review") or "translation_policy" not in review):
+            runner.fail("D5 warning acknowledgement requires the current Slack warning button and translation evidence")
     missing = calib_approval.subject_missing(subject)
     if missing:
         runner.fail(
@@ -1983,6 +2009,44 @@ def _do_approve_locked(cfg, note, via, user_id, expected_subject_sha=None):
     })
     run_complete = sync_coordinator_completion(cfg["run"])
     sync_run_ledger(cfg["run"], st, lane=state_lane)
+    if via in ("cli", "slack") and state_lane in ("hodo", "bcin", "bcout", "d5"):
+        try:
+            from common.lib import calib_root_retention
+            cleanup = calib_root_retention.cleanup_approved_intermediates(
+                cfg["run"], state_lane, approval_verified=(st.get("status") == "approved"),
+                lock_held=True,
+            )
+        except (ImportError, OSError, TypeError, ValueError, PermissionError) as error:
+            runner.warn(
+                f"approval recorded; intermediate ROOT cleanup was blocked: "
+                f"{type(error).__name__}: {error}"
+            )
+        else:
+            if cleanup.get("blocked"):
+                runner.warn(f"approval recorded; intermediate ROOT cleanup was blocked: {cleanup['blocked']}")
+            elif cleanup.get("removed"):
+                runner.info(
+                    f"approved lane={state_lane}: removed {len(cleanup['removed'])} "
+                    "receipt-bound intermediate ROOT(s); cleanup journal retained"
+                )
+    if via != "auto" and st.get("step") == "hodo_hdphc_adopt":
+        from common.lib import hodo_fit_pdf_archive
+        try:
+            archived = hodo_fit_pdf_archive.archive_approved_group(cfg["run"], st, sha)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            runner.warn(f"approval recorded; Hodo fit PDF archiving incomplete: {error}")
+        else:
+            if archived:
+                runner.info(f"archived {archived} approved Hodo round fit PDFs")
+    if via in ("cli", "slack") and state_lane in ("bcin", "bcout"):
+        from common.lib import sealed_qa_archive
+        try:
+            archived = sealed_qa_archive.archive_approved_dc_pdfs(cfg["run"], state_lane, subject)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            runner.warn(f"approval recorded; chamber QA PDF archiving incomplete: {error}")
+        else:
+            if archived:
+                runner.info(f"archived {archived} approved chamber QA PDFs")
     where = f" lane={state_lane}" if state_lane else ""
     runner.info(
         f"run{cfg['run']:05d}: approved{where} "
@@ -2476,6 +2540,8 @@ def _stopped_step_needs_manual_gate(st, cfg, index):
         automatic=automatic,
         hodo_phc_finished=bool(hodo_progress and hodo_progress.get("finished")),
         force_hodo_phc_review=force_hodo_review,
+        kaon=(bool(st.get("kaon"))
+              or str((plan.get("calib_particle") or "")).lower() == "kaon"),
     )
 
 
@@ -2772,19 +2838,31 @@ def run_steps(cfg, dry_run, start_index, steps_hist, label):
             if cfg.get("auto"):
                 runner.warn(f"auto run{cfg['run']:05d} stopped after {name}: {reason}; no approval wait")
                 sys.exit(rc)
-            _ensure_slack_bot_for_gates(cfg, dry_run)
+            technical_d5_translation = calib_approval.is_d5_translation_exit(
+                name, "d5" if name == "d5_pass" else "", reason,
+            )
+            if not technical_d5_translation:
+                _ensure_slack_bot_for_gates(cfg, dry_run)
             ok_slack, slack_msg = calib_approval.notify_exit_check_slack(
                 cfg["run"], hold,
             )
             if not ok_slack:
                 runner.warn(f"held Slack note failed: {slack_msg}")
-            runner.info(
-                f"held after step {name} (exit_check rc={rc}); "
-                f"waiting for Slack Proceed / Refit / Stop "
-                f"(or ./ops.py decide {cfg['run']} continue|refit)"
-            )
+            if technical_d5_translation:
+                runner.info(
+                    f"held after technical D5 translation check (rc={rc}); "
+                    f"no approval controls or Slack waiter; recover the evidence, then "
+                    f"use ./ops.py decide {cfg['run']} refit"
+                )
+            else:
+                runner.info(
+                    f"held after step {name} (exit_check rc={rc}); "
+                    f"waiting for Slack Proceed / Refit / Stop "
+                    f"(or ./ops.py decide {cfg['run']} continue|refit)"
+                )
             decision = wait_held_decision(
                 cfg["run"], hold.get("id"), label="exit_check",
+                require_bot=not technical_d5_translation,
             )
             if decision == "stop":
                 runner.info(
@@ -2878,6 +2956,7 @@ def run_steps(cfg, dry_run, start_index, steps_hist, label):
             automatic=dry_run or bool(cfg.get("auto")),
             hodo_phc_finished=bool(phc_progress and phc_progress["finished"]),
             force_hodo_phc_review=force_hodo_phc_review,
+            kaon=bool(cfg.get("kaon")),
         ):
             hold = make_hold(
                 "step_gate",
@@ -3656,6 +3735,13 @@ def do_resume(cfg, dry_run, *, lane=None, preserve_held_hodo=False):
                 run, lane_cfg, start_index, lane=lane,
             )
             _ensure_slack_bot_for_gates(lane_cfg, dry_run)
+            parent_state = read_state(run, lane="")
+            if (
+                parent_state
+                and parent_state.get("mode") == "lane_coordinator"
+                and parent_state.get("status") == "stopped"
+            ) and not dry_run:
+                clear_coordinator_stop_request_for_resume(run)
             hist = st.get("steps")
             if not isinstance(hist, list):
                 hist = []

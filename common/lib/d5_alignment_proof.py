@@ -4,7 +4,8 @@ import json
 import math
 from pathlib import Path
 
-from . import config, dc_residual_summary, dcgeo_scope, input_check
+from . import (calib_state_io, config, d5_geometry_integrity, dc_residual_summary,
+               dcgeo_scope, input_check)
 
 POSITION_TOLERANCE_MM = 0.010
 POSITION_POLICY = "hard_tol_v1"
@@ -63,6 +64,7 @@ def _position_current(run, particle):
     roots = root_paths(run, particle)
     geometry = (Path(config.PARAM_DIR) / "DCGEO" / config.SUB_DIR
                 / f"DCGeomParam_run{int(run):05d}_{particle}")
+    d5_geometry_integrity.validate_standard_geometry(geometry)
     return snapshot(geometry, {key: roots[key] for key in ("d5", "reference")}, particle)
 
 
@@ -112,6 +114,8 @@ def save_position_evidence(run, particle, r, tol):
     staged.write_text(json.dumps(evidence, sort_keys=True, allow_nan=False) + "\n",
                       encoding="utf-8")
     staged.replace(path)
+    with path.open("rb") as stream:
+        calib_state_io.set_runtime_record_mode(path, stream.fileno())
     return evidence
 
 
@@ -159,7 +163,8 @@ def translation_binding(run, particle, payload):
     if (not isinstance(artifacts, dict) or not artifacts
             or artifacts != evidence.get("artifacts")):
         raise ValueError("D5 translation artifact binding mismatch")
-    validator = getattr(translation, "validate_current_receipt", None)
+    from . import d5_evidence_receipt
+    validator = getattr(d5_evidence_receipt, "valid_current_receipt", None)
     if not callable(validator) or not validator(int(run), particle, evidence):
         raise ValueError("D5 translation receipt is stale or invalid")
     # Do not accept an evidence file changed during validation.
@@ -199,6 +204,7 @@ def valid(run, particle, *, marker_path=None, current=None, roots=None, automati
         if current is None:
             geometry = (Path(config.PARAM_DIR) / "DCGEO" / config.SUB_DIR
                         / f"DCGeomParam_{tag}_{particle}")
+            d5_geometry_integrity.validate_standard_geometry(geometry)
             current = snapshot(geometry, roots, particle)
         if any(payload.get(key) != value for key, value in current.items()):
             return False

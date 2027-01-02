@@ -189,6 +189,7 @@ class D5PositionEvidenceFlowTests(unittest.TestCase):
         for target,opts in [
             ("run_d5.check_pos_inputs",{}),
             ("run_d5.qa_session.begin",{"return_value":{}}),
+            ("run_d5.qa_session.input_token",{"return_value":"fixture-token"}),
             ("run_d5.qa_session.attach_params",{}),
             ("run_d5.pos_hist_path",{"return_value":self.root/"history.txt"}),
             ("run_d5.dcgeo_path",{"return_value":self.root/"geometry.param"}),
@@ -223,9 +224,22 @@ class D5PositionEvidenceFlowTests(unittest.TestCase):
         self.write.assert_not_called()
         self.assertEqual(self.save.call_args.args[-1],.005)
 
+    def test_s_only_outlier_returns_not_converged_for_bounded_next_pass(self):
+        self.row.update(s=.006)
+        write = self.p("run_d5.write_ofs", return_value=True)
+        self.p("run_d5.conv.apply_status", return_value=d5.conv.APPLY_NEEDED)
+        self.p("run_d5.conv.file_sha256", return_value="geometry-sha")
+        rc = self.run_pos()
+        self.assertEqual(rc, d5.runner.EXIT_NOT_CONVERGED)
+        self.assertEqual(align.next_action(rc), align.DO_NEXT)
+        write.assert_called_once()
+        self.save.assert_not_called()
+
     def test_uncertain_outlier_does_not_save_success_or_write(self):
         self.row.update(dy_a=.006,dy_err=.01)
-        self.assertEqual(self.run_pos(),3)
+        rc = self.run_pos()
+        self.assertEqual(rc, d5.runner.EXIT_CHECK)
+        self.assertEqual(align.next_action(rc), align.STOP_CHECK)
         self.assertEqual(self.order,["position QA","layer QA"])
         self.save.assert_not_called();self.write.assert_not_called()
 

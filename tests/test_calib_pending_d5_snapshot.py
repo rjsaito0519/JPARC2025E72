@@ -37,6 +37,26 @@ class PlannedD5SnapshotTests(unittest.TestCase):
         self.assertEqual([], ledger["runs"]["1"]["stale_lanes"])
         self.assertEqual([], ledger["runs"]["1"]["issues"])
 
+    def test_parent_stop_without_lane_does_not_reuse_previous_pending(self):
+        self.prepare()
+        self.parent["lanes"]["d5"] = "stopped"
+        self.parent["stop_requested"] = True
+        write_json(self.folder/"lanes/bcin/calib_dispatch_state.json",
+                   {"status": "running", "step": "dc_t0", "stop_requested": True})
+        snapshot = self.snapshot()
+        d5 = snapshot["lanes"]["d5"]
+        self.assertEqual("stopped", d5["status"])
+        self.assertFalse(d5["process_complete"])
+        self.assertIn("個別記録なし", d5["label"])
+        self.assertIn("停止要求中", snapshot["label"])
+        self.assertIn("停止要求中", snapshot["lanes"]["bcin"]["label"])
+        with patch.object(run_ledger, "hodo_group_memberships", return_value={}):
+            ledger = run_ledger.build_ledger([], runs=[1], snapshotter=lambda run: snapshot)
+        self.assertEqual([], ledger["runs"]["1"]["stale_lanes"])
+        write_json(self.folder/"lanes/d5/calib_dispatch_state.json",
+                   {"status": "running", "step": "d5_pass"})
+        self.assertEqual("running", self.snapshot()["lanes"]["d5"]["status"])
+
     def test_missing_approved_lane_is_still_unknown(self):
         self.prepare()
         self.parent["lanes"]["d5"] = "approved"

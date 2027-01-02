@@ -356,27 +356,86 @@ FitResult dc_tdc_fit_impl(TH1D *h, TCanvas *c, Int_t n_c,
         f_prefit->SetParameter(1, peak_pos);
         f_prefit->SetParameter(2, width * 0.9);
         const Int_t prefit_status = h->Fit(f_prefit, fit_option.Data(), "", lower, upper);
-        if (!usable_fit(f_prefit, prefit_status)) {
-            delete f_prefit;
-            return invalid_fit(prefit_status == 0 || prefit_status == 4000 ? -2 : prefit_status);
-        }
         std::vector<Double_t> par;
-        for (Int_t i = 0; i < 3; ++i) par.push_back(f_prefit->GetParameter(i));
-        delete f_prefit;
+        TF1* f_fit = nullptr;
+        Int_t fit_status = -1;
+        const auto fit_final = [&]() {
+            lower = std::max(par[1] - peak_n_sigma.first * par[2], h->GetXaxis()->GetXmin());
+            upper = std::min(par[1] + peak_n_sigma.second * par[2], h->GetXaxis()->GetXmax());
+            if (!(lower < upper)) {
+                fit_status = -2;
+                return false;
+            }
+            f_fit = new TF1(Form("gaus_%s", h->GetName()), "gausn", lower, upper);
+            f_fit->SetParameter(0, par[0]);
+            f_fit->SetParameter(1, par[1]);
+            f_fit->SetParameter(2, par[2] * 0.9);
+            f_fit->SetLineColor(kOrange);
+            f_fit->SetLineWidth(2);
+            f_fit->SetNpx(1000);
+            fit_status = h->Fit(f_fit, fit_option.Data(), "", lower, upper);
+            return usable_fit(f_fit, fit_status);
+        };
 
-        lower = std::max(par[1] - peak_n_sigma.first * par[2], h->GetXaxis()->GetXmin());
-        upper = std::min(par[1] + peak_n_sigma.second * par[2], h->GetXaxis()->GetXmax());
-        if (!(lower < upper)) return invalid_fit(-2);
-        TF1* f_fit = new TF1(Form("gaus_%s", h->GetName()), "gausn", lower, upper);
-        f_fit->SetParameter(0, par[0]);
-        f_fit->SetParameter(1, par[1]);
-        f_fit->SetParameter(2, par[2] * 0.9);
-        f_fit->SetLineColor(kOrange);
-        f_fit->SetLineWidth(2);
-        f_fit->SetNpx(1000);
-        const Int_t fit_status = h->Fit(f_fit, fit_option.Data(), "", lower, upper);
-        if (!usable_fit(f_fit, fit_status))
-            return invalid_fit(fit_status == 0 || fit_status == 4000 ? -2 : fit_status);
+        if (usable_fit(f_prefit, prefit_status)) {
+            // Preserve every previously successful native prefit/final path.
+            // A final-only failure is not a reason to reinitialize the prefit.
+            for (Int_t i = 0; i < 3; ++i) par.push_back(f_prefit->GetParameter(i));
+            delete f_prefit;
+            if (!fit_final())
+                return invalid_fit(fit_status == 0 || fit_status == 4000 ? -2 : fit_status);
+        } else {
+            delete f_prefit;
+            const Int_t original_status =
+                prefit_status == 0 || prefit_status == 4000 ? -2 : prefit_status;
+            const Double_t prefit_lower =
+                std::max(peak_pos - peak_n_sigma.first * width, h->GetXaxis()->GetXmin());
+            const Double_t prefit_upper =
+                std::min(peak_pos + peak_n_sigma.second * width, h->GetXaxis()->GetXmax());
+            const Double_t area = h->Integral() * h->GetBinWidth(1);
+            Double_t probabilities[] = {0.16, 0.5, 0.84};
+            Double_t quantiles[] = {0., 0., 0.};
+            h->GetQuantiles(3, quantiles, probabilities);
+            Double_t quantile_width = (quantiles[2] - quantiles[0]) / 2.;
+            if (!std::isfinite(quantile_width) || quantile_width <= 0.)
+                quantile_width = width * 0.9;
+            const Double_t seeds[][3] = {
+                {area, peak_pos, width * 0.9},
+                {area, h->GetMean(), width * 0.9},
+                {area, quantiles[1], quantile_width},
+            };
+            const char* seed_names[] = {"mode", "mean", "median_quantile"};
+            // Algebraically the same normalized Gaussian. Explicit parameters
+            // avoid ROOT's special gausn initializer only after it has failed.
+            constexpr const char* explicit_gausn =
+                "[0]*exp(-0.5*((x-[1])/[2])^2)/(sqrt(2*TMath::Pi())*[2])";
+            bool recovered = false;
+            for (Int_t seed = 0; seed < 3; ++seed) {
+                auto* retry = new TF1(Form("pre_fit_gauss_retry_%d", seed),
+                                      explicit_gausn, prefit_lower, prefit_upper);
+                retry->SetParameters(seeds[seed]);
+                const Int_t retry_status =
+                    h->Fit(retry, fit_option.Data(), "", prefit_lower, prefit_upper);
+                if (!usable_fit(retry, retry_status)) {
+                    delete retry;
+                    continue;
+                }
+                par.clear();
+                for (Int_t i = 0; i < 3; ++i) par.push_back(retry->GetParameter(i));
+                delete retry;
+                if (fit_final()) {
+                    result.fit_method =
+                        std::string("residual_gaussian_prefit_reinitialized_") + seed_names[seed];
+                    std::cerr << "Residual Gaussian prefit reinitialized: "
+                              << seed_names[seed] << " " << h->GetName() << std::endl;
+                    recovered = true;
+                    break; // Fixed order; never choose by center proximity or chi2.
+                }
+                delete f_fit;
+                f_fit = nullptr;
+            }
+            if (!recovered) return invalid_fit(original_status);
+        }
         result.migrad_stats = fit_status;
         for (Int_t i = 0; i < 3; ++i) {
             result.par[i] = f_fit->GetParameter(i);

@@ -103,6 +103,7 @@ class DctdcSafetyTests(unittest.TestCase):
             "config.PARAM_DIR=base/'param';config.OUTPUT_DIR=base/'out';"
             "config.DATA_DIR=base/'data';config.ANALYZER_DIR=base;"
             "config.BACKUP_DIR=base/'backup';config.WORK_DIR=base/'tmp';"
+            "from common.lib import param;param._verify_parent_chain=lambda *_:None;"
             "import update_param;"
             "sys.argv=['update_param.py','12','K','dctdc','--bcout'];"
             "update_param.main()"
@@ -115,6 +116,7 @@ class DctdcSafetyTests(unittest.TestCase):
                            ("BACKUP_DIR", "backup"), ("WORK_DIR", "tmp")):
             stack.enter_context(mock.patch.object(config, key, self.directory / value))
         stack.enter_context(mock.patch.object(config, "ANALYZER_DIR", self.directory))
+        stack.enter_context(mock.patch("common.lib.param._verify_parent_chain"))
         stack.enter_context(mock.patch("common.lib.calib_recovery.assert_current"))
         stack.enter_context(mock.patch.object(sys, "argv", ["update_param.py", "12", "K", "dctdc", "--bcout"]))
         return stack
@@ -341,6 +343,7 @@ class DctdcSafetyTests(unittest.TestCase):
             with self.config_context(), \
                     mock.patch.object(run_dcprm.runner, "require_bins", return_value=("BLC_TDC",)), \
                     mock.patch.object(run_dcprm.runner, "input_root", return_value=self.decode), \
+                    mock.patch.object(run_dcprm.input_check, "require_run_chamber_identity"), \
                     mock.patch.object(run_dcprm, "_dc_session", return_value=session), \
                     mock.patch.object(run_dcprm.runner, "sh", side_effect=SystemExit(3) if fit_fails else None), \
                     mock.patch.object(run_dcprm.runner, "update_param", side_effect=lambda *a, **k: update_param.main()) as update, \

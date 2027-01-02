@@ -50,6 +50,42 @@ class AwaitingBlocksTests(unittest.TestCase):
                     self.assertIn(lane, confirm["text"]["text"])
                     self.assertIn(stage, confirm["text"]["text"])
 
+    def test_short_warning_remains_verbatim_in_confirmation(self):
+        warning = "D5位置基準±10 µm未達。"
+        with mock.patch.object(self.approval, "d5_final_review_warning", return_value=warning), \
+             mock.patch.object(self.approval, "d5_alignment_review", return_value={}):
+            blocks = self.approval.awaiting_action_blocks(42, "subject", {
+                "status": "awaiting_final_approval", "step": "d5_pass",
+                "plan": {"steps": [{"name": "d5_pass"}]},
+            })
+        approve = next(e for e in blocks[1]["elements"] if e["action_id"] == "calib_approve_run")
+        self.assertIn(warning, approve["confirm"]["text"]["text"])
+
+    def test_real_2709_2710_dialogs_are_short_and_post_keeps_full_warning(self):
+        import json
+        from common.lib import slack_notify
+        for run in (2709, 2710):
+            with self.subTest(run=run):
+                path = REPO / "results/calib" / f"run{run:05d}" / "lanes/d5/calib_dispatch_state.json"
+                state = json.loads(path.read_text())
+                subject = self.approval.build_subject(run, state)
+                blocks = self.approval.awaiting_action_blocks(
+                    run, self.approval.subject_sha(subject), state,
+                )
+                approve = next(e for e in blocks[1]["elements"]
+                               if e["action_id"] == "calib_approve_d5_warning")
+                confirm_text = approve["confirm"]["text"]["text"]
+                post_text = blocks[0]["text"]["text"]
+                self.assertLess(len(confirm_text), 220)
+                self.assertIn("D5平行移動補正は見送り", confirm_text)
+                self.assertIn("DC残差中央値が±5 µm超過", confirm_text)
+                self.assertIn("±5 µmのQA目安を超えています", post_text)
+                self.assertIn("この中央値を許容できる場合に最終承認", post_text)
+                self.assertIn("BLC1平行移動の追加補正は効果なし", post_text)
+                layout = slack_notify._message_layout("fallback", blocks, native_blocks=True)
+                self.assertEqual(layout["blocks"], blocks)
+                self.assertEqual(layout["attachments"], [])
+
     def test_existing_pending_approval_is_updated_in_place(self):
         from common.lib import final_qa_index, slack_notify
 
@@ -182,8 +218,8 @@ class AwaitingBlocksTests(unittest.TestCase):
         }
         sent = []
 
-        def fake_notify(run, key, text, *, blocks=None):
-            sent.append((run, key, text, blocks))
+        def fake_notify(run, key, text, *, blocks=None, native_blocks=False):
+            sent.append((run, key, text, blocks, native_blocks))
             return True, "posted"
 
         with mock.patch.object(final_qa_index, "index_from_subject", return_value=pdf_index), \
@@ -196,6 +232,7 @@ class AwaitingBlocksTests(unittest.TestCase):
         self.assertEqual(message, "posted")
         self.assertEqual(len(sent), 1)
         self.assertIsNone(sent[0][3])
+        self.assertFalse(sent[0][4])
         self.assertIn("QA図の投稿失敗", sent[0][2])
         self.assertIn("run00042_BLC1_DRIFT_K.pdf", sent[0][2])
 

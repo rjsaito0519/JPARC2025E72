@@ -18,19 +18,27 @@ class NativeFitStatusTests(unittest.TestCase):
             self.assertFalse(fit_validity.root_fit_status_ok(value))
 
     def residual(self, statuses):
-        tree = {"residual_p0_val": np.zeros((8,2)),
-                "residual_p1_val": np.full((8,2), .15)}
+        tree = {"ch": np.arange(8, dtype=np.int32),
+                "residual_p0_val": np.zeros((8,2), dtype=np.float64),
+                "residual_p0_err": np.full((8,2), .001, dtype=np.float64),
+                "residual_p1_val": np.full((8,2), .15, dtype=np.float64)}
         if statuses is not None:
             tree["residual_fit_status"] = statuses
         file = mock.MagicMock()
+        file.__enter__.return_value = file
         file.__contains__.return_value = True
         file.__getitem__.return_value.arrays.return_value = tree
         with mock.patch.object(update_residual.uproot, "open", return_value=file):
             return update_residual.make_dictdata("run00001_BLC2_residual_Pi.root")
 
-    def test_residual_success_and_legacy(self):
-        for statuses in (None, np.zeros((8,2)), np.full((8,2),4000)):
+    def test_residual_native_success_statuses(self):
+        for statuses in (np.zeros((8,2), dtype=np.int32),
+                         np.full((8,2),4000, dtype=np.int32)):
             self.assertEqual(16,len(self.residual(statuses)))
+
+    def test_residual_missing_native_status_is_rejected(self):
+        with self.assertRaises(update_residual.ResidualFitInvalid):
+            self.residual(None)
 
     def test_residual_finite_failed_fit_rejected(self):
         for value in (4, -1, float("nan"), float("inf")):

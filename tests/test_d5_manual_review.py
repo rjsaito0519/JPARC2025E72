@@ -47,9 +47,13 @@ class ManualReviewTests(unittest.TestCase):
                             np.array([10., 10.]), np.array([-.01, 0., .01]))
             alias = review.config.DATA_DIR / f"run03777_{'BcIn' if key == 'bcin' else 'BcOut'}.root"
             alias.symlink_to(root)
+        template = review.config.ANALYZER_DIR / "param/DCGEO/example/DCGeomParam_e72_example"
+        template_dir = review.config.PARAM_DIR / "DCGEO/example"
+        template_dir.mkdir(parents=True, exist_ok=True)
+        (template_dir / template.name).write_bytes(template.read_bytes())
         self.geometry = review.config.PARAM_DIR / "DCGEO/test/DCGeomParam_run03777_K"
         self.geometry.parent.mkdir(parents=True)
-        self.geometry.write_text("current geometry")
+        self.geometry.write_bytes(template.read_bytes())
         self.tracking = self.base / "tracking.param"
         self.tracking.write_text("current tracking")
         self.stack.enter_context(patch.object(review, "_inputs", side_effect=lambda *a: {
@@ -115,18 +119,20 @@ class ManualReviewTests(unittest.TestCase):
     def build(self):
         return review.build(self.run, self.particle, self.reason)
 
-    def translation_fixture(self):
+    def translation_fixture(self, *, generation=False, dominates=False):
         import hashlib
         driver = review._translation_driver()
         identity = {"policy": driver.POLICY, "run": self.run, "particle": self.particle,
                     "parameters": {"DCGEO": driver.digest(self.geometry)},
                     "parameter_paths": {"DCGEO": str(self.geometry)},
                     "binary": driver.digest(self.tracking),
+                    "binary_path": str(self.tracking),
                     "raw": driver.token(self.roots["reference"])}
         events = 100
         key = json.dumps({"identity": identity, "probe_events": events}, sort_keys=True).encode()
-        work = (review.config.SCRATCH_DIR / "d5_translation" / "run03777"
-                / hashlib.sha256(key).hexdigest()[:20])
+        identity_dir = (review.config.SCRATCH_DIR / "d5_translation" / "run03777"
+                        / hashlib.sha256(key).hexdigest()[:20])
+        work = identity_dir / "exec_1766800000000000000_abcdef123456" if generation else identity_dir
         work.mkdir(parents=True)
         frozen = work / "frozen.param"
         frozen.write_bytes(self.geometry.read_bytes())
@@ -142,17 +148,32 @@ class ManualReviewTests(unittest.TestCase):
         manifest_path = work / "manifest.json"
         manifest_path.write_text(json.dumps(manifest))
         artifacts = [manifest_path, self.roots["d5"]]
+        rows_by_name = {}
         for name in ("baseline_full", "probe0", "probe_minus", "probe_plus"):
+            offset = (0.0 if name in ("baseline_full", "probe0") else
+                      (3.0 if dominates and name == "probe_plus" else
+                       1.0 if name == "probe_plus" else
+                       1.0 if dominates and name == "probe_minus" else -1.0 if name == "probe_minus" else 0.0))
+            rows = [{"det": det, "kind": kind, "plane": plane,
+                     "mean_um": offset if kind == "D5Fit" else 0.0,
+                     "error_um": 0.1, "sigma_um": 1.0, "entries": 100.0}
+                    for det in ("BLC1a", "BLC1b", "BLC2a", "BLC2b")
+                    for kind in ("LocalFit", "D5Fit", "D5Excl") for plane in range(8)]
+            rows_by_name[name] = rows
             path = work / (name + ".metrics.json")
-            path.write_text("{}")
+            path.write_text(json.dumps(rows))
             artifacts.append(path)
+        response = {"predicted_benefit": False, "step_um": 5.0, "budget_s_before_um": 0.0}
+        if not dominates:
+            response = driver.solve_s(rows_by_name["probe0"], rows_by_name["probe_minus"],
+                                      rows_by_name["probe_plus"], current_s_um=0.0)
         result = {"identity": identity, "policy": driver.POLICY, "run": self.run,
                   "particle": self.particle, "work": str(work), "probe_events": events,
                   "state": "checked_no_benefit_position_pending",
                   "accepted": False, "applied": False, "improved": False, "evaluated": True,
                   "baseline_position_passed": False, "weak_dy_suppressed": True,
                   "native_roots_unchanged_until_candidate_passes": True,
-                  "response": {"predicted_benefit": False}, "budget_s_total_um": 0.,
+                  "response": response, "budget_s_total_um": 0.,
                   "artifacts": {str(p.resolve()): driver.digest(p) for p in artifacts}}
         result_path = work / "result.json"
         result_path.write_text(json.dumps(result))
@@ -178,8 +199,9 @@ class ManualReviewTests(unittest.TestCase):
             "prepared", "checked_no_benefit", "applied", "blocked_candidate_validation")]
         changes += [{"accepted": True}, {"applied": True}, {"improved": True},
                     {"evaluated": False}, {"baseline_position_passed": True},
-                    {"response": {"predicted_benefit": True}}, {"budget_s_total_um": 6.},
-                    {"run": self.run + 1}, {"particle": "Pi"}]
+                    {"response": {"predicted_benefit": True}},
+                    {"response": {"predicted_benefit": False}},
+                    {"budget_s_total_um": 6.}, {"run": self.run + 1}, {"particle": "Pi"}]
         for change in changes:
             with self.subTest(change=change):
                 result_path.write_text(json.dumps({**original, **change}))
@@ -196,6 +218,51 @@ class ManualReviewTests(unittest.TestCase):
                 path.write_bytes(original + b"\nchanged")
                 self.assertFalse(review.valid(self.run, self.particle, evidence))
                 path.write_bytes(original)
+
+    def test_pending_translation_exec_generation_is_accepted_with_all_pins(self):
+        self.translation_fixture(generation=True)
+        evidence = self.build()
+        self.assertEqual("checked_no_benefit_position_pending", evidence["translation"]["state"])
+        self.assertTrue(review.valid(self.run, self.particle, evidence))
+
+    def test_pending_translation_samefile_binary_alias_is_accepted_but_code_drift_is_not(self):
+        driver, context, _, _, _, _ = self.translation_fixture(generation=True)
+        alias = self.base / "binary_alias"
+        alias.symlink_to(self.tracking)
+        alias_context = {**context, "binary": alias,
+                         "identity": {**context["identity"], "binary_path": str(alias)}}
+        with patch.object(driver, "source_context", return_value=alias_context):
+            self.assertTrue(review.valid(self.run, self.particle, self.build()))
+        for field in ("algorithm", "metric_tool"):
+            altered = {**context["identity"], field: "different-pinned-code"}
+            with patch.object(driver, "source_context", return_value={**context, "identity": altered}), \
+                 self.assertRaises(ValueError):
+                review.build(self.run, self.particle, self.reason)
+
+    def test_blocked_candidate_exception_is_bound_to_exact_3853_hold_and_execution(self):
+        reason = ("step d5_pass EXIT_CHECK (rc=3): write_blocked:d5_translation "
+                  "blocked_candidate_validation; QA "
+                  "/group/had/sks/Users/sryuta/JPARC2025E72/scratch_root/d5_translation/"
+                  "run03853/44d02bd4d6d55ca09d4a/"
+                  "exec_1798424849448593767_4759f47f3018/candidate_qa.pdf")
+        execution = {"execution_id": review.D5_3853_EXECUTION_ID,
+                     "generation": review.D5_3853_GENERATION, "lane": "d5", "run": 3853}
+        self.assertTrue(review.supports_reason(reason))
+        for run, particle, hold_id, worker_execution in (
+            (3777, "K", review.D5_3853_HOLD_ID, execution),
+            (3853, "K", "different-hold", execution),
+            (3853, "K", review.D5_3853_HOLD_ID,
+             {**execution, "execution_id": "different-execution"}),
+        ):
+            with self.subTest(run=run, hold_id=hold_id, worker_execution=worker_execution), \
+                    self.assertRaises(ValueError):
+                review._blocked_candidate_3853_evidence(
+                    run, particle, reason, self.roots["d5"], hold_id, worker_execution)
+
+    def test_even_response_dominates_is_rejected_even_with_pending_state(self):
+        self.translation_fixture(generation=True, dominates=True)
+        with self.assertRaisesRegex(ValueError, "even response dominates"):
+            self.build()
 
     def test_pending_translation_current_identity_and_canonical_path_are_required(self):
         driver, context, work, result_path, _, _ = self.translation_fixture()

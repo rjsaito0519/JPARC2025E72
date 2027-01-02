@@ -513,11 +513,23 @@ def _run_decode_once(runlist, *, dry_run=False, local=False):
     """Run myrun once, keep logs, and verify stat DONE + fresh canonical ROOTs."""
     yml = Path(runlist).expanduser().resolve()
     cmd = decode_cmd(yml, local=local)
+    from . import calib_output_plan
     if dry_run:
+        if yml.is_file():
+            try:
+                print(calib_output_plan.format_plan(calib_output_plan.plan_decode(yml)))
+            except (OSError, TypeError, ValueError) as error:
+                runner.fail(f"cannot resolve effective-YAML output plan: {type(error).__name__}: {error}")
+        else:
+            print(f"[output-plan] unavailable; effective runlist is not generated yet: {yml}")
         print(f"[dry-run] {cmd}")
         return runner.EXIT_OK
     if not yml.is_file():
         runner.fail(f"runlist not found: {yml}")
+    try:
+        print(calib_output_plan.format_plan(calib_output_plan.plan_decode(yml)))
+    except (OSError, TypeError, ValueError) as error:
+        runner.fail(f"cannot resolve effective-YAML output plan: {type(error).__name__}: {error}")
     from . import calib_lanes, calib_recovery
     calib_recovery.assert_current()
     active_lane = calib_lanes.active_lane() or "decode"
@@ -555,8 +567,38 @@ def _run_decode_once(runlist, *, dry_run=False, local=False):
         raise SystemExit(runner.EXIT_CHECK)
 
     before = calibration_inputs(yml)
-    canonical_roots_preflight(yml)
     effective = yml
+    from . import calib_root_retention, canonical_decode_replace
+    execution_context = calib_recovery.context()
+    execution_id = (execution_context or {}).get("execution_id")
+    try:
+        lane_lock_held = run is not None and active_lane in calib_recovery.LANES
+        if lane_lock_held:
+            cleanup = calib_root_retention.sweep_failed_incomplete(
+                run, active_lane, lock_held=True,
+            )
+            if cleanup.get("blocked"):
+                runner.warn(f"incomplete ROOT sweep was blocked: {cleanup['blocked']}")
+            elif cleanup.get("removed"):
+                runner.info(f"removed {len(cleanup['removed'])} receipt-bound failed ROOT(s)")
+            replacement = canonical_decode_replace.prepare(
+                attempt_dir, effective, run=run, lane=active_lane, execution_id=execution_id,
+            )
+        else:
+            replacement = None
+        canonical_roots_preflight(yml)
+        calib_root_retention.begin(
+            attempt_dir, effective, run=run, lane=active_lane, execution_id=execution_id,
+            host=os.uname().nodename.split(".")[0], pid=os.getpid(),
+        )
+    except BaseException:
+        if "replacement" in locals() and replacement is not None:
+            try:
+                canonical_decode_replace.rollback(replacement, owner_stopped=True, lock_held=True)
+                replacement = None
+            except (OSError, TypeError, ValueError, PermissionError) as error:
+                runner.warn(f"previous canonical ROOT remains in recovery backup: {type(error).__name__}: {error}")
+        raise
     runner.info(f"canonical decode runlist: {effective}")
     calib_recovery.assert_current()
     stdout_path = attempt_dir / "myrun.stdout.log"
@@ -583,6 +625,10 @@ def _run_decode_once(runlist, *, dry_run=False, local=False):
             f"myrun launcher exception: {type(error).__name__}: {error}\n",
             encoding="utf-8",
         )
+        calib_root_retention.update(
+            attempt_dir, status="started", myrun_rc=None, stat_path=stat_path(effective),
+            detail=f"launcher exception; child state unknown: {type(error).__name__}",
+        )
         _save_decode_failure(
             attempt_dir, run, active_lane, "decode_failed_after_start",
             f"myrun launcher exception; child execution state is unknown: {type(error).__name__}: {error}",
@@ -595,6 +641,16 @@ def _run_decode_once(runlist, *, dry_run=False, local=False):
     if len(detail) > 1200:
         detail = detail[-1200:]
     if rc != runner.EXIT_OK:
+        calib_root_retention.update(
+            attempt_dir, status="failed", myrun_rc=rc, stat_path=stat_path(effective),
+            detail="myrun returned nonzero; outputs are not final",
+        )
+        if replacement is not None:
+            try:
+                canonical_decode_replace.rollback(replacement, owner_stopped=True, lock_held=True)
+                replacement = None
+            except (OSError, TypeError, ValueError, PermissionError) as error:
+                runner.warn(f"previous canonical ROOT remains in recovery backup: {type(error).__name__}: {error}")
         calib_recovery.assert_current()
         confirmed_prestart = local and _confirmed_local_prestart_exception(detail)
         if confirmed_prestart and progress_count == 0:
@@ -623,6 +679,16 @@ def _run_decode_once(runlist, *, dry_run=False, local=False):
         verify_decode(effective, t0, myrun_rc=rc)
         canonical_roots_finalize(effective, t0)
     except SystemExit:
+        calib_root_retention.update(
+            attempt_dir, status="failed", myrun_rc=rc, stat_path=stat_path(effective),
+            detail="stat or fresh canonical ROOT verification failed",
+        )
+        if replacement is not None:
+            try:
+                canonical_decode_replace.rollback(replacement, owner_stopped=True, lock_held=True)
+                replacement = None
+            except (OSError, TypeError, ValueError, PermissionError) as error:
+                runner.warn(f"previous canonical ROOT remains in recovery backup: {type(error).__name__}: {error}")
         if rc == runner.EXIT_OK:
             _save_decode_failure(
                 attempt_dir, run, active_lane, "decode_verification_failed",
@@ -636,5 +702,29 @@ def _run_decode_once(runlist, *, dry_run=False, local=False):
                      if before.get(path) != after.get(path))
     if changed:
         reason = "calibration inputs changed during decode: " + ", ".join(changed)
+        calib_root_retention.update(
+            attempt_dir, status="failed", myrun_rc=rc, stat_path=stat_path(effective),
+            detail=reason,
+        )
+        if replacement is not None:
+            try:
+                canonical_decode_replace.rollback(replacement, owner_stopped=True, lock_held=True)
+                replacement = None
+            except (OSError, TypeError, ValueError, PermissionError) as error:
+                runner.warn(f"previous canonical ROOT remains in recovery backup: {type(error).__name__}: {error}")
         runner.fail(reason + "; stop without fitting this ROOT or retrying decode")
+    calib_root_retention.update(
+        attempt_dir, status="verified", myrun_rc=rc, stat_path=stat_path(effective),
+        detail="runmanager DONE and fresh canonical ROOTs verified",
+    )
+    if replacement is not None:
+        try:
+            canonical_decode_replace.commit(
+                replacement, verified_new_roots=True, lock_held=True,
+            )
+        except (OSError, TypeError, ValueError, PermissionError) as error:
+            runner.warn(
+                f"new canonical ROOT verified; prior backup retained for recovery: "
+                f"{type(error).__name__}: {error}"
+            )
     return runner.EXIT_OK

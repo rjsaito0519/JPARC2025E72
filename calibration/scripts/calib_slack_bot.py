@@ -285,8 +285,9 @@ def build_app(bot_cfg):
                     "proceed": "次へ進む", "retry": "手直ししてやり直し",
                     "resi-again": "resiからもう一回", "gate-stop": "一時停止", "phc-go": "範囲を確定して再実行",
                     "phc-finish": "最良値を採用して終了",
-                    "approve": "最終承認", "revoke": "承認を取り消す",
-                    "d5-again": "D5を再度iter", "d5-accept": "警告付きで採用・完了",
+                    "approve": "最終承認", "approve-warning": "警告を確認して承認",
+                    "revoke": "承認を取り消す", "d5-again": "D5を再度iter",
+                    "d5-accept": "警告付きで採用・完了",
                 }
                 selected_label = clicked_label or labels.get(op, op)
                 result = f"*run{int(value.split(':')[0]):05d}* 【選択済み】{selected_label}"
@@ -324,7 +325,7 @@ def build_app(bot_cfg):
                         value = f"{run}:" + str((accepted.get("approval") or {}).get("subject_sha") or "")
                     except (OSError, ValueError):
                         value = ""
-                if op == "approve" or op == "d5-accept" and value:
+                if op in ("approve", "approve-warning") or op == "d5-accept" and value:
                     blocks.append({"type": "actions", "elements": [{
                         "type": "button", "action_id": "calib_revoke_run",
                         "text": {"type": "plain_text", "text": "承認を取り消す"},
@@ -340,6 +341,7 @@ def build_app(bot_cfg):
         return _handler
 
     app.action("calib_approve_run")(_button_action("approve"))
+    app.action("calib_approve_d5_warning")(_button_action("approve-warning"))
     app.action("calib_revoke_run")(_button_action("revoke"))
     app.action("calib_d5_again")(_button_action("d5-again"))
     app.action("calib_d5_accept_warning")(_button_action("d5-accept"))

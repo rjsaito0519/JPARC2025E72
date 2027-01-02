@@ -32,6 +32,8 @@ class JointCycleTests(unittest.TestCase):
         self.retune = self.p("iterate_d5_align.refine_bcin", return_value=0)
         self.p("common.lib.calib_anomaly.read_check_reason", return_value="")
         self.layer = self.p("run_d5.layer_qa", return_value=True)
+        self.p("run_d5.d5_qa_slack.current_qa_pair", return_value=True)
+        self.p("run_d5.do_qa", return_value=0)
         self.reason = self.p("common.lib.calib_anomaly.remember_check_reason")
         self.auto = self.p("common.lib.calib_auto.enabled", return_value=False)
         # This unit isolates DC/median sequencing. The separately tested native
@@ -161,13 +163,20 @@ class JointCycleTests(unittest.TestCase):
 
 
 class ConvergenceProofTests(unittest.TestCase):
-    TEXT=("1 BLC1a-U1 0 0 0 0 0 0 0 .2 0 8 .01\n"
-          "1001 BLC2a-U1 0 0 0 0 0 0 0 .2 0 5 .02\n"
-          "4001 HypTPC 0 0 0 0 0 0 0 .2 0 1 0\n")
+    def change_row(self, text, row_id, column, value):
+        output=[]
+        for line in text.splitlines():
+            fields=line.split("#",1)[0].split()
+            if len(fields)==13 and fields[0]==str(row_id):
+                fields[column]=str(value)
+                line="\t".join(fields)
+            output.append(line)
+        return "\n".join(output)+"\n"
 
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.base=Path(self.tmp.name)
+        self.TEXT=(proof.config.PARAM_DIR/"DCGEO"/"example"/"DCGeomParam_e72_example").read_text()
         self.geometry=self.base/"param"/"DCGEO"/proof.config.SUB_DIR/"DCGeomParam_run00001_K"
         self.geometry.parent.mkdir(parents=True)
         self.geometry.write_text(self.TEXT)
@@ -212,13 +221,18 @@ class ConvergenceProofTests(unittest.TestCase):
         self.mark_legacy_converged(1,2,True)
         self.assertNotIn("translation_policy",json.loads(self.marker.read_text()))
         self.assertTrue(align.d5_already_converged(1,True))
-        self.geometry.write_text(self.TEXT.replace("4001 HypTPC 0 0 0","4001 HypTPC 1 2 3"))
+        changed=[]
+        for line in self.TEXT.splitlines():
+            if line.startswith("4001 HypTPC"):
+                fields=line.split(); fields[2]="1.0"; fields[3]="2.0"; fields[4]="3.0"; line="\t".join(fields)
+            changed.append(line)
+        self.geometry.write_text("\n".join(changed)+"\n")
         self.assertTrue(align.d5_already_converged(1,True))
         self.assertTrue(all("DCGEO" not in call.kwargs["keys"] for call in self.stale.call_args_list))
 
     def test_changed_blc_geometry_invalidates_proof(self):
         self.mark_legacy_converged(1,2,True)
-        self.geometry.write_text(self.TEXT.replace("8 .01","8 .02"))
+        self.geometry.write_text(self.change_row(self.TEXT, 1, 12, "0.02"))
         self.assertFalse(align.d5_already_converged(1,True))
 
     def test_changed_root_particle_or_inputs_invalidates_proof(self):
@@ -249,7 +263,7 @@ class ConvergenceProofTests(unittest.TestCase):
     def test_bcin_decode_reuse_checks_its_embedded_chamber(self):
         with patch.object(dcgeo_scope,"embedded_root_text",return_value=self.TEXT):
             self.assertFalse(align.bcin_decode_needed(1,True))
-            self.geometry.write_text(self.TEXT.replace("8 .01","8 .02"))
+            self.geometry.write_text(self.change_row(self.TEXT, 1, 12, "0.02"))
             self.assertTrue(align.bcin_decode_needed(1,True))
 
     def test_schema5_records_position_and_median_review_without_invalidating_fresh_proof(self):

@@ -6,6 +6,7 @@ Filenames match d5_pos_review / d5_plane_resi_qa:
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,89 @@ def source_path(run: int, kind: str, *, kaon: bool = False) -> Path:
 
 
 #_____________________________________________________________________________
+def current_sealed_qa(run: int, kind: str, *, kaon: bool = False):
+    """Return the newest sealed D5 QA bound to the current ROOT and geometry."""
+    import json
+
+    if kind not in KINDS:
+        return None
+    suffix = particle_suffix(kaon)
+    root = Path(config.DECODE_DIR) / f"run{int(run):05d}" / f"run{int(run):05d}_D5_{suffix}.root"
+    geometry = (Path(config.PARAM_DIR) / "DCGEO" / config.SUB_DIR
+                / f"DCGeomParam_run{int(run):05d}_{suffix}")
+    reference = (Path(config.SCRATCH_DIR) / f"run{int(run):05d}"
+                 / f"run{int(run):05d}_D5_{suffix}_bc1reso.root")
+    if not root.is_file() or not geometry.is_file():
+        return None
+    if kind == "pos_review" and not reference.is_file():
+        return None
+    try:
+        token = qa_session.input_token(root)
+        reference_token = qa_session.input_token(reference) if kind == "pos_review" else None
+        geometry_sha = qa_session.file_sha256(geometry)
+    except OSError:
+        return None
+
+    directory = qa_session.manifest_dir(int(run))
+    candidates = []
+    for manifest_path in directory.glob("*.json"):
+        try:
+            manifest = qa_session.load_manifest(manifest_path)
+            meta = manifest.get("meta") or {}
+            if (int(manifest.get("run", -1)) != int(run)
+                    or manifest.get("exec_id") != manifest_path.stem
+                    or meta.get("family") != "d5" or meta.get("mode") != kind
+                    or meta.get("particle") != ("kaon" if kaon else "pion")
+                    or manifest.get("input_token") != token):
+                continue
+            if kind == "pos_review":
+                recorded_reference = meta.get("reference_token")
+                if recorded_reference is not None:
+                    if recorded_reference != reference_token:
+                        continue
+                else:
+                    # Legacy manifests did not store the reference ROOT token.
+                    # Reuse only when the current reference predates the sealed QA.
+                    finished_at = str(manifest.get("finished_at") or "")
+                    try:
+                        finished = datetime.fromisoformat(
+                            finished_at.replace("Z", "+00:00"))
+                        if finished.tzinfo is None:
+                            finished = finished.replace(tzinfo=timezone.utc)
+                        if reference.stat().st_mtime >= finished.timestamp():
+                            continue
+                    except (ValueError, OSError):
+                        continue
+            params = [row for row in (manifest.get("params") or [])
+                      if isinstance(row, dict)]
+            params += [row for row in (manifest.get("params_written") or [])
+                       if isinstance(row, dict)]
+            if not any(row.get("name") == geometry.name
+                       and row.get("sha") == geometry_sha for row in params):
+                continue
+            ok, _message, paths = qa_session.resolve_sealed_outputs(
+                manifest, run=int(run), mode=kind,
+                particle="kaon" if kaon else "pion",
+            )
+            expected = pdf_name(int(run), kind, kaon)
+            if not ok or len(paths) != 1 or paths[0].name != expected:
+                continue
+            candidates.append((str(manifest.get("finished_at") or ""),
+                               manifest, paths))
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    if not candidates:
+        return None
+    _finished, manifest, paths = max(candidates, key=lambda item: item[0])
+    return manifest, paths
+
+
+def current_qa_pair(run: int, *, kaon: bool = False) -> bool:
+    """Both D5 review PDFs must be sealed against current ROOT and DCGEO."""
+    return all(current_sealed_qa(run, kind, kaon=kaon) is not None
+               for kind in KINDS)
+
+
 def pass_metadata(run: int) -> dict[str, int]:
     """Read the active D5 pass so children of existing dispatchers are labelled."""
     path = Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}" / "lanes/d5/calib_dispatch_state.json"

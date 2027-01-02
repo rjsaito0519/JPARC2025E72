@@ -62,6 +62,17 @@ class NativeQaSequenceTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
+        config = run_dcprm.config
+        template_source = Path(config.PARAM_DIR) / "DCGEO/example/DCGeomParam_e72_example"
+        parameter_dir = self.root / "params"
+        self._patch("run_dcprm.config.PARAM_DIR", new=parameter_dir)
+        self._patch("run_dcprm.config.SUB_DIR", new="e72")
+        template = parameter_dir / "DCGEO/example/DCGeomParam_e72_example"
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_bytes(template_source.read_bytes())
+        geometry = parameter_dir / "DCGEO/e72/DCGeomParam_run00001_K"
+        geometry.parent.mkdir(parents=True, exist_ok=True)
+        geometry.write_bytes(template_source.read_bytes())
         self._patch("common.lib.dcgeo_calibration_lock.config.OUTPUT_DIR", new=self.root / "results")
         self.args = SimpleNamespace(kaon=True, bcin=True, force=False, debug=False)
         self.decode_root = self.root / "decode.root"
@@ -100,12 +111,14 @@ class NativeQaSequenceTests(unittest.TestCase):
         fit_root.parent.mkdir(parents=True, exist_ok=True)
         with uproot.recreate(fit_root) as output:
             tree = output.mktree("tree", {
+                "ch": "int32",
                 "residual_p0_val": "2 * float64",
                 "residual_p0_err": "2 * float64",
                 "residual_p1_val": "2 * float64",
                 "residual_fit_status": "2 * int32",
             })
             tree.extend({
+                "ch": np.arange(8, dtype=np.int32),
                 "residual_p0_val": np.zeros((8, 2), dtype=np.float64),
                 "residual_p0_err": np.full((8, 2), 0.0001, dtype=np.float64),
                 "residual_p1_val": np.full((8, 2), 0.18, dtype=np.float64),

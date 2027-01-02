@@ -18,6 +18,7 @@ class ResidualHistogramBoundsTests(unittest.TestCase):
         self.fit = self.root/'run00012_BLC2_residual_Pi.root'
         self.raw = self.root/'run00012_BcOut.root'
         self.means = np.zeros((8, 2))
+        self.errors = np.full((8, 2), .001)
         self.widths = np.full((8, 2), .15)
         with uproot.recreate(self.raw) as output:
             for side in 'ab':
@@ -26,8 +27,15 @@ class ResidualHistogramBoundsTests(unittest.TestCase):
 
     def collect(self):
         with uproot.recreate(self.fit) as output:
-            output.mktree('tree', {'residual_p0_val': '2 * float64','residual_p1_val': '2 * float64'})
-            output['tree'].extend({'residual_p0_val':self.means,'residual_p1_val':self.widths})
+            output.mktree('tree', {'ch': 'int32', 'residual_p0_val': '2 * float64',
+                                  'residual_p0_err': '2 * float64',
+                                  'residual_p1_val': '2 * float64',
+                                  'residual_fit_status': '2 * int32'})
+            output['tree'].extend({'ch': np.arange(8, dtype=np.int32),
+                                   'residual_p0_val':self.means,
+                                   'residual_p0_err':self.errors,
+                                   'residual_p1_val':self.widths,
+                                   'residual_fit_status':np.zeros((8,2), dtype=np.int32)})
         return update_residual.make_dictdata(str(self.fit), input_path=self.raw)
 
     def test_finite_means_outside_histogram_are_rejected(self):

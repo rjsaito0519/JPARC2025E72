@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Derive the BeamRunCondition run table (src/BeamRunCondition.cc, kBeamRunRanges) from the two
 run-summary Google sheets. Read-only on the sheets; writes a JSON of per-run decisions and the C++
-table body. Rules: docs/beam_summary/beam-run-condition-handoff.md (data rules, owner decisions),
+table body. Rules: docs/beam/archive/run_conditions/beam-run-condition-handoff.md (data rules, owner decisions),
 beam-run-condition-new-data-after-2544.md and the user decisions of 2026-09-28: every run whose
 beam particle and momentum are known is listed (calibration, study, check and daq-test runs too);
 dummy/junk/clock/tune/cosmic/no-beam runs and empty titles are not (pedestal runs are listed
 when the particle and momentum are known); in a mixed-beam title
 the beam is the non-pion particle (pions contaminate every beam); "slit close" only narrows the
 beam; the two sheets cover different periods (a run in both is held for review).
-See docs/beam_summary/beam-run-condition-table-20260928.md.
+See docs/beam/reference/run_conditions/beam-run-condition-table-20260928.md.
 
 Download the two run-summary sheets as CSV using your private source settings.
 Keep their share identifiers outside the repository.

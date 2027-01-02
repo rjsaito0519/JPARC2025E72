@@ -1,4 +1,5 @@
 """Run with python3 -m unittest discover -s tests -v."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -57,6 +58,87 @@ class D5QaPathTests(unittest.TestCase):
         self.assertIn("dry-run", result.stdout)
 
 
+class CurrentD5QaManifestTests(unittest.TestCase):
+    def setUp(self):
+        from common.lib import config
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.out = self.root / "out"
+        self.decode = self.root / "decode"
+        self.params = self.root / "param"
+        self.stack = mock.patch.object(config, "OUTPUT_DIR", self.out)
+        self.stack.start(); self.addCleanup(self.stack.stop)
+        self.stack = mock.patch.object(config, "DECODE_DIR", self.decode)
+        self.stack.start(); self.addCleanup(self.stack.stop)
+        self.stack = mock.patch.object(config, "PARAM_DIR", self.params)
+        self.stack.start(); self.addCleanup(self.stack.stop)
+        self.scratch = self.root / "scratch"
+        self.stack = mock.patch.object(config, "SCRATCH_DIR", self.scratch)
+        self.stack.start(); self.addCleanup(self.stack.stop)
+        self.run = 4586
+        self.suffix = "K"
+        self.d5 = self.decode / "run04586" / "run04586_D5_K.root"
+        self.geo = self.params / "DCGEO" / config.SUB_DIR / "DCGeomParam_run04586_K"
+        self.d5.parent.mkdir(parents=True); self.d5.write_bytes(b"current d5 root")
+        self.geo.parent.mkdir(parents=True); self.geo.write_bytes(b"current geometry")
+        self.ref = self.scratch / "run04586" / "run04586_D5_K_bc1reso.root"
+        self.ref.parent.mkdir(parents=True); self.ref.write_bytes(b"current reference")
+
+    def seed_manifest(self, kind):
+        from common.lib import d5_qa_slack, qa_session
+        source = d5_qa_slack.source_path(self.run, kind, kaon=True)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        session = qa_session.begin(
+            self.run, f"d5_{kind}", [source], input_path=self.d5,
+            meta={"family": "d5", "mode": kind, "particle": "kaon",
+                  **({"reference_token": qa_session.input_token(self.ref)}
+                     if kind == "pos_review" else {})},
+        )
+        qa_session.attach_params(session, [self.geo], role="fit_input")
+        source.write_bytes(b"%PDF-1.7 sealed test QA")
+        ok, message, hashes = qa_session.verify_sources(session)
+        self.assertTrue(ok, message)
+        sealed = qa_session.seal_outputs(session, [source])
+        qa_session.write_manifest(session, source_hashes=hashes, output_pdfs=sealed)
+        return session
+
+    def test_current_pair_requires_current_input_and_geometry_binding(self):
+        from common.lib import d5_qa_slack
+        self.seed_manifest("pos_review")
+        self.assertFalse(d5_qa_slack.current_qa_pair(self.run, kaon=True))
+        self.seed_manifest("plane_resi_qa")
+        self.assertTrue(d5_qa_slack.current_qa_pair(self.run, kaon=True))
+        self.geo.write_bytes(b"changed geometry")
+        self.assertFalse(d5_qa_slack.current_qa_pair(self.run, kaon=True))
+
+    def test_final_index_adds_only_bound_supplemental_plane_pdf_without_mutating_subject(self):
+        from common.lib import d5_qa_slack, final_qa_index, qa_session
+        pos = self.seed_manifest("pos_review")
+        plane = self.seed_manifest("plane_resi_qa")
+        subject = {
+            "families": ["d5"], "particle": "kaon",
+            "decodes": [{"key": "D5", "token": qa_session.input_token(self.d5)}],
+            "params": [{"key": "DCGEO", "name": self.geo.name,
+                        "path": str(self.geo), "sha": qa_session.file_sha256(self.geo)}],
+            "qa_manifests": [{"family": "d5", "mode": "pos_review", "required": True,
+                              "checks_ok": True, "sealed": [{"exec_id": pos["exec_id"],
+                              "name": d5_qa_slack.pdf_name(self.run, "pos_review", True),
+                              "path": str(qa_session.seal_dir(pos) / d5_qa_slack.pdf_name(self.run, "pos_review", True)),
+                              "sha": "pos-sha"}]}],
+        }
+        before = json.dumps(subject, sort_keys=True)
+        from common.lib import calib_approval
+        before_sha = calib_approval.subject_sha(subject)
+        index = final_qa_index.index_from_subject(self.run, subject)
+        self.assertEqual(index["n_pdf"], 2)
+        self.assertEqual({row["mode"] for row in index["pdfs"]}, {"pos_review", "plane_resi_qa"})
+        self.assertTrue(any(row.get("supplemental") for row in index["pdfs"]))
+        self.assertEqual(json.dumps(subject, sort_keys=True), before)
+        self.assertEqual(calib_approval.subject_sha(subject), before_sha)
+        self.assertEqual(plane["input_token"], subject["decodes"][0]["token"])
+
+
 class RunD5SlackRcTests(unittest.TestCase):
     def setUp(self):
         from common.lib import config
@@ -91,6 +173,9 @@ class D5IterationQaTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.directory = Path(self.scratch.name)
+        from common.lib import config
+        output_patch=mock.patch.object(config,"OUTPUT_DIR",self.directory/"results")
+        output_patch.start();self.addCleanup(output_patch.stop)
 
     def test_bcin_updates_repeat_until_convergence(self):
         from types import SimpleNamespace
@@ -164,6 +249,24 @@ class D5IterationQaTests(unittest.TestCase):
                     values, np.arange(9), np.arange(3),
                 )
             self.assertIn("empty layer histogram", d5.layer_qa_input_error(2977, "Pi"))
+
+    def test_qa_only_refresh_never_judges_or_writes_geometry(self):
+        from types import SimpleNamespace
+        import run_d5 as d5
+        from common.lib import runner
+        args = SimpleNamespace(runs=[2977])
+        with mock.patch.object(d5, "check_pos_inputs"), \
+             mock.patch.object(d5.qa_session, "begin", return_value={}), \
+             mock.patch.object(d5.qa_session, "attach_params"), \
+             mock.patch.object(d5.d5_qa_slack, "pass_metadata", return_value={}), \
+             mock.patch.object(d5, "measure", return_value={"dy_a": 0.0}), \
+             mock.patch.object(d5, "after_qa_slack", return_value=True), \
+             mock.patch.object(d5, "layer_qa", return_value=True), \
+             mock.patch.object(d5, "judge_pos") as judge, \
+             mock.patch.object(d5, "write_ofs") as write:
+            self.assertEqual(d5.do_qa(args, "Pi"), runner.EXIT_OK)
+        judge.assert_not_called()
+        write.assert_not_called()
 
     def test_layer_pdf_failure_prevents_geometry_judgement_and_write(self):
         from types import SimpleNamespace

@@ -130,6 +130,11 @@ class DecodeLocalRecoveryTests(unittest.TestCase):
         self.assertIn(str(self.yml), command)
         self.assertEqual(decode_run.expected_runs_and_roots(self.yml)[1],
                          decode_run.expected_runs_and_roots(self.paths[0])[1])
+        record = json.loads(next((Path(self.base/"output")).rglob("decode_execution.json")).read_text())
+        self.assertEqual("verified", record["status"])
+        self.assertEqual(str(self.yml), record["effective_runlist"])
+        self.assertEqual(str(self.root), record["roots"][0]["path"])
+        self.assertEqual("regular", record["roots"][0]["after"]["state"])
 
 
     def test_missing_key_stops_before_myrun_and_records_node(self):

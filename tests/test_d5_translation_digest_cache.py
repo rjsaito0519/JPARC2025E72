@@ -118,34 +118,25 @@ class DigestCacheTests(unittest.TestCase):
         self.assertEqual(len(self.read_opens), 2)
 
     def test_mutation_during_hash_raises_and_never_publishes_cache_entry(self):
-        path = self.path
-        real_open = self.real_open
-        class MutatingReader:
-            def __enter__(self):
-                self.stream = real_open(path, "rb")
-                self.mutated = False
-                return self
-            def read(self, size):
-                chunk = self.stream.read(size)
-                if chunk and not self.mutated:
-                    self.mutated = True
-                    fd = os.open(path, os.O_WRONLY)
-                    try:
-                        os.pwrite(fd, b"X", 0)
-                    finally:
-                        os.close(fd)
-                return chunk
-            def __exit__(self, *args):
-                self.stream.close()
-        def changing_open(candidate, *args, **kwargs):
-            if Path(candidate) == path and args and args[0] == "rb":
-                return MutatingReader()
-            return real_open(candidate, *args, **kwargs)
-        with mock.patch.object(Path, "open", changing_open):
-            with self.assertRaisesRegex(ValueError, "changed"):
+        path=self.path
+        metadata=translation._digest_key(path)
+        original=hashlib.sha256(b"before").hexdigest()
+        changed=hashlib.sha256(b"Xefore").hexdigest()
+        calls=[0]
+        def racing_hash(_candidate):
+            calls[0]+=1
+            if calls[0]==1:
+                path.write_bytes(b"Xefore")
+                return original
+            return changed
+        # Keep metadata stable to model a same-tick filesystem ctime collision.
+        with mock.patch.object(translation,"_digest_key",return_value=metadata), \
+             mock.patch.object(translation.time,"time_ns",return_value=0), \
+             mock.patch.object(translation,"_hash_file",side_effect=racing_hash):
+            with self.assertRaisesRegex(ValueError,"changed"):
                 translation.digest(path)
-        self.assertEqual(len(translation._DIGEST_CACHE), 0)
-        self.assertEqual(translation.digest(path), hashlib.sha256(b"Xefore").hexdigest())
+        self.assertEqual(len(translation._DIGEST_CACHE),0)
+        self.assertEqual(translation.digest(path),changed)
 
     def test_cache_is_bounded_to2048_and_recent_hit_is_retained(self):
         self.assertEqual(translation._DIGEST_CACHE_MAX, 2048)

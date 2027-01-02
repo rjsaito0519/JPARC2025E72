@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from . import calib_lanes, config
+from . import calib_lanes, calib_recovery, calib_state_io, config
 
 
 #_____________________________________________________________________________
@@ -17,6 +17,23 @@ def progress_path(run: int) -> Path:
 #_____________________________________________________________________________
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+#_____________________________________________________________________________
+def _ensure_progress_directory(path: Path) -> None:
+    """Use new permission helpers when available; keep mixed-version workers usable."""
+    ensure = getattr(calib_state_io, "ensure_runtime_directory", None)
+    if callable(ensure):
+        ensure(path)
+    else:
+        path.mkdir(parents=True, exist_ok=True)
+
+
+#_____________________________________________________________________________
+def _set_progress_record_mode(path: Path, fd: int) -> None:
+    set_mode = getattr(calib_state_io, "set_runtime_record_mode", None)
+    if callable(set_mode):
+        set_mode(path, fd)
 
 
 #_____________________________________________________________________________
@@ -33,10 +50,11 @@ def append_progress(
 ) -> None:
     """Append one progress line under OUTPUT_DIR/calib/runXXXXX/."""
     path = progress_path(run)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_progress_directory(path.parent)
+    lane = calib_lanes.active_lane()
     row = {
         "at": _utc_now(),
-        "lane": calib_lanes.active_lane(),
+        "lane": lane,
         "event": event,
         "step": step,
         "index": index,
@@ -45,7 +63,14 @@ def append_progress(
         "hold_source": hold_source,
         "stage": stage,
     }
+    context = calib_recovery.context()
+    if (isinstance(context, dict) and int(context.get("run", -1)) == int(run)
+            and context.get("lane") == lane
+            and context.get("execution_id") and context.get("generation")):
+        row["execution_id"] = context["execution_id"]
+        row["generation"] = context["generation"]
     with path.open("a", encoding="utf-8") as fh:
+        _set_progress_record_mode(path, fh.fileno())
         fh.write(json.dumps(row, sort_keys=True) + "\n")
 
 

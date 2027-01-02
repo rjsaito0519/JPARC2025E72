@@ -128,6 +128,39 @@ def index_from_subject(
                 "chamber": row.get("chamber") or "",
                 "sealed": True,
             })
+    # The D5 pos_review remains the required subject artifact. The layer-residual
+    # PDF is a supplemental review attachment: include it only when its sealed
+    # manifest is bound to the same D5 input and DCGEO recorded by this subject.
+    if "d5" in set(subject.get("families") or []):
+        from . import d5_qa_slack, qa_session
+
+        d5_decode = next((row for row in subject.get("decodes") or []
+                          if isinstance(row, dict) and row.get("key") == "D5"), None)
+        d5_geo = next((row for row in subject.get("params") or []
+                       if isinstance(row, dict) and row.get("key") == "DCGEO"), None)
+        current = d5_qa_slack.current_sealed_qa(
+            int(run), "plane_resi_qa",
+            kaon=subject.get("particle") == "kaon",
+        )
+        if (current is not None and d5_decode is not None and d5_geo is not None
+                and d5_decode.get("token") == current[0].get("input_token")
+                and d5_geo.get("sha") is not None):
+            geom = Path(d5_geo.get("path") or "")
+            params = list(current[0].get("params") or []) + list(
+                current[0].get("params_written") or [])
+            if any(isinstance(row, dict) and row.get("name") == geom.name
+                   and row.get("sha") == d5_geo.get("sha") for row in params):
+                manifest, paths = current
+                for path in paths:
+                    if not any(row.get("exec_id") == manifest.get("exec_id")
+                               and row.get("name") == path.name for row in pdfs):
+                        pdfs.append({
+                            "name": path.name, "path": str(path),
+                            "sha": qa_session.file_sha256(path),
+                            "exec_id": manifest.get("exec_id"),
+                            "family": "d5", "mode": "plane_resi_qa",
+                            "sealed": True, "supplemental": True,
+                        })
     pdfs.sort(key=lambda r: (str(r.get("exec_id") or ""), str(r.get("name") or "")))
     return {
         "run": int(run),

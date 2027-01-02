@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from . import config, d5_qa_slack, dc_qa_slack, hodo_qa_pdf, qa_session, slack_notify
+from . import sealed_qa_archive
 
 
 def manifest_for_resend(run: int, exec_id: str, *, step: str = ""):
@@ -56,7 +57,11 @@ def manifest_for_resend(run: int, exec_id: str, *, step: str = ""):
         return False, message, None, []
     seal_root = (qa_session.manifest_dir(run) / exec_id).resolve()
     for output, output_path in zip(outputs, paths):
-        if output_path.resolve().parent != seal_root or output_path.name != output.get("name"):
+        if output_path.name != output.get("name"):
+            return False, "QA PDF is outside the sealed result directory", None, []
+        if output_path.resolve().parent != seal_root and not sealed_qa_archive.matches_archived_dc_pdf(
+            run, exec_id, meta, output_path, seal_root,
+        ):
             return False, "QA PDF is outside the sealed result directory", None, []
     return True, "ok", manifest, paths
 

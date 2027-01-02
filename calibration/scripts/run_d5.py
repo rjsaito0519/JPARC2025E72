@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """BLC1 position against BLC2 through the D5 matrix (BLC2 fixed, BLC1a and BLC1b translated).
 
-Usage: run_d5.py <run...> {ref,pos} [--kaon] [--debug] [--force]
+Usage: run_d5.py <run...> {ref,pos,qa} [--kaon] [--debug] [--force]
+  qa  Regenerate current position and plane-residual QA only; never judge or write DCGEO.
   Several runs are processed one by one. Particle: pi by default, K with --kaon (param suffix
   _Pi / _K, beam flag of the D5 tools). This script prepares params and fits only; the decodes
   (myrun) are run outside.
@@ -95,6 +96,17 @@ def kaon_opt(s):
 
 def dcgeo_path(run, s):
     return DCGEO_DIR / f"DCGeomParam_{run_tag(run)}_{s}"
+
+
+def require_standard_d5_geometry(run, s):
+    """Stop before D5 fits or writes when BLC geometry differs from the example."""
+    from common.lib import d5_geometry_integrity
+
+    path = dcgeo_path(run, s)
+    try:
+        return d5_geometry_integrity.validate_standard_geometry(path)
+    except (OSError, ValueError) as error:
+        runner.fail(f"D5 standard geometry check failed; no computation or update: {error}")
 
 
 def ref_dcgeo_path(run, s):
@@ -194,6 +206,7 @@ def make_runlists(runs, s):
 @_serialized_runs
 def do_ref(args, s):
     for run in args.runs:
+        require_standard_d5_geometry(run, s)
         if not dcgeo_path(run, s).exists():
             runner.fail(f"{dcgeo_path(run, s)} not found")
         ref_dcgeo_path(run, s).parent.mkdir(parents=True, exist_ok=True)
@@ -234,7 +247,7 @@ def parse_kv(path):
 
 
 def measure(run, s):
-    """dy_a, dy_b, dy_err, s, ddxu, dv of d5_pos_review; None if it failed."""
+    """Native BLC2-referenced position measurement."""
     txt = txt_dir(run) / f"d5_pos_review_{run_tag(run)}_{s}.txt"
     txt.parent.mkdir(parents=True, exist_ok=True)
     rc, _ = runner.sh(f"{BIN_DIR}/d5_pos_review {run} {beam_flag(s)} --d5 {d5_root(run, s)} "
@@ -259,8 +272,8 @@ def measure(run, s):
         "ddxu": measurement.ddxu_percent,
         "dv": measurement.dv_mrad,
     }
-    # Check each side's uncertainty before max(): max(finite, nan) would
-    # discard the NaN and look like a valid measurement.
+    # Keep both errors for the component-wise practical damping audit while
+    # retaining the established common maximum for the unchanged position QA.
     err_a = r["dy_err_a"]
     err_b = r["dy_err_b"]
     for key, err in (("dy_err_a", err_a), ("dy_err_b", err_b)):
@@ -301,6 +314,7 @@ def inclusive_d5fit_observation(run, s, label=""):
     from common.lib import d5_minimax_policy
 
     root = d5_root(run, s)
+    require_standard_d5_geometry(run, s)
     command = [str(BIN_DIR / "d5_residual_metrics"), str(root), beam_flag(s)]
     cp = subprocess.run(command, cwd=config.ANALYZER_DIR, text=True, capture_output=True)
     if cp.returncode != 0:
@@ -365,14 +379,91 @@ def pos_hist_path(run, s):
 
 
 def pos_apply_key(run, r, s):
-    """apply_key from D5 input ROOTs + planned BLC1 Ofs corrections."""
+    """apply_key from D5 inputs and the audited effective BLC1 increments."""
     inp = (conv.input_token(d5_root(run, s)) + "+"
            + conv.input_token(d5_root(run, s, TAG)))
-    corr = {
-        "BLC1a": [float(r["s"]), float(r["dy_a"])],
-        "BLC1b": [float(-r["s"]), float(r["dy_b"])],
-    }
+    dy_a = r.get("applied_dy_a", r["dy_a"])
+    dy_b = r.get("applied_dy_b", r["dy_b"])
+    shift_s = r.get("applied_s", r["s"])
+    corr = {"BLC1a": [float(shift_s), float(dy_a)],
+            "BLC1b": [float(-shift_s), float(dy_b)]}
     return conv.make_apply_key(inp, conv.corr_token(corr))
+
+
+def previous_practical_measurement(run, s):
+    """Read only the immediately preceding practical write bound to current geometry."""
+    from common.lib.d5_practical_alignment import POLICY
+
+    path = pos_hist_path(run, s)
+    if not path.is_file():
+        return None
+    geometry_sha = conv.file_sha256(dcgeo_path(run, s))
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        fields = line.split("\t") if "\t" in line else line.split()
+        if len(fields) < 4 or fields[1] != "BLC1" or fields[3] != conv.WRITTEN:
+            continue
+        details = conv._detail_map(fields[4] if len(fields) > 4 else "")
+        if details.get("practical_policy") != POLICY:
+            return None
+        if details.get("after") != geometry_sha:
+            return None
+        try:
+            return {
+                "dy_a": float(details["measured_dy_a_mm"]),
+                "dy_a_err": float(details["measured_dy_a_err_mm"]),
+                "dy_b": float(details["measured_dy_b_mm"]),
+                "dy_b_err": float(details["measured_dy_b_err_mm"]),
+                "s": float(details["measured_s_mm"]),
+            }
+        except (KeyError, ValueError, TypeError):
+            return None
+    return None
+
+
+def practical_detail_string(r):
+    """Serialize measurement and applied increments into the append-only journal."""
+    from common.lib.d5_practical_alignment import POLICY
+
+    parts = [
+        f"practical_policy={POLICY}",
+        f"measured_dy_a_mm={float(r['dy_a']):.12g}",
+        f"measured_dy_a_err_mm={float(r.get('dy_err_a', r.get('dy_err', 0.0))):.12g}",
+        f"measured_dy_b_mm={float(r['dy_b']):.12g}",
+        f"measured_dy_b_err_mm={float(r.get('dy_err_b', r.get('dy_err', 0.0))):.12g}",
+        f"measured_s_mm={float(r['s']):.12g}",
+    ]
+    for key in ("dy_a", "dy_b", "s"):
+        applied = float(r.get(f"applied_{key}", r[key]))
+        fraction = applied / float(r[key]) if float(r[key]) != 0 else 1.0
+        parts.extend((f"applied_{key}_mm={applied:.12g}", f"applied_fraction_{key}={fraction:.6g}"))
+    return " ".join(parts)
+
+
+def assess_practical_position(run, s, measured):
+    """Attach component-wise damped values; stop on a large/unresolved reversal."""
+    from common.lib.d5_practical_alignment import UnsafeReversal, assess_position
+
+    previous = previous_practical_measurement(run, s)
+    measured["applied_dy_a"] = measured["dy_a"]
+    measured["applied_dy_b"] = measured["dy_b"]
+    measured["applied_s"] = measured["s"]
+    if previous is None:
+        measured["practical_previous"] = "none_or_unbound"
+        return True
+    current = {"dy_a": measured["dy_a"], "dy_a_err": measured["dy_err_a"],
+               "dy_b": measured["dy_b"], "dy_b_err": measured["dy_err_b"],
+               "s": measured["s"]}
+    try:
+        audit = assess_position(previous, current)
+    except UnsafeReversal as error:
+        measured["practical_block_reason"] = str(error)
+        return False
+    measured["applied_dy_a"] = audit["applied"]["dy_a"]
+    measured["applied_dy_b"] = audit["applied"]["dy_b"]
+    measured["applied_s"] = audit["applied"]["s"]
+    measured["practical_previous"] = "bound"
+    measured["practical_audit"] = audit
+    return True
 
 
 def pos_previous_values(path, tol):
@@ -418,7 +509,8 @@ def judge_pos(run, r, s, tol):
     uncertain = pos_uncertain_components(r, tol) if "uncertain_outside_tolerance" in base_decision.reason_codes else []
     extra = (f"{policy} usable_measurement={int(not uncertain)} "
              f"dy_a={r['dy_a']:+.5f} dy_b={r['dy_b']:+.5f} "
-             f"err={r['dy_err']:.5f} s={r['s']:+.5f}")
+             f"err={r['dy_err']:.5f} s={r['s']:+.5f} "
+             + practical_detail_string(r))
     apply_key = pos_apply_key(run, r, s)
     r.update(score=score, apply_key=apply_key, hist_path=path, details_extra=extra)
     if uncertain:
@@ -477,7 +569,7 @@ def fmt(v, f="{:+.4f}"):
 
 
 def summary_table(rows, s, tol, *, minimax_qa=False):
-    """Show native position and optionally separate normal-Res1 all32 QA."""
+    """Show native position and optionally the separate normal-Res1 all32 QA."""
     lines = ["run      dy_a[mm]  dy_b[mm]  err[mm]   s[mm]     ddxu[%]   dv[mrad]  state"]
     if minimax_qa:
         lines.append("         normal-Res1 D5Fit inclusive: max|center|[um], over10, worst plane")
@@ -493,9 +585,10 @@ def summary_table(rows, s, tol, *, minimax_qa=False):
             else:
                 score = objective["score"]
                 objective_state = "target_met" if score["max_abs_um"] <= score["target_um"] else "target_not_met"
-                lines.append(f"         D5Fit all32: {objective_state} max={score['max_abs_um']:.3f}um "
-                             f"over10={score['over_target_count']} worst={score['worst_plane']} "
-                             f"{score['worst_center_um']:+.3f}um selected={objective['selected_events']}")
+                lines.append(f"         D5Fit all32: {objective_state} "
+                             f"max={score['max_abs_um']:.3f}um over10={score['over_target_count']} "
+                             f"worst={score['worst_plane']} {score['worst_center_um']:+.3f}um "
+                             f"selected={objective['selected_events']}")
         if r.get("check_reason"):
             lines.append(f"         CHECK: {r['check_reason']}")
     return "\n".join(lines) + (
@@ -524,15 +617,19 @@ def position_write_blocked(run):
 
 #_____________________________________________________________________________
 def write_ofs(run, r, s):
-    """Apply residual ofs to DCGEO. Return False if a hold blocked the write."""
+    """Apply audited practical increments; preserve BLC2/TM and review gates."""
+    require_standard_d5_geometry(run, s)
     blocked, reason = position_write_blocked(run)
     if blocked:
         runner.warn(f"D5 ofs write blocked: {reason}")
         calib_anomaly.remember_check_reason(run, f"write_blocked:d5_pos {reason}")
         return False
     runner.backup_file(dcgeo_path(run, s))
-    opt = (f"--skip-xy --residual-offset BLC1a:{r['s']:.5f},{r['dy_a']:.5f} "
-           f"--residual-offset BLC1b:{-r['s']:.5f},{r['dy_b']:.5f} --write")
+    dy_a = r.get("applied_dy_a", r["dy_a"])
+    dy_b = r.get("applied_dy_b", r["dy_b"])
+    shift_s = r.get("applied_s", r["s"])
+    opt = (f"--skip-xy --residual-offset BLC1a:{shift_s:.5f},{dy_a:.5f} "
+           f"--residual-offset BLC1b:{-shift_s:.5f},{dy_b:.5f} --write")
     _, out = runner.sh(f"python3 {APPLY_SCRIPT} {dcgeo_path(run, s)} {opt}", capture=True)
     print(out.strip().splitlines()[-1] if out.strip() else "")
     return True
@@ -619,6 +716,7 @@ def layer_qa(run, s):
 def check_pos_inputs(run, s, force):
     if not dcgeo_path(run, s).exists():
         runner.fail(f"{dcgeo_path(run, s)} not found (suffix {s}; --kaon for K)")
+    require_standard_d5_geometry(run, s)
     if not copy_matches(run, s):
         runner.fail(f"{ref_dcgeo_path(run, s)} does not match {dcgeo_path(run, s).name} "
                     f"(DCGEO changed after ref): run 'run_d5.py {run} ref' and decode again")
@@ -633,6 +731,49 @@ def check_pos_inputs(run, s, force):
 
 
 @_serialized_runs
+def do_qa(args, s):
+    """Regenerate both D5 review PDFs against current inputs without applying offsets."""
+    failed = []
+    for run in args.runs:
+        check_pos_inputs(run, s, False)
+        kaon = s == "K"
+        session = qa_session.begin(
+            run, "d5_pos_review",
+            [d5_qa_slack.source_path(run, "pos_review", kaon=kaon)],
+            input_path=d5_root(run, s),
+            meta={"family": "d5", "mode": "pos_review",
+                  "particle": "kaon" if kaon else "pion",
+                  "reference_token": qa_session.input_token(d5_root(run, s, TAG)),
+                  **d5_qa_slack.pass_metadata(run)},
+        )
+        qa_session.attach_params(session, [dcgeo_path(run, s)], role="fit_input")
+        measured = measure(run, s)
+        if measured is not None and getattr(args, "minimax_qa", False):
+            try:
+                measured["d5fit_minimax"] = inclusive_d5fit_observation(run, s)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                runner.warn(f"run{run:05d}: inclusive all32 D5Fit objective unavailable: {error}")
+                measured["d5fit_minimax"] = None
+        if getattr(args, "minimax_qa", False) and measured is not None and measured.get("d5fit_minimax"):
+            score = measured["d5fit_minimax"]["score"]
+            state = "target_met" if score["max_abs_um"] <= score["target_um"] else "target_not_met"
+            runner.info(f"run{run:05d} D5Fit inclusive all32: {state}; max={score['max_abs_um']:.3f}um; "
+                        f"over10={score['over_target_count']}; worst={score['worst_plane']} "
+                        f"{score['worst_center_um']:+.3f}um")
+        pos_delivered = after_qa_slack(run, "pos_review", s, session=session)
+        layer_delivered = layer_qa(run, s)
+        if (measured is None
+                or (getattr(args, "minimax_qa", False) and measured.get("d5fit_minimax") is None)
+                or not pos_delivered or not layer_delivered):
+            failed.append(run)
+    if failed:
+        runner.warn(f"D5 QA-only refresh incomplete for {failed}; no DCGEO writes were made")
+        return runner.EXIT_CHECK
+    runner.info(f"D5 QA-only refresh complete for {args.runs}; no DCGEO writes were made")
+    return runner.EXIT_OK
+
+
+@_serialized_runs
 def do_pos(args, s):
     kaon = (s == "K")
     pos_sessions = {}
@@ -644,6 +785,7 @@ def do_pos(args, s):
             [d5_qa_slack.source_path(run, "pos_review", kaon=kaon)],
             input_path=d5_root(run, s),
             meta={"family": "d5", "mode": "pos_review", "particle": "kaon" if kaon else "pion",
+                  "reference_token": qa_session.input_token(d5_root(run, s, TAG)),
                   **d5_qa_slack.pass_metadata(run)},
         )
         qa_session.attach_params(session, [dcgeo_path(run, s)], role="fit_input")
@@ -662,6 +804,17 @@ def do_pos(args, s):
     minimax_failed = [run for run, r in rows.items()
                       if getattr(args, "minimax_qa", False)
                       and r is not None and r.get("d5fit_minimax") is None]
+    practical_blocked = []
+    for run, r in rows.items():
+        if r is not None and not assess_practical_position(run, s, r):
+            practical_blocked.append(run)
+            r["state"] = conv.SETTLED
+            r["check_reason"] = "d5_practical_reversal_blocked: " + r["practical_block_reason"]
+            calib_anomaly.remember_check_reason(run, r["check_reason"])
+            conv.record(pos_hist_path(run, s), "BLC1", pos_score(r, args.tol), conv.SETTLED,
+                        f"practical_policy=unsafe_reversal measured_dy_a_mm={r['dy_a']:.12g} "
+                        f"measured_dy_b_mm={r['dy_b']:.12g} measured_s_mm={r['s']:.12g} "
+                        f"reason={r['practical_block_reason'].replace(' ', '_')}")
     delivery_failed = []
     for run, r in rows.items():
         # A failed measurement can still leave useful diagnostic plots. Always
@@ -672,7 +825,8 @@ def do_pos(args, s):
             delivery_failed.append(run)
     if not (failed or minimax_failed or delivery_failed or args.debug):
         for run, r in rows.items():
-            r["state"] = judge_pos(run, r, s, args.tol)
+            if run not in practical_blocked:
+                r["state"] = judge_pos(run, r, s, args.tol)
             if r["state"] == conv.CONVERGED:
                 try:
                     d5_alignment_proof.save_position_evidence(run, s, r, args.tol)
@@ -718,7 +872,8 @@ def do_pos(args, s):
         conv.record(
             r["hist_path"], "BLC1", r["score"], conv.WRITTEN,
             conv.details_with_apply(
-                r["apply_key"], before=before, after=after, extra=r["details_extra"],
+                r["apply_key"], before=before, after=after,
+                extra=r["details_extra"] + " " + practical_detail_string(r),
             ),
         )
         applied.append(run)
@@ -752,16 +907,18 @@ def do_pos(args, s):
 
 
 def main():
-    parser = runner.base_parser(__doc__, ["ref", "pos"])
+    parser = runner.base_parser(__doc__, ["ref", "pos", "qa"])
     parser.add_argument("--factor", type=float, default=1000.0, help="ref: BLC1 Res multiplier (default 1000)")
-    parser.add_argument("--minimax-qa", action="store_true",
-                        help="also require/report normal-Res1 inclusive D5Fit centers for all32 planes")
     parser.add_argument("--tol", type=float, default=DEFAULT_TOL,
                         help=f"pos: hard position tolerance [mm] (default {DEFAULT_TOL}, {DEFAULT_TOL*1e3:g} um)")
+    parser.add_argument("--minimax-qa", action="store_true",
+                        help="also require/report normal-Res1 inclusive D5Fit centers for all32 planes")
     args = parser.parse_args()
     if not math.isfinite(args.tol) or args.tol <= 0:
         runner.fail("--tol must be finite and > 0")
     with lock_runs(args.runs):
+        if args.mode == "qa":
+            sys.exit(do_qa(args, runner.suffix_of(args)))
         {"ref": do_ref, "pos": do_pos}[args.mode](args, runner.suffix_of(args))
 
 

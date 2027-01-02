@@ -213,6 +213,7 @@ def convergence_snapshot(run, kaon=False):
     import run_d5
 
     suffix = suffix_of(kaon)
+    run_d5.require_standard_d5_geometry(run, suffix)
     roots = {
         "d5": run_d5.d5_root(run, suffix),
         "reference": run_d5.d5_root(run, suffix, TAG),
@@ -252,6 +253,9 @@ def mark_d5_converged(run, pass_i, kaon=False, median_reason="",
     staged = path.with_suffix(".tmp")
     staged.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     staged.replace(path)
+    from common.lib import calib_state_io
+    with path.open("rb") as stream:
+        calib_state_io.set_runtime_record_mode(path, stream.fileno())
 
 
 #_____________________________________________________________________________
@@ -502,6 +506,14 @@ def finish_converged_pass(a, runlist, pass_i, max_pass):
             )
         mark_d5_converged(a.run, pass_i, a.kaon, median_reason=median_reason,
                           position_tolerance_mm=getattr(a, "tol", DEFAULT_TOL))
+        from common.lib import d5_qa_slack
+        if not d5_qa_slack.current_qa_pair(a.run, kaon=a.kaon):
+            qa_rc = run_d5.do_qa(type("QaArgs", (), {"runs": [a.run]})(), suffix_of(a.kaon))
+            if qa_rc != runner.EXIT_OK:
+                calib_anomaly.remember_check_reason(
+                    a.run, "qa_delivery_failed: current D5 position/layer QA regeneration incomplete",
+                )
+                stop_with(STOP_CHECK)
         calib_progress.note_substage(
             a.run, "d5_align", f"pos[pass={pass_i}]", rc=runner.EXIT_OK, status="done",
         )
@@ -545,8 +557,14 @@ def refine_bcin(a, runlist, pass_i):
 #_____________________________________________________________________________
 def _run_locked(a, s):
     """Prepare mutable inputs and hold the run lock through the complete D5 chain."""
+    import run_d5
+
+    geometry = run_d5.dcgeo_path(a.run, s)
+    if geometry.exists():
+        run_d5.require_standard_d5_geometry(a.run, s)
     mom = calib_runlist.resolve_d5_mom(a.run, a.mom)
     prepare_runlists(a.run, a.kaon, mom, dry_run=False)
+    run_d5.require_standard_d5_geometry(a.run, s)
     bcin_runlist = resolve_bcin_runlist(
         a.run, a.bcin_runlist, require_exists=True,
     )
@@ -599,11 +617,14 @@ def _run_locked(a, s):
                 ranked = d5_minimax_policy.rank_measured_candidates(observations)
                 current = observation["score"]
                 best = ranked["best"]["score"]
-                status = (f"D5Fit all32 current={current['max_abs_um']:.3f}um "
-                          f"over10={current['over_target_count']} worst={current['worst_plane']} "
-                          f"{current['worst_center_um']:+.3f}um; best={ranked['best']['label']} "
-                          f"{best['max_abs_um']:.3f}um over10={best['over_target_count']} "
-                          f"root={ranked['best'].get('root_sha256')} path={ranked['best'].get('root_path')}")
+                status = (
+                    f"D5Fit all32 current={current['max_abs_um']:.3f}um "
+                    f"over10={current['over_target_count']} worst={current['worst_plane']} "
+                    f"{current['worst_center_um']:+.3f}um; best={ranked['best']['label']} "
+                    f"{best['max_abs_um']:.3f}um over10={best['over_target_count']} "
+                    f"root={ranked['best'].get('root_sha256')} "
+                    f"path={ranked['best'].get('root_path')}"
+                )
                 runner.info(status)
                 calib_progress.note_substage(
                     a.run, "d5_align", f"minimax_qa[pass={i}]: {status}",
@@ -622,8 +643,10 @@ def _run_locked(a, s):
                 runner.warn(reason)
                 calib_anomaly.remember_check_reason(a.run, "write_blocked:" + reason)
                 stop_with(STOP_CHECK)
-
-        rc, _ = runner.sh(pos_cmd(a.run, a.kaon, a.tol, a.force, False), ok=ok_driver)
+        rc, _ = runner.sh(
+            pos_cmd(a.run, a.kaon, a.tol, a.force, False),
+            ok=ok_driver,
+        )
         last_rc = rc
         action = next_action(rc)
         runner.info(f"run_d5 pos exit={rc} → {action}")

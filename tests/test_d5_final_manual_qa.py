@@ -55,6 +55,18 @@ class ManualFinalQATests(unittest.TestCase):
         self.stack.enter_context(mock.patch("common.lib.channel_flags.open_needs_review", return_value=[]))
         self.stack.enter_context(mock.patch.object(d5_alignment_proof, "valid", return_value=True))
 
+    def test_awaiting_title_uses_proven_convergence_pass(self):
+        self.marker.write_text(json.dumps({**self.payload, "schema": 5, "pass": 7}))
+        state = {
+            "finished": True, "status": "awaiting_final_approval", "lane": "d5",
+            "step": "d5_pass", "opts": {"pass": 10},
+            "plan": {"calib_particle": "kaon", "steps": [{"name": "d5_pass", "opts": {"pass": 10}}]},
+        }
+        with mock.patch.object(d5_alignment_proof, "valid", return_value=True):
+            lane, title = approval.awaiting_lane_stage(1, state)
+        self.assertEqual(lane, "D5")
+        self.assertIn("第7周回", title)
+
     def test_manual_subject_is_bound_and_stable_after_human_approval(self):
         self.fake_subject_inputs()
         before = approval.build_subject(1, self.state)
@@ -96,6 +108,19 @@ class ManualFinalQATests(unittest.TestCase):
         confirm = blocks[1]["elements"][0]["confirm"]["text"]["text"]
         self.assertIn("residual_median_outside:BLC1-U1=8um", confirm)
         self.assertEqual(blocks[1]["elements"][0]["value"], "1:abc")
+
+    def test_translation_warning_has_explicit_manual_approval_action(self):
+        warning="BLC1平行移動の追加補正は効果なしとして見送りました。"
+        with mock.patch.object(approval, "awaiting_stage_summary", return_value="QA"), \
+             mock.patch.object(approval, "d5_alignment_review",
+                               return_value={"translation_policy": "native_all32_s_response_v1"}), \
+             mock.patch.object(approval, "d5_final_review_warning", return_value=warning):
+            blocks = approval.awaiting_action_blocks(3019, "abc", self.state)
+        button = blocks[1]["elements"][0]
+        self.assertEqual("calib_approve_d5_warning",button["action_id"])
+        self.assertIn("警告を確認して承認", button["text"]["text"])
+        self.assertIn("効果なしとして見送り", blocks[0]["text"]["text"])
+        self.assertIn("効果なしとして見送り", button["confirm"]["text"]["text"])
 
     def test_final_slack_fallback_text_also_shows_warning(self):
         from common.lib import slack_notify, final_qa_index

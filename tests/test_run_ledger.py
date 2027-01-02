@@ -563,6 +563,34 @@ class SheetOwnershipTests(unittest.TestCase):
         self.assertEqual('private tag', sheet.grid[1][headers.index('タグ')])
         self.assertEqual('private value', sheet.grid[1][headers.index('自由列')])
 
+    def test_d5_position_warning_is_idempotent_tracks_revoke_and_preserves_human_memo(self):
+        sheet = FakeSheets(self.grid())
+        record = self.record(1, '対象範囲の承認済み')
+        warning = ('警告付き手動採用（D5位置基準未達） [kaon] d5_pass | '
+                   '警告付き承認（暫定・最終版ではありません）[K]｜'
+                   'D5位置ずれ10 µm超過：dy_b = −12.30 µm' )
+        record['D5'] = warning
+        plan = plan_updates(sheet.grid, [record], 'Test')
+        self.assertEqual(1, plan['changed'])
+        self.assertTrue(all('メモ' not in update['range'] and 'タグ' not in update['range']
+                            for update in plan['updates']))
+        sheet.publish('Test', plan)
+        headers = sheet.grid[0]
+        row = next(item for item in sheet.grid[1:] if item[headers.index('run_key')] == 'run00001')
+        self.assertEqual(warning, row[headers.index('D5')])
+        self.assertEqual('run1 memo', row[headers.index('メモ')])
+        self.assertEqual('tag', row[headers.index('タグ')])
+        self.assertEqual([], plan_updates(sheet.grid, [record], 'Test')['updates'])
+
+        # A fresh successful sync after revocation/recalculation removes the exception marker.
+        record['D5'] = '対象範囲の承認済み [kaon] d5_pass'
+        revoked = plan_updates(sheet.grid, [record], 'Test')
+        self.assertEqual(1, revoked['changed'])
+        sheet.publish('Test', revoked)
+        row = next(item for item in sheet.grid[1:] if item[headers.index('run_key')] == 'run00001')
+        self.assertEqual(record['D5'], row[headers.index('D5')])
+        self.assertEqual('run1 memo', row[headers.index('メモ')])
+
     def test_reordered_rows_keep_memos_tags_and_unknown_columns(self):
         sheet = FakeSheets(self.grid())
         plan = plan_updates(sheet.grid, [self.record(1, '完走'), self.record(2, '保留')], 'Test')

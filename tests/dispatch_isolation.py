@@ -73,6 +73,11 @@ def populate_dispatch_lib(
         encoding="utf-8",
     )
     shutil.copy(repo / "common" / "lib" / "final_qa_index.py", lib)
+    shutil.copy(repo / "common" / "lib" / "d5_qa_slack.py", lib)
+    (lib / "local_notify_config.py").write_text(
+        "def load_slack_config(): return None, 'disabled'\n",
+        encoding="utf-8",
+    )
     (lib / "slack_notify.py").write_text(
         "import json\n"
         "from pathlib import Path\n"
@@ -101,6 +106,29 @@ def populate_dispatch_lib(
         encoding="utf-8",
     )
 
+    # D5 final-review UI is outside generic dispatcher tests; keep it non-blocking.
+    (lib / "d5_final_review_ui.py").write_text(
+        "def is_blocked(state, subject): return False\n",
+        encoding="utf-8",
+    )
+
+    # Generic dispatcher tests do not exercise these D5 human-review adapters.
+    (lib / "calib_ops.py").write_text(
+        "def _find_held_state(*args, **kwargs): return None, None\n",
+        encoding="utf-8",
+    )
+    (lib / "d5_final_review.py").write_text(
+        "def gate_preview(*args, **kwargs): return None\n",
+        encoding="utf-8",
+    )
+
+    (lib / "d5_alignment_proof.py").write_text(
+        "TRANSLATION_FIELDS = ()\n"
+        "def valid(*args, **kwargs): return False\n"
+        "def translation_binding(*args, **kwargs): return {}\n",
+        encoding="utf-8",
+    )
+
     shutil.copy(repo / "calibration" / "scripts" / "calib_dispatch.py", scripts)
     shutil.copy(repo / "calibration" / "scripts" / "calib_session.py", scripts)
     shutil.copy(repo / "calibration" / "scripts" / "calib_convergence.py", scripts)
@@ -111,7 +139,7 @@ def populate_dispatch_lib(
     for name in (
         "runner.py", "calib_approval.py", "qa_session.py",
         "calib_anomaly.py", "calib_progress.py", "beam_run_condition.py",
-        "calib_lanes.py", "fit_validity.py", "calib_list.py", "calib_state_io.py",
+        "calib_lanes.py", "calib_recovery.py", "fit_validity.py", "calib_list.py", "calib_state_io.py",
         "calib_yaml_io.py", "calib_auto.py", "hodo_group.py",
     ):
         shutil.copy(repo / "common" / "lib" / name, lib)

@@ -326,11 +326,17 @@ class ResidualUpdateTests(unittest.TestCase):
         cls.res = update_residual
 
     def test_nan_plane_raises(self):
+        means = np.zeros((8, 2), dtype=np.float64)
+        means[0, 1] = float("nan")
         tree = {
-            "residual_p0_val": np.array([[0.0, float("nan")], [0.0, 0.0]]),
-            "residual_p1_val": np.array([[0.1, 0.1], [0.1, 0.1]]),
+            "ch": np.arange(8, dtype=np.int32),
+            "residual_p0_val": means,
+            "residual_p0_err": np.full((8, 2), .001, dtype=np.float64),
+            "residual_p1_val": np.full((8, 2), .1, dtype=np.float64),
+            "residual_fit_status": np.zeros((8, 2), dtype=np.int32),
         }
         fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
         fake.__contains__.side_effect = lambda k: k == "tree"
         fake.__getitem__.return_value.arrays.return_value = tree
         with mock.patch.object(self.res.uproot, "open", return_value=fake):
@@ -338,11 +344,17 @@ class ResidualUpdateTests(unittest.TestCase):
                 self.res.make_dictdata("/tmp/BLC2_residual.root")
 
     def test_nan_first_also_raises(self):
+        means = np.zeros((8, 2), dtype=np.float64)
+        means[0, 0] = float("nan")
         tree = {
-            "residual_p0_val": np.array([[float("nan"), 0.0], [0.0, 0.0]]),
-            "residual_p1_val": np.array([[0.1, 0.1], [0.1, 0.1]]),
+            "ch": np.arange(8, dtype=np.int32),
+            "residual_p0_val": means,
+            "residual_p0_err": np.full((8, 2), .001, dtype=np.float64),
+            "residual_p1_val": np.full((8, 2), .1, dtype=np.float64),
+            "residual_fit_status": np.zeros((8, 2), dtype=np.int32),
         }
         fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
         fake.__contains__.side_effect = lambda k: k == "tree"
         fake.__getitem__.return_value.arrays.return_value = tree
         with mock.patch.object(self.res.uproot, "open", return_value=fake):

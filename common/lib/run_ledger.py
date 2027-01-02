@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 import tempfile
 import re
@@ -483,6 +484,9 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
         snapshot = snapshotter(run)
         d5_bcin_provenance = calib_d5_provenance.derive(run, snapshot)
         display_input = calib_d5_provenance.display_view(snapshot, d5_bcin_provenance)
+        d5_lane_view = (snapshot.get('lanes') or {}).get('d5') or {}
+        if d5_lane_view.get('label') == 'D5警告付き手動承認（平行移動QA確認）':
+            display_input['label'] = d5_lane_view['label']
         coordinator_context = _d5_coordinator_context(run, snapshot, d5_bcin_provenance)
         if coordinator_context:
             parent_view = display_input['parent']
@@ -512,7 +516,8 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
                 if (lane != 'parent' and not (lane == 'hodo' and hodo_groups.get(run))
                         and completed and completed_at and not state.get('error')):
                     completion_records[lane] = {'at': completed_at,
-                                                'status': ('参照値使用' if state.get('raw_status') == 'reference' else
+                                                'status': (state.get('label') if state.get('label') == 'D5警告付き手動承認（平行移動QA確認）' else
+                                                           '参照値使用' if state.get('raw_status') == 'reference' else
                                                            '承認記録' if state.get('status') == 'approved' else
                                                            '処理完了・最終確認待ち' if state.get('status') == 'awaiting_final_approval'
                                                            else '処理完了'),
@@ -577,6 +582,46 @@ def build_ledger(sources, previous=None, *, runs=None, snapshotter=calib_snapsho
         output[str(run)]['usage'] = usage
         output[str(run)]['usage_reason'] = reason
     return {'schema': 1, 'updated_at': now, 'runs': output, 'source_errors': partial_errors}
+
+
+#_____________________________________________________________________________
+def _format_d5_manual_warning(details, particle, *, historical=False):
+    position = (details or {}).get('manual_acceptance_position') or {}
+    outside = position.get('outside') or []
+    measurements = []
+    for item in outside:
+        key, value_um = item.get('key'), item.get('value_um')
+        if (key not in ('dy_a', 'dy_b', 's') or isinstance(value_um, bool)
+                or not isinstance(value_um, (int, float)) or not math.isfinite(float(value_um))):
+            return ''
+        sign = '−' if float(value_um) < 0 else '+'
+        measurements.append(f"{key} = {sign}{abs(float(value_um)):.2f} µm")
+    if not measurements:
+        return ''
+    suffix = {'kaon': 'K', 'pion': 'Pi'}.get(str(particle), '?')
+    prefix = ('過去の警告付き承認・暫定、現行版は要確認' if historical
+              else '警告付き承認（暫定・最終版ではありません）')
+    result = f"{prefix}[{suffix}]｜D5位置ずれ10 µm超過：{', '.join(measurements)}"
+    medians = (details or {}).get('manual_acceptance_dc_medians') or []
+    dc_findings = []
+    thresholds = set()
+    for item in medians:
+        detector, name, value_um = item.get('detector'), item.get('name'), item.get('value_um')
+        tolerance_um = item.get('tolerance_um')
+        if (not isinstance(detector, str) or not isinstance(name, str)
+                or isinstance(value_um, bool) or not isinstance(value_um, (int, float))
+                or not math.isfinite(float(value_um)) or isinstance(tolerance_um, bool)
+                or not isinstance(tolerance_um, (int, float))
+                or not math.isfinite(float(tolerance_um))):
+            continue
+        sign = '−' if float(value_um) < 0 else '+'
+        dc_findings.append(f"{detector}/{name} = {sign}{abs(float(value_um)):.2f} µm")
+        thresholds.add(float(tolerance_um))
+    if dc_findings:
+        tolerance = next(iter(thresholds)) if len(thresholds) == 1 else None
+        label = f"DC中央値±{tolerance:g} µm超過" if tolerance is not None else 'DC中央値超過'
+        result += f"｜{label}：{', '.join(dc_findings)}"
+    return result
 
 
 #_____________________________________________________________________________
@@ -659,7 +704,17 @@ def sheet_row(record):
         if lane == 'hodo' and hodo_group:
             result[column] = hodo_group['status']
         else:
-            result[column] = (state['label'] + f" [{state.get('particle', '?')}] {state.get('step') or ''}") if state else '未連携'
+            value = ((state['label'] + f" [{state.get('particle', '?')}] {state.get('step') or ''}")
+                     if state else '未連携')
+            if lane == 'd5' and state:
+                history = state.get('manual_acceptance_history')
+                if history:
+                    value = _format_d5_manual_warning(history, state.get('particle'), historical=True) or value
+                elif (state.get('status') == 'approved'
+                      and state.get('approval') == '照合済み'
+                      and state.get('label') == '警告付き手動採用（D5位置基準未達）'):
+                    value = _format_d5_manual_warning(state, state.get('particle')) or value
+            result[column] = value
     return result
 
 

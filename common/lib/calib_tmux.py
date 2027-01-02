@@ -94,8 +94,10 @@ def start_window(name, command, *, cwd=None, state_dir=None, socket_name=None):
     if state_dir is None:
         from . import config
         state_dir = Path(config.OUTPUT_DIR) / "calib" / "tmux" / socket.gethostname().split(".")[0]
+    from . import calib_state_io
+
     directory = Path(state_dir)
-    directory.mkdir(parents=True, exist_ok=True)
+    calib_state_io.ensure_runtime_directory(directory)
     tmux = ["tmux"] + (["-L", socket_name, "-f", "/dev/null"] if socket_name else [])
 
     def call(*args, check=True):

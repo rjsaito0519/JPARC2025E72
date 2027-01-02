@@ -5,10 +5,13 @@ Shares Mode-table + multi-run + scratch-batch philosophy with dst_create_runlist
 """
 
 import argparse
+import grp
 import math
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -426,12 +429,14 @@ def organize_storage(dry_run: bool = False):
     migrate_all_tpchit_roots(run_nums=None, dry_run=dry_run)
 
 
-def tpchit_era_conf_name(run_num: int) -> str:
+def era_conf_name(run_num: int) -> str:
     if run_num < 2568:
         return "analyzer_e72_example1.conf"
     if run_num < 3642:
         return "analyzer_e72_example2.conf"
-    return "analyzer_e72_example3.conf"
+    if run_num < 4292:
+        return "analyzer_e72_example3.conf"
+    return "analyzer_e72_example4.conf"
 
 
 def read_digit_cmap(conf_path: Path):
@@ -494,7 +499,7 @@ def ensure_tpchit_conf(run_num: int) -> str:
         return rel
 
     tpl_path = resolve_conf_template(conf_dir, TPCHIT_CONF_TEMPLATE)
-    era_path = resolve_conf_template(conf_dir, tpchit_era_conf_name(run_num))
+    era_path = resolve_conf_template(conf_dir, era_conf_name(run_num))
     digit, cmap = read_digit_cmap(era_path)
 
     out_lines = []
@@ -551,35 +556,161 @@ def write_runlist(path: Path, mode: dict, runs_info: list):
                 f_out.write(f"    option: {run_info.get('option', '')}\n")
 
 
-def setup_tpchit_run(run_num: int):
+def _study_case_name(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+        raise ValueError("study name must be 1-64 path-safe ASCII letters, digits, '.', '_' or '-'")
+    return value
+
+
+def _acl_lines(path: Path):
+    result = subprocess.run(
+        ["getfacl", "-cp", str(path)], check=True, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    return set(result.stdout.splitlines())
+
+
+def _ensure_new_study_dir(path: Path):
+    """Create a study directory or validate an existing safe group parent."""
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlink in study output path: {path}")
+    group_id = grp.getgrnam("had_sks").gr_gid
+
+    def validate(directory: Path, *, require_default: bool):
+        st = directory.stat(follow_symlinks=False)
+        mode = stat.S_IMODE(st.st_mode)
+        if (st.st_uid != os.getuid() or st.st_gid != group_id or
+                (mode & 0o050) != 0o050 or (mode & 0o022) != 0):
+            raise PermissionError(f"study directory owner/group/effective access check failed: {directory}")
+        if require_default:
+            acl = _acl_lines(directory)
+            if ("default:group::r-x" not in acl or "default:mask::r-x" not in acl or
+                    "default:other::---" not in acl):
+                raise PermissionError(f"study directory lacks safe inherited group-read ACL: {directory}")
+
+    if path.exists():
+        validate(path, require_default=True)
+        return
+
+    parent = path.parent
+    if parent.is_symlink():
+        raise PermissionError(f"refusing symlink parent in study output path: {parent}")
+    validate(parent, require_default=True)
+    path.mkdir(mode=0o750)
+    os.chmod(path, 0o2750)
+    validate(path, require_default=True)
+
+
+def _write_group_text_new(path: Path, text: str):
+    """Create a new 0640 group-readable file; never overwrite an existing path."""
+    group_id = grp.getgrnam("had_sks").gr_gid
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.fchmod(fd, 0o640)
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_gid != group_id:
+            raise PermissionError(f"new study file owner/group check failed: {path}")
+        data = text.encode()
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(data)
+        st = os.fstat(fd)
+        if stat.S_IMODE(st.st_mode) != 0o640:
+            raise PermissionError(f"new study file mode is not 0640: {path}")
+    finally:
+        os.close(fd)
+
+
+def _tpchit_conf_text(run_num: int) -> str:
+    conf_dir = config.PARAM_DIR / "conf"
+    tpl_path = resolve_conf_template(conf_dir, TPCHIT_CONF_TEMPLATE)
+    era_path = resolve_conf_template(conf_dir, era_conf_name(run_num))
+    digit, cmap = read_digit_cmap(era_path)
+    out_lines = []
+    for line in tpl_path.read_text().splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith("DIGIT:"):
+            prefix = line[: len(line) - len(stripped)]
+            newline = "\n" if line.endswith("\n") else ""
+            out_lines.append(f"{prefix}DIGIT:\t\t{digit}{newline}")
+        elif stripped.startswith("CMAP:"):
+            prefix = line[: len(line) - len(stripped)]
+            newline = "\n" if line.endswith("\n") else ""
+            out_lines.append(f"{prefix}CMAP:\t\t{cmap}{newline}")
+        else:
+            out_lines.append(line)
+    return "".join(out_lines)
+
+
+def _ensure_study_dir_chain(run_parent: Path, study_parent: Path):
+    """Create or validate only the run/study directories, never repair existing modes."""
+    if run_parent.is_symlink():
+        raise PermissionError(f"refusing symlink as run output parent: {run_parent}")
+    _ensure_new_study_dir(run_parent)
+    _ensure_new_study_dir(study_parent)
+
+
+def setup_tpchit_run(run_num: int, study_case: str | None = None):
     mode = MODES["tpchit"]
     run_tag = f"run{run_num:05d}"
-
-    (config.OUTPUT_DIR / "root" / run_tag).mkdir(parents=True, exist_ok=True)
-    (config.SCRATCH_DIR / run_tag).mkdir(parents=True, exist_ok=True)
-    (config.DECODE_DIR / run_tag).mkdir(parents=True, exist_ok=True)
-
     root_name = f"{run_tag}_TPC.root"
-    actual_root_abs = config.DECODE_DIR / run_tag / root_name
 
-    symlink_path = config.DATA_DIR / f"{run_tag}_TPC.root"
-    ensure_data_symlink(symlink_path, actual_root_abs)
-
-    runlist_dir = config.ANALYZER_DIR / "runmanager/runlist"
-    runlist_target_file = runlist_dir / config.SUB_DIR / f"{mode['yml_prefix']}_{run_tag}.yml"
-    conf_rel = ensure_tpchit_conf(run_num)
+    if study_case is not None:
+        study_case = _study_case_name(study_case)
+        run_parent = config.DECODE_DIR / run_tag
+        study_parent = run_parent / "study"
+        _ensure_study_dir_chain(run_parent, study_parent)
+        case_dir = study_parent / study_case
+        if case_dir.exists() or case_dir.is_symlink():
+            raise FileExistsError(f"study case already exists; refusing to reuse or overwrite: {case_dir}")
+        _ensure_new_study_dir(case_dir)
+        actual_root_abs = case_dir / root_name
+        conf_path = case_dir / f"analyzer_{run_tag}_tpchit.conf"
+        runlist_target_file = case_dir / f"tpchit_{run_tag}.yml"
+        _write_group_text_new(conf_path, _tpchit_conf_text(run_num))
+        conf_ref = str(conf_path)
+        symlink_path = None
+    else:
+        (config.OUTPUT_DIR / "root" / run_tag).mkdir(parents=True, exist_ok=True)
+        (config.SCRATCH_DIR / run_tag).mkdir(parents=True, exist_ok=True)
+        (config.DECODE_DIR / run_tag).mkdir(parents=True, exist_ok=True)
+        actual_root_abs = config.DECODE_DIR / run_tag / root_name
+        symlink_path = config.DATA_DIR / root_name
+        ensure_data_symlink(symlink_path, actual_root_abs)
+        runlist_dir = config.ANALYZER_DIR / "runmanager/runlist"
+        runlist_target_file = runlist_dir / config.SUB_DIR / f"{mode['yml_prefix']}_{run_tag}.yml"
+        conf_ref = ensure_tpchit_conf(run_num)
 
     run_info = {
         "run_num": run_num,
         "label": f"{run_tag}_tpchit:",
         "bin": mode["bin"],
-        "conf": conf_rel,
+        "conf": conf_ref,
         "data": f"rawdata/{run_tag}.dat",
         "root": str(actual_root_abs),
         "unit": mode["unit"],
     }
 
-    write_runlist(runlist_target_file, mode, [run_info])
+    if study_case is not None:
+        # A study case is always a one-run YAML and is never added to scratch batches.
+        tpl_path = config.ANALYZER_DIR / "runmanager/runlist" / mode["tpl_yml"]
+        lines = tpl_path.read_text().splitlines(keepends=True)
+        header = []
+        for line in lines:
+            if line.strip() == "RUN:":
+                break
+            header.append(line)
+        out = "".join(header) + "RUN:\n"
+        out += (
+            f"  {run_info['label']}\n"
+            f"    bin: {run_info['bin']}\n"
+            f"    conf: {run_info['conf']}\n"
+            f"    data: {run_info['data']}\n"
+            f"    root: {run_info['root']}\n"
+            f"    unit: {run_info['unit']}\n"
+        )
+        _write_group_text_new(runlist_target_file, out)
+    else:
+        write_runlist(runlist_target_file, mode, [run_info])
 
     return runlist_target_file, symlink_path, actual_root_abs, run_info
 
@@ -813,12 +944,7 @@ def setup_calibration_run(run_num: int, mode: dict, suffixes: list, ref, mom):
             / f"analyzer_run{run_num:05d}_{mode_label}_{param_suffix_head}.conf"
         )
         if not conf_target_file.exists():
-            if run_num < 2568:
-                example_base = "analyzer_e72_example1.conf"
-            elif run_num < 3642:
-                example_base = "analyzer_e72_example2.conf"
-            else:
-                example_base = "analyzer_e72_example3.conf"
+            example_base = era_conf_name(run_num)
             template = resolve_conf_template(conf_dir, example_base)
             if group_hodo_params:
                 try:
@@ -994,6 +1120,10 @@ def main():
     group.add_argument("--d5", action="store_true", help="D5Tracking (suffix Pi/K)")
     group.add_argument("--d5g4", action="store_true", help="D5BeamMan / Geant4 BeamMan profile")
     group.add_argument("--tpchit", action="store_true", help="TPCHit decode")
+    parser.add_argument(
+        "--study", metavar="CASE",
+        help="Isolate TPCHit output under root/runXXXXX/study/CASE (explicit opt-in)",
+    )
     parser.add_argument("--ref", type=int, default=None, help="Use calibrated params from this run")
     parser.add_argument("--mom", type=float, default=None, help="D5 central momentum in GeV/c")
     parser.add_argument(
@@ -1013,6 +1143,12 @@ def main():
         return
 
     mode = resolve_mode(args)
+    if args.study is not None and mode["yml_prefix"] != "tpchit":
+        print(colored("Error: --study is only valid with --tpchit", "red"))
+        sys.exit(1)
+    if args.study is not None and args.migrate:
+        print(colored("Error: --study cannot be combined with --migrate", "red"))
+        sys.exit(1)
 
     if args.mom is not None and not mode["needs_mom"]:
         print(colored("Error: --mom is only valid with --d5 or --d5g4", "red"))
@@ -1051,21 +1187,43 @@ def main():
         if not run_nums:
             return
 
+        if args.study is not None:
+            try:
+                _study_case_name(args.study)
+                collisions = [
+                    config.DECODE_DIR / f"run{run_num:05d}" / "study" / args.study
+                    for run_num in run_nums
+                    if (config.DECODE_DIR / f"run{run_num:05d}" / "study" / args.study).exists()
+                    or (config.DECODE_DIR / f"run{run_num:05d}" / "study" / args.study).is_symlink()
+                ]
+                if collisions:
+                    raise FileExistsError("study case already exists: " + ", ".join(map(str, collisions)))
+                if not config.DECODE_DIR.is_dir() or config.DECODE_DIR.is_symlink():
+                    raise FileNotFoundError(f"decode root must exist as a real directory: {config.DECODE_DIR}")
+            except (OSError, ValueError) as error:
+                print(colored(f"Error: study preflight failed: {error}", "red"))
+                sys.exit(1)
+
         all_run_infos = []
         for run_num in run_nums:
-            yml, link, root, run_info = setup_tpchit_run(run_num)
+            yml, link, root, run_info = setup_tpchit_run(run_num, study_case=args.study)
             all_run_infos.append(run_info)
-            era = tpchit_era_conf_name(run_num)
+            era = era_conf_name(run_num)
             print(colored(f"\n[SUCCESS] TPCHit setup for run {run_num:05d}", "green"))
             print(f"  - Conf: {run_info['conf']} (DIGIT/CMAP from {era})")
             print(f"  - Root: {root}")
-            print(f"  - Link: {link}")
-            print(colored(f"  - Runlist: {yml.relative_to(config.ANALYZER_DIR)}", "cyan"))
+            if link is not None:
+                print(f"  - Link: {link}")
+            runlist_display = (
+                yml.relative_to(config.ANALYZER_DIR)
+                if yml.is_relative_to(config.ANALYZER_DIR) else yml
+            )
+            print(colored(f"  - Runlist: {runlist_display}", "cyan"))
             print(colored("\n--- Runlist File Content ---", "cyan"))
             with open(yml) as f:
                 print(f.read())
 
-        if len(all_run_infos) > 1:
+        if len(all_run_infos) > 1 and args.study is None:
             runlist_dir = config.ANALYZER_DIR / "runmanager/runlist"
             batch_name = batch_runlist_name(mode["yml_prefix"], run_nums)
             batch_yml = runlist_dir / SCRATCH_RUNLIST_DIR / batch_name

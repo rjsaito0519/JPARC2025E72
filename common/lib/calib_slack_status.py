@@ -11,12 +11,23 @@ from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import calib_approval, calib_reference, config, slack_notify
+from . import calib_approval, calib_lanes, calib_recovery, calib_reference, config, slack_notify
 from .calib_state_io import locked_path
 
 POLL_SECONDS = 30.0
 LANES = ("hodo", "bcin", "bcout", "d5")
 LABELS = {"hodo": "Hodo", "bcin": "BcIn / BLC1", "bcout": "BcOut / BLC2", "d5": "D5"}
+D5_3853_WARNING_HOLD_ID = "f893e8cf0285dafa"
+D5_3853_WARNING_EXECUTION = {
+    "execution_id": "3ec8994c501d4ceb488b4ae2",
+    "generation": "0aaeb92a7d75121514c65857",
+    "lane": "d5", "run": 3853,
+}
+D5_3853_SENT_WARNING_CHANNEL = "C0CFY1S5E1Z"
+D5_3853_SENT_WARNING_THREAD_TS = "1798353884.516809"
+D5_3853_SENT_WARNING_POST_TS = "1798426533.142309"
+D5_3853_SENT_WARNING_BLOCKS_SHA = "9f96bfba010cf80b"
+D5_3853_SENT_WARNING_TEXT_SHA256 = "c36d383c8f0dac01b1ba3a6d11b6f0a5d204d17a8b687635f3778f735a4452c9"
 _stop = None
 
 
@@ -64,6 +75,29 @@ def phase_of(state):
         return "stopped", "⏸ 停止中"
     return "pending", "開始待ち" if status else "状態記録なし"
 
+
+
+
+#_____________________________________________________________________________
+def _display_phase(run, lane, state):
+    phase, label = phase_of(state)
+    if phase != "running" or not state.get("stop_requested") or lane not in LANES:
+        return phase, label
+    try:
+        authority = calib_recovery.authority(int(run), lane)
+        execution = state.get("worker_execution") or {}
+        if (not authority.get("execution_id")
+                or authority.get("execution_id") != execution.get("execution_id")
+                or authority.get("generation") != execution.get("generation")):
+            return "check", "⚠ 停止要求後・worker状態未確認"
+        heartbeat = calib_lanes.heartbeat_status(authority.get("owner"))
+    except (OSError, ValueError, TypeError):
+        heartbeat = "unconfirmed"
+    if heartbeat == "active":
+        return phase, label
+    if heartbeat == "stopped":
+        return "stopped", "⏸ 停止要求後にworker終了を確認"
+    return "check", "⚠ 停止要求後・worker状態未確認"
 
 #_____________________________________________________________________________
 def overall_phase(phases):
@@ -128,6 +162,66 @@ def _is_live_review_note(note):
         "【置き換え済み", "【選択済み】",
     )
     return not any(marker in text for marker in terminal)
+
+
+#_____________________________________________________________________________
+def _d5_position_warning_values(note):
+    if not isinstance(note, dict):
+        return None
+    text = str(note.get("text") or "")
+    patterns = (
+        r"dy_b=([+-]?\d+(?:\.\d+)?)um\s+err=([+-]?\d+(?:\.\d+)?)um;\s*"
+        r"tolerance=([+-]?\d+(?:\.\d+)?)um",
+        r"dy_b=([+-]?\d+(?:\.\d+)?)\s*µm、err=([+-]?\d+(?:\.\d+)?)\s*µm、"
+        r"許容値=([+-]?\d+(?:\.\d+)?)\s*µm",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            return match.groups()
+    return None
+
+
+#_____________________________________________________________________________
+def _d5_candidate_validation_hold(state):
+    if not isinstance(state, dict):
+        return None
+    hold = state.get("hold") or {}
+    if (state.get("status") != "held" or hold.get("source") != "exit_check"
+            or hold.get("decision") is not None or not hold.get("id")):
+        return None
+    reason = str(hold.get("reason") or "")
+    if "write_blocked:d5_translation blocked_candidate_validation" not in reason:
+        return None
+    try:
+        hold_at = (datetime.fromisoformat(str(hold["at"]).replace("Z", "+00:00"))
+                   + timedelta(seconds=30)).astimezone(timezone(timedelta(hours=9)))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return hold_at.strftime("%m/%d %H:%M JST")
+
+
+#_____________________________________________________________________________
+def _historical_d5_position_warning(note, state):
+    """Return true only when a later, distinct held check supersedes this alert."""
+    if (not isinstance(note, dict) or not isinstance(note.get("ts"), str)
+            or _d5_position_warning_values(note) is None):
+        return False
+    hold = state.get("hold") or {}
+    if (state.get("status") != "held" or hold.get("source") != "exit_check"
+            or hold.get("decision") is not None or not hold.get("id")):
+        return False
+    reason = str(hold.get("reason") or "")
+    if not reason or "d5_pos_settled" in reason or "position" in reason.lower():
+        return False
+    try:
+        warning_at = datetime.fromtimestamp(float(note["ts"]), timezone.utc)
+        hold_at = datetime.fromisoformat(str(hold.get("at") or "").replace("Z", "+00:00"))
+        if hold_at.tzinfo is None:
+            return False
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+    return warning_at < hold_at.astimezone(timezone.utc)
 
 
 #_____________________________________________________________________________
@@ -250,11 +344,45 @@ def _resolve_review_links(run, targets, channel, token):
 
 
 #_____________________________________________________________________________
+def _d5_3853_sent_warning_matches_current(run, state, note, slack_state) -> bool:
+    """Match one sent warning button to its exact live hold/execution without ROOT I/O."""
+    if int(run) != 3853 or not isinstance(state, dict) or not isinstance(note, dict):
+        return False
+    hold = state.get("hold") if isinstance(state.get("hold"), dict) else {}
+    reason = str(hold.get("reason") or "")
+    if (state.get("status") != "held" or state.get("step") != "d5_pass"
+            or state.get("index") != 1 or state.get("rc") != 3
+            or hold.get("source") != "exit_check" or hold.get("step") != "d5_pass"
+            or hold.get("index") != 1 or hold.get("lane") != "d5"
+            or hold.get("id") != D5_3853_WARNING_HOLD_ID or hold.get("decision") is not None
+            or state.get("worker_execution") != D5_3853_WARNING_EXECUTION
+            or "blocked_candidate_validation" not in reason
+            or "exec_1798424849448593767_4759f47f3018/candidate_qa.pdf" not in reason):
+        return False
+    key = f"exit_check:1:d5_pass:{D5_3853_WARNING_HOLD_ID}"
+    text = note.get("text")
+    return bool(
+        isinstance(slack_state, dict)
+        and slack_state.get("thread_ts") == D5_3853_SENT_WARNING_THREAD_TS
+        and slack_state.get("channel_id") == D5_3853_SENT_WARNING_CHANNEL
+        and (slack_state.get("failures") or {}).get(key) is note
+        and note.get("ts") == D5_3853_SENT_WARNING_POST_TS
+        and note.get("blocks_sha") == D5_3853_SENT_WARNING_BLOCKS_SHA
+        and isinstance(text, str)
+        and hashlib.sha256(text.encode("utf-8")).hexdigest() == D5_3853_SENT_WARNING_TEXT_SHA256
+    )
+
+
+#_____________________________________________________________________________
 def summary_text(run, *, include_review_targets=False):
     directory = Path(config.OUTPUT_DIR) / "calib" / f"run{run:05d}"
     parent = read_object(directory / "calib_dispatch_state.json")
-    states = {lane: read_object(directory / "lanes" / lane / "calib_dispatch_state.json") for lane in LANES}
-    states = {lane: state for lane, state in states.items() if state}
+    states = {}
+    for lane in LANES:
+        path = directory / "lanes" / lane / "calib_dispatch_state.json"
+        state = read_object(path)
+        if state:
+            states[lane] = calib_recovery.prefer_state(path, state)
     # A prepared reference is a borrowed value record, not a target calibration lane.
     for lane, reference in calib_reference.snapshot_lanes(run, directory).items():
         if lane not in states:
@@ -263,6 +391,12 @@ def summary_text(run, *, include_review_targets=False):
     for lane, status in (parent.get("lanes") or {}).items():
         if lane in LANES and lane not in states:
             states[lane] = {"status": status}
+    d5_diagnostic_present = any(
+        lane == "d5" and calib_approval.is_d5_translation_exit(
+            str((state.get("hold") or {}).get("step") or state.get("step") or ""),
+            lane, str((state.get("hold") or {}).get("reason") or ""))
+        for lane, state in states.items()
+    )
     if not states and parent:
         states = {"calib": parent}
     global_approved = (parent.get("status") == "approved" and bool(states)
@@ -271,6 +405,15 @@ def summary_text(run, *, include_review_targets=False):
                                for state in states.values())
                        and not any(state.get("d5_manual_review") and state.get("status") != "approved"
                                    for state in states.values()))
+    parent_warning = ""
+    if global_approved and parent.get("approval") and parent.get("plan"):
+        try:
+            subject = calib_approval.build_subject(run, parent)
+            if not calib_approval.approval_subject_matches(parent["approval"], subject):
+                parent_warning = "親の承認記録あり（現行版と不一致・要確認）"
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            parent_warning = "親の承認記録あり（現行版を照合できず要確認）"
+    reference_warning = False
     phases = []
     lines = []
     review_targets = {}
@@ -278,10 +421,7 @@ def summary_text(run, *, include_review_targets=False):
     failures = slack_state.get("failures") or {}
     dispatch_rows = [("", parent)] + [(name, value) for name, value in states.items() if name in LANES]
     stamps = [str(parent["updated_at"])] if global_approved and parent.get("updated_at") else []
-    latest = {}
-    for row in progress_tail(directory):
-        if row.get("event") == "substage":
-            latest[row.get("lane") or "calib"] = row
+    progress_rows = [row for row in progress_tail(directory) if row.get("event") == "substage"]
     for lane in (*LANES, "calib"):
         state = states.get(lane)
         if not state:
@@ -290,8 +430,11 @@ def summary_text(run, *, include_review_targets=False):
             phase = "reference"
             source = int(state.get("reference_run") or 0)
             label = (f"📎 参照値使用（run{source:05d}）" if source else "📎 参照値使用")
+            if state.get("status") != "approved" or state.get("process_complete") is False:
+                reference_warning = True
+                label = "⚠ " + str(state.get("label") or "参照状態を要確認")
         else:
-            phase, label = phase_of(state)
+            phase, label = _display_phase(run, lane, state)
         current_subject = None
         current_subject_sha = None
         blocked_d5_final = False
@@ -312,6 +455,8 @@ def summary_text(run, *, include_review_targets=False):
         if global_approved:
             phase, label = ("approved", "⚠ 警告付き手動採用（D5位置基準未達）"
                             ) if state.get("d5_manual_review") else ("approved", "✅ 承認済み")
+            if parent_warning and not state.get("d5_manual_review"):
+                label = "親の承認対象（現行版は要確認）"
         phases.append(phase)
         title = ("対象run自身の独立fit・承認ではありません" if phase == "reference"
                  else calib_approval.stage_title(str(state.get("step") or ""), state.get("opts")))
@@ -324,8 +469,55 @@ def summary_text(run, *, include_review_targets=False):
             except (OSError, ValueError):
                 pass
         line = f"*{LABELS.get(lane, '較正')}*：{label}" + (f"｜{title}" if title else "")
-        row = latest.get(lane)
-        if phase == "running" and row and str(row.get("at") or "") >= str(state.get("updated_at") or ""):
+        candidate_hold_at = _d5_candidate_validation_hold(state) if lane == "d5" else None
+        hold = state.get("hold") if isinstance(state.get("hold"), dict) else {}
+        d5_action_key = (f"exit_check:{hold.get('index')}:{hold.get('step')}:"
+                         f"{hold.get('id')}" if lane == "d5" and hold.get("id") else "")
+        d5_sent_warning_pending = (lane == "d5" and _d5_3853_sent_warning_matches_current(
+            run, state, failures.get(d5_action_key), slack_state))
+        d5_diagnostic = (calib_approval.d5_translation_exit_diagnostic(
+            run, str(state.get("step") or ""), lane, str(hold.get("reason") or ""))
+            if lane == "d5" and not d5_sent_warning_pending else None)
+        historical_position = (lane == "d5" and _historical_d5_position_warning(
+            failures.get("d5_pos_settled_K"), state))
+        if d5_sent_warning_pending:
+            line += " — 現行定数 s=+28.78 µmを維持。補正候補は未適用。スレッドで本人の警告付き暫定判断待ち。"
+            if historical_position:
+                warning = failures["d5_pos_settled_K"]
+                warning_at = datetime.fromtimestamp(float(warning["ts"]), timezone.utc).astimezone(
+                    timezone(timedelta(hours=9))).strftime("%m/%d %H:%M JST")
+                line += f" 過去の位置警告（{warning_at}）は履歴・操作不要です。"
+        elif d5_diagnostic:
+            line += " — " + d5_diagnostic
+            if historical_position:
+                warning = failures["d5_pos_settled_K"]
+                warning_at = datetime.fromtimestamp(float(warning["ts"]), timezone.utc).astimezone(
+                    timezone(timedelta(hours=9))).strftime("%m/%d %H:%M JST")
+                line += f" 過去の位置警告（{warning_at}）は履歴・操作不要です。"
+        elif candidate_hold_at:
+            line += f" — 補正候補が検証を通らず、位置の更新を保留（{candidate_hold_at}）。"
+            if historical_position:
+                warning = failures["d5_pos_settled_K"]
+                warning_at = datetime.fromtimestamp(float(warning["ts"]), timezone.utc).astimezone(
+                    timezone(timedelta(hours=9))).strftime("%m/%d %H:%M JST")
+                line += f"過去の位置警告（{warning_at}）は履歴・操作不要です。"
+        row = None
+        if lane in LANES:
+            execution = state.get("worker_execution") or {}
+            if execution.get("execution_id") and execution.get("generation"):
+                candidates = [item for item in progress_rows
+                              if item.get("lane") == lane
+                              and item.get("execution_id") == execution["execution_id"]
+                              and item.get("generation") == execution["generation"]]
+            else:
+                candidates = [item for item in progress_rows
+                              if (item.get("lane") or "calib") == lane]
+            row = candidates[-1] if candidates else None
+        else:
+            candidates = [item for item in progress_rows if (item.get("lane") or "calib") == "calib"]
+            row = candidates[-1] if candidates else None
+        if phase == "running" and row and (state.get("worker_execution") or {}).get("execution_id") or (
+                phase == "running" and row and str(row.get("at") or "") >= str(state.get("updated_at") or "")):
             stage = str(row.get("stage") or "")
             if stage:
                 prefix = stage.split("[", 1)[0]
@@ -352,13 +544,14 @@ def summary_text(run, *, include_review_targets=False):
                 if action_key and _action_status(run, action_key, parent, dispatch_rows) is not None:
                     action_key = None
             note = failures.get(action_key) if action_key else None
-            if _is_live_review_note(note):
+            if (_is_live_review_note(note)
+                    and not (lane == "d5" and (d5_diagnostic or d5_sent_warning_pending))):
                 review_targets[lane] = {
                     "key": action_key, "ts": note["ts"],
                     "lane_sha": _state_signature(state),
                     "parent_sha": _state_signature(parent),
                 }
-        if phase == "check":
+        if phase == "check" and not historical_position and not d5_diagnostic:
             reason = str((state.get("hold") or {}).get("reason") or "")
             explanations = {"stale_input:": "入力の再decodeが必要", "qa_delivery_failed:": "QAの生成・送信を確認",
                             "write_blocked:": "更新の保留理由を確認", "phc_round_missing:": "前ラウンドの評価が未完了",
@@ -392,19 +585,25 @@ def summary_text(run, *, include_review_targets=False):
             and any(state.get("d5_manual_review") and state.get("status") == "approved"
                     for state in states.values())):
         overall = "⚠ 警告付き手動採用を含め完了（D5位置基準未達）"
+    if reference_warning:
+        overall = overall.replace("参照値使用", "参照状況を要確認")
+    if parent_warning:
+        overall = "⚠ " + parent_warning
     heading = f"*E72 Calibration · run{run:05d}* — {overall}"
     lines.insert(0, heading)
     if any(p in ("waiting", "check", "awaiting") for p in phases):
+        d5_waiting = d5_diagnostic_present
         action_notes = [
             note for key, note in failures.items()
             if key.startswith(("awaiting_final_approval:", "step_gate:", "exit_check:", "phc_range_ask"))
+            and not (d5_waiting and key.startswith("exit_check:") and ":d5_pass:" in key)
         ]
         terminal_markers = ("【中止】", "【承認済み", "【停止・再開・置き換えにより無効】",
                             "【状態更新・再実行により無効】", "【状態を照合できず無効】", "【置き換え済み")
         if action_notes and all(any(marker in str(note.get("text") or "") for marker in terminal_markers)
                                 for note in action_notes):
             lines.append("今回の承認・確認投稿は中止済みです。再開はユーザーと相談してから行います。")
-        else:
+        elif action_notes:
             lines.append("操作は、このスレッド内の対応する最新の確認メッセージから行ってください。")
     if stamps:
         stamp = max(stamps)
@@ -552,9 +751,24 @@ def refresh_review_colors(run, *, owner_check=None):
                         or _action_status(run, key, current_parent, current_states) is not None):
                     continue
                 if note.get("ts"):
-                    ok, message = slack_notify.update_failure_message(
-                        run, key, note.get("text") or blocks[0]["text"]["text"], blocks=blocks,
+                    update_text = (
+                        blocks[0]["text"]["text"]
+                        if source == "exit_check" and lane == "d5"
+                        and calib_approval.is_d5_translation_exit(
+                            str(step), lane, str(hold.get("reason") or ""))
+                        else note.get("text") or blocks[0]["text"]["text"]
                     )
+                    ok, message = slack_notify.update_failure_message(
+                        run, key, update_text, blocks=blocks,
+                        native_blocks=(source == "exit_check" and lane == "d5"
+                                       and calib_approval.is_d5_translation_exit(
+                                           str(step), lane, str(hold.get("reason") or ""))),
+                    )
+                elif (source == "exit_check" and lane == "d5"
+                      and calib_approval.is_d5_translation_exit(
+                          str(step), lane, str(hold.get("reason") or ""))):
+                    # No new confirmation notice: the parent carries the diagnosis.
+                    continue
                 else:
                     ok, message = slack_notify.try_notify_failure(
                         run, key, blocks[0]["text"]["text"], blocks=blocks,
@@ -864,13 +1078,62 @@ def refresh_stale_action_messages(run, *, owner_check=None):
     updated = []
     errors = []
     active_failures = state.get("failures") or {}
+    d5_state = next((item for lane, item in dispatch_states if lane == "d5"), {})
+    d5_hold = d5_state.get("hold") or {}
+    d5_reason = str(d5_hold.get("reason") or "")
+    d5_diagnostic = calib_approval.d5_translation_exit_diagnostic(
+        int(run), str(d5_hold.get("step") or d5_state.get("step") or ""), "d5", d5_reason)
+    d5_current_key = (f"exit_check:{d5_hold.get('index')}:{d5_hold.get('step')}:"
+                      f"{d5_hold.get('id')}" if d5_diagnostic and d5_hold.get("id") else "")
     for key, note in active_failures.items():
         if not isinstance(note, dict) or not isinstance(key, str):
+            continue
+        if key == "d5_pos_settled_K":
+            d5 = next((item for lane, item in dispatch_states if lane == "d5"), {})
+            if _historical_d5_position_warning(note, d5):
+                if "【過去の警告・操作不要】" in str(note.get("text") or ""):
+                    continue
+                hold = d5.get("hold") or {}
+                try:
+                    warning_at = datetime.fromtimestamp(float(note["ts"]), timezone.utc).astimezone(
+                        timezone(timedelta(hours=9))).strftime("%m/%d %H:%M JST")
+                    hold_at = (datetime.fromisoformat(str(hold["at"]).replace("Z", "+00:00"))
+                               + timedelta(seconds=30)).astimezone(
+                        timezone(timedelta(hours=9))).strftime("%m/%d %H:%M JST")
+                except (TypeError, ValueError, OverflowError, OSError):
+                    continue
+                dy_b, err, tolerance = _d5_position_warning_values(note)
+                if not all(_d5_position_warning_values(note)):
+                    continue
+                text = (f"*run{int(run):05d}* 【過去の警告・操作不要】\n"
+                        f"{warning_at} の位置警告記録: dy_b={dy_b} µm、err={err} µm、"
+                        f"許容値={tolerance} µm。過去の記録です。")
+                if owner_check is not None:
+                    owner_check()
+                ok, message = slack_notify.try_update_failure_message(int(run), key, text)
+                (updated if ok else errors).append(message)
             continue
         if not key.startswith(("awaiting_final_approval:", "step_gate:", "exit_check:", "phc_range_ask")):
             continue
         if any(marker in str(note.get("text") or "") for marker in
                ("【承認済み", "【中止】", "【停止・再開・置き換えにより無効】", "【状態更新・再実行により無効】", "【状態を照合できず無効】", "【置き換え済み")):
+            continue
+        if (d5_diagnostic and key.startswith("exit_check:")
+                and ":d5_pass:" in key and key != d5_current_key):
+            text = (
+                f"*run{int(run):05d}* 【D5診断・旧操作投稿】\n"
+                "この投稿の時点で解決したことを示すものではありません。\n"
+                + d5_diagnostic
+            )
+            blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+            if note.get("text") == text and note.get("blocks_sha") == slack_notify._blocks_signature(blocks):
+                continue
+            if owner_check is not None:
+                owner_check()
+            ok, message = slack_notify.try_update_failure_message(
+                int(run), key, text, blocks=blocks, native_blocks=True,
+            )
+            (updated if ok else errors).append(message)
             continue
         terminal = _action_status(run, key, parent, dispatch_states)
         if terminal is None:

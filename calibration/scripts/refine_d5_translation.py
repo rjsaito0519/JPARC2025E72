@@ -1,13 +1,14 @@
 """Native isolated per-run opposite-x refinement, with no weak-dy updates."""
 from pathlib import Path
-import argparse, importlib.util, json, math, os, re, shutil, subprocess, sys, time
+import argparse, importlib.util, json, math, os, re, secrets, shutil, subprocess, sys, time
 import xml.etree.ElementTree as ET
 from urllib.parse import urlparse,unquote
 import yaml
 
 REPO=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(REPO),str(REPO/"calibration/scripts")]
-from common.lib import config, decode_run, dcgeo_scope, input_check, runner
+from common.lib import calib_state_io, config, decode_run, dcgeo_scope, input_check, runner
+from common.lib import d5_evidence_receipt
 from common.lib.d5_residual_translation import (
     POLICY,digest,require,parse_centers,solve_s,summarize,candidate_checks,project_opposite_x,validate_current_receipt)
 from common.lib.param import exclusive_param_lock
@@ -24,7 +25,10 @@ def read(path):return json.loads(Path(path).read_text())
 def write(path,data):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     temporary=path.with_name(path.name+".tmp")
-    temporary.write_text(json.dumps(data,indent=2,allow_nan=False)+"\n");temporary.replace(path)
+    temporary.write_text(json.dumps(data,indent=2,allow_nan=False)+"\n")
+    temporary.replace(path)
+    with Path(path).open("rb") as stream:
+        calib_state_io.set_runtime_record_mode(Path(path), stream.fileno())
 
 def token(path):
     path=Path(path);s=path.stat()
@@ -59,6 +63,9 @@ def source_context(run,particle):
     def resolve(value):
         p=Path(value).expanduser()
         return (p if p.is_absolute() else Path(config.ANALYZER_DIR)/p).resolve()
+    geometry = Path(config.PARAM_DIR)/"DCGEO"/config.SUB_DIR/f"DCGeomParam_run{run:05d}_{particle}"
+    from common.lib import d5_geometry_integrity
+    d5_geometry_integrity.validate_standard_geometry(geometry)
     fields={f[0].rstrip(":"):resolve(f[1]) for line in conf.read_text().splitlines()
             if len(f:=line.split())>=2 and not f[0].startswith("#")}
     require(Path(str(doc["WORKDIR"])).expanduser().resolve()==Path(config.ANALYZER_DIR).resolve(),"native WORKDIR differs")
@@ -81,7 +88,9 @@ def current_evidence(run,particle):
         e=read(evidence_path(run,particle));context=source_context(run,particle)
         current=context["identity"];saved=e["identity"]
         return (e["policy"]==POLICY and e["accepted"] and saved==current
-                and e["state"] in ("applied","checked_no_benefit") and validate_current_receipt(run,particle,e))
+                and e["state"] in ("applied","checked_no_benefit")
+                and d5_evidence_receipt.valid_artifacts(run,particle,e)
+                and validate_current_receipt(run,particle,e))
     except (OSError,ValueError,KeyError,TypeError):return False
 
 def frozen_parameters(context,folder):
@@ -174,11 +183,47 @@ def bind_artifacts(result,paths):
 
 def valid_artifacts(result):
     try:
-        require(bool(result["artifacts"]),"missing translation artifact evidence")
-        for path,h in result["artifacts"].items():require(digest(path)==h,"translation evidence artifact changed")
+        require(d5_evidence_receipt.valid_artifacts(
+                    int(result["run"]),result["particle"],result),
+                "translation evidence artifact changed")
         if result["state"]=="applied":require(result["validation"]["passed"] and result["position"]["passed"],"translation guards missing")
         return True
     except (KeyError,ValueError,OSError,TypeError):return False
+
+
+def generation_work_dir(run,particle,identity,events,requested=None):
+    key=json.dumps({"identity":identity,"probe_events":events},sort_keys=True).encode()
+    import hashlib
+    base=(Path(requested) if requested is not None else
+          Path(config.SCRATCH_DIR)/"d5_translation"/f"run{run:05d}"/hashlib.sha256(key).hexdigest()[:20])
+    base.mkdir(parents=True,exist_ok=True)
+    for _ in range(8):
+        generation=f"exec_{time.time_ns()}_{secrets.token_hex(6)}"
+        work=base/generation
+        try:
+            work.mkdir()
+            return work,generation
+        except FileExistsError:
+            continue
+    raise ValueError("could not allocate a unique D5 evidence generation")
+
+
+def persist_receipt(run,particle,result):
+    """Keep a per-generation immutable receipt and update only the current pointer."""
+    work=Path(result["work"]).resolve()
+    archive=work/"translation_receipt.json"
+    payload=dict(result,receipt_generation_path=str(archive))
+    encoded=(json.dumps(payload,indent=2,allow_nan=False)+"\n").encode()
+    try:
+        with archive.open("xb") as stream:
+            stream.write(encoded)
+            stream.flush();os.fsync(stream.fileno())
+    except FileExistsError:
+        require(archive.read_bytes()==encoded,"existing immutable D5 generation receipt differs")
+    final=dict(payload,receipt_generation_sha256=digest(archive))
+    write(evidence_path(run,particle),final)
+    write(work/"result.json",final)
+    return final
 
 def pending_path(run,particle):
     return evidence_path(run,particle).with_suffix(".pending.json")
@@ -207,7 +252,7 @@ def recover_apply(run,particle,context):
         write(path,pending);return None
     require(context["identity"]==pending["expected_identity"],"uncertain prior apply; require native recovery, no retry")
     result.update(state="applied",accepted=True,applied=True,identity=pending["expected_identity"])
-    write(evidence_path(run,particle),result);write(Path(result["work"])/"result.json",result)
+    result=persist_receipt(run,particle,result)
     pending["phase"]="completed";write(path,pending)
     return result
 
@@ -316,8 +361,88 @@ def position(run,particle,normal,reference,m,work,label):
     values["dy_err"]=measurement.common_dy_error_mm
     valid=measurement.valid
     score=run_d5.pos_score(values,0.010)
-    return {"passed":valid and score<=1.,"values":{k:v if math.isfinite(v) else None for k,v in values.items()},
+    return {"passed":valid and score<=1.,"fit_valid":bool(valid),"values":{k:v if math.isfinite(v) else None for k,v in values.items()},
             "score":score if math.isfinite(score) else None,"tol_mm":0.010,"txt":str(output),"pdf":str(pdf)}
+
+def retain_valid_baseline(run,particle,context,work,baseline,roots,result,raw_events,apply):
+    """Reject a valid proposal without discarding an independently verified baseline."""
+    from common.lib import d5_alignment_proof
+    try:
+        require(result["position"].get("fit_valid") is True,"candidate native position fit is invalid")
+        require(all(token(p)==value for p,value in result["candidate_input_tokens"].items()),
+                "candidate ROOT changed during validation")
+        blocked,reason=run_d5.position_write_blocked(run)
+        require(not blocked,"existing manual gate blocks baseline receipt: "+str(reason))
+        require(source_context(run,particle)["identity"]==context["identity"],"source changed before baseline retention")
+        proof=d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)
+        proof_path=d5_alignment_proof.position_evidence_path(run)
+        proof_bytes=proof_path.read_bytes()
+        require(json.loads(proof_bytes)==proof,"baseline position proof changed while reading")
+        current=d5_alignment_proof.root_paths(run,particle)
+        require(Path(current["d5"]).resolve()==Path(baseline).resolve(),"baseline ROOT differs from position proof")
+        reference=Path(current["reference"])
+        root_scope(baseline,run,raw_events);root_scope(reference,run,raw_events)
+        before={str(Path(p).resolve()):token(p) for p in (baseline,reference)}
+        measured=metrics(baseline,particle,work,"retained_baseline_full")
+        local=summarize(measured)
+        require(local["BLC1_local"]["passed"] and local["BLC2_local"]["passed"],"current baseline local DC5um check failed")
+        frozen_proof=work/"retained_baseline.position.json"
+        frozen_geometry=work/"retained_baseline.geometry"
+        trial_file(frozen_proof,proof_bytes)
+        trial_file(frozen_geometry,context["fields"]["DCGEO"].read_bytes())
+        qa=work/"retained_baseline_qa.pdf"
+        qa_tool=BIN/"d5_plane_resi_qa";qa_tool_hash=digest(qa_tool)
+        command([qa_tool,str(run),"--kaon" if particle=="K" else "--pion",
+                 "--d5",baseline,"--bcin",baseline,"--bcout",baseline,"-o",qa],work/"retained_baseline_qa.log")
+        require(qa.is_file(),"current baseline QA PDF is missing or invalid")
+        with qa.open("rb") as stream:
+            require(stream.read(5)==b"%PDF-","current baseline QA PDF is missing or invalid")
+        baseline_validation={"scope":"validated_baseline","passed":True,
+                             "checks":{"BLC1_local_5um":local["BLC1_local"]["passed"],
+                                       "BLC2_local_5um":local["BLC2_local"]["passed"],
+                                       "native_position_10um":True}}
+        retained=dict(result)
+        retained.update(state="checked_no_benefit",accepted=True,acceptance_scope="validated_baseline",
+                        candidate_accepted=False,retained_baseline=True,applied=False,improved=False,
+                        baseline_root=str(baseline),baseline_position_passed=True,
+                        baseline_position_evidence=str(frozen_proof),
+                        candidate_position=result["position"],candidate_validation=result["validation"],
+                        candidate_qa_pdf=result["qa_pdf"],validation=baseline_validation,
+                        baseline_scope={"root":str(baseline),"qa_pdf":str(qa),
+                                        "position_evidence":str(frozen_proof),"validation":baseline_validation,
+                                        "position":{"passed":True,"values":proof["values_mm"],
+                                                    "tol_mm":proof["tolerance_mm"],"evidence":str(frozen_proof)}},
+                        qa_pdf=str(qa),failed_candidate_checks=[k for k,v in result["validation"]["checks"].items() if not v],
+                        position={"passed":True,"values":proof["values_mm"],"tol_mm":proof["tolerance_mm"],
+                                  "evidence":str(frozen_proof)})
+        inputs=work/"retained_baseline_qa.inputs.json"
+        write(inputs,{"identity":context["identity"],"roots":before,"position_proof":str(frozen_proof),
+                      "qa_tool_sha256":qa_tool_hash,"accepted_scope":"validated_baseline",
+                      "candidate_accepted":False})
+        with exclusive_param_lock(context["fields"]["DCGEO"]):
+            require(source_context(run,particle)["identity"]==context["identity"],"source changed during baseline QA")
+            require(d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)==proof
+                    and proof_path.read_bytes()==proof_bytes,"baseline position proof changed during QA")
+            require(all(token(p)==value for p,value in before.items()),"baseline ROOT changed during QA")
+            require(all(token(p)==value for p,value in result["candidate_input_tokens"].items()),
+                    "candidate ROOT changed during baseline QA")
+            require(digest(qa_tool)==qa_tool_hash,"baseline QA tool changed")
+            blocked,reason=run_d5.position_write_blocked(run)
+            require(not blocked,"existing manual gate blocks baseline receipt: "+str(reason))
+            candidate=result["candidate"];candidate_reference=result["reference"];guard=result["position"]
+            bind_artifacts(retained,[work/"manifest.json",Path(baseline).resolve(),reference.resolve(),
+                frozen_proof,frozen_geometry,qa,inputs,work/"retained_baseline_full.metrics.json",
+                candidate["root"],candidate_reference["root"],candidate["geometry"],candidate_reference["geometry"],
+                candidate["conf"],candidate_reference["conf"],work/"candidate_qa.pdf",
+                work/"candidate_full.metrics.json",work/"baseline_full.metrics.json",work/"paired_report.json",
+                Path(guard["txt"]),Path(guard["pdf"]),work/"probe0.metrics.json",
+                work/"probe_minus.metrics.json",work/"probe_plus.metrics.json",*roots])
+            require(validate_current_receipt(run,particle,retained),"retained baseline receipt is not current")
+            if apply:retained=persist_receipt(run,particle,retained)
+        return retained
+    except (OSError,ValueError,KeyError,TypeError) as error:
+        result["baseline_retention_blocked"]=str(error)
+        return result
 
 def reuse_probe(plan_path,context,events,s):
     plan=read(plan_path);manifest=read(plan["input_manifest"])
@@ -343,13 +468,11 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
     if evidence_path(run,particle).exists():
         old=read(evidence_path(run,particle))
         if old.get("policy")==POLICY:
-            require(valid_artifacts(old),"previous evidence missing; translation budget cannot be reset")
+            require(d5_evidence_receipt.valid_previous_budget(run,particle,old,identity),
+                    "previous evidence missing; translation budget cannot be reset")
             budget=float(old.get("budget_s_total_um",0.))
     require(math.isfinite(budget) and abs(budget)<=5.,"invalid translation budget")
-    key=json.dumps({"identity":identity,"probe_events":events},sort_keys=True).encode()
-    import hashlib
-    work=Path(work_dir) if work_dir else Path(config.SCRATCH_DIR)/"d5_translation"/f"run{run:05d}"/hashlib.sha256(key).hexdigest()[:20]
-    work.mkdir(parents=True,exist_ok=True)
+    work,generation=generation_work_dir(run,particle,identity,events,requested=work_dir)
     m=snapshot(context,work)
     source_geometry=context["fields"]["DCGEO"];baseline=run_d5.d5_root(run,particle)
     embedded=dcgeo_scope.snapshot_text(dcgeo_scope.embedded_root_text(baseline))
@@ -366,7 +489,8 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
     root_scope(baseline,run,raw_events)
     trials=[trial(context,m,work,"probe0",0.,events),
             trial(context,m,work,"probe_minus",-5.,events),trial(context,m,work,"probe_plus",5.,events)]
-    result={"policy":POLICY,"identity":identity,"work":str(work),"state":"prepared","accepted":False,
+    result={"policy":POLICY,"identity":identity,"work":str(work),"generation":generation,
+            "state":"prepared","accepted":False,
             "applied":False,"improved":False,"run":run,"particle":particle,"probe_events":events,
             "weak_dy_suppressed":True,"budget_s_total_um":budget,"native_roots_unchanged_until_candidate_passes":True}
     write(work/"result.json",result)
@@ -384,16 +508,25 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
             "baseline local DC5um check failed")
     if not response["predicted_benefit"]:
         from common.lib import d5_alignment_proof
+        baseline_proof_bytes=None
         try:
-            d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)
+            baseline_proof=d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)
+            baseline_proof_path=d5_alignment_proof.position_evidence_path(run)
+            baseline_proof_bytes=baseline_proof_path.read_bytes()
+            require(json.loads(baseline_proof_bytes)==baseline_proof,"baseline position proof changed while freezing")
+            baseline_proof_frozen=work/"baseline_position_check.json"
+            trial_file(baseline_proof_frozen,baseline_proof_bytes)
             baseline_position_passed=True
-        except ValueError:baseline_position_passed=False
+        except (OSError,ValueError,TypeError,KeyError):baseline_position_passed=False
         result["baseline_position_passed"]=baseline_position_passed
         result["evaluated"]=True
         require(source_context(run,particle)["identity"]==identity,"source changed before neutral outcome")
         result.update(state="checked_no_benefit",accepted=True,identity=identity)
+        if baseline_position_passed:
+            result["baseline_position_evidence"]=str(baseline_proof_frozen)
         bind_artifacts(result,[work/"manifest.json",Path(baseline).resolve(),work/"baseline_full.metrics.json",
-                              work/"probe0.metrics.json",work/"probe_minus.metrics.json",work/"probe_plus.metrics.json",*roots])
+                              work/"probe0.metrics.json",work/"probe_minus.metrics.json",work/"probe_plus.metrics.json",
+                              *([baseline_proof_frozen] if baseline_position_passed else []),*roots])
         write(work/"result.json",result)
         if not baseline_position_passed:
             result.update(state="checked_no_benefit_position_pending",accepted=False)
@@ -402,13 +535,17 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
         if apply:
             blocked,reason=run_d5.position_write_blocked(run)
             require(not blocked,"existing manual gate blocks receipt: "+str(reason))
-            write(evidence_path(run,particle),result)
+            require(baseline_proof_path.read_bytes()==baseline_proof_bytes
+                    and d5_alignment_proof.load_position_evidence(run,particle,tolerance_mm=0.010)==baseline_proof,
+                    "baseline position proof changed before receipt")
+            result=persist_receipt(run,particle,result)
         return result
     s=response["q_um"][2]
     candidate=trial(context,m,work,"candidate",s)
     reference=trial(context,m,work,"candidate_ref",s,reference=True)
     decode(context,m,work,"candidate",[candidate,reference],local)
     root_scope(reference["root"],run,raw_events)
+    candidate_tokens={str(Path(p).resolve()):token(p) for p in (candidate["root"],reference["root"])}
     actual=metrics(candidate["root"],particle,work,"candidate_full")
     guard=position(run,particle,candidate["root"],reference["root"],m,work,"candidate")
     report=candidate_checks(base,actual,guard["passed"])
@@ -420,7 +557,9 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
              "-o",work/"candidate_qa.pdf"],work/"candidate_qa.log")
     result["qa_pdf"]=str(work/"candidate_qa.pdf")
     if not report["passed"]:
-        result.update(state="blocked_candidate_validation")
+        result.update(state="blocked_candidate_validation",candidate_accepted=False,
+                      candidate_input_tokens=candidate_tokens)
+        result=retain_valid_baseline(run,particle,context,work,baseline,roots,result,raw_events,apply)
         write(work/"result.json",result);return result
     result.update(state="validated_no_adoption",improved=True,budget_s_total_um=budget+s)
     bind_artifacts(result,[work/"manifest.json",Path(baseline).resolve(),candidate["root"],reference["root"],
@@ -456,7 +595,7 @@ def execute(run,particle,*,work_dir=None,events=100000,local=False,apply=False,p
                 expected_identity["parameters"]["DCGEO"]=digest(source_geometry)
                 require(accepted_identity==expected_identity,"non-geometry input changed during apply")
                 result.update(state="applied",accepted=True,applied=True,identity=accepted_identity)
-                write(evidence_path(run,particle),result)
+                result=persist_receipt(run,particle,result)
             except BaseException:
                 temporary.write_bytes(original);temporary.replace(source_geometry)
                 if digest(source_geometry)==before:

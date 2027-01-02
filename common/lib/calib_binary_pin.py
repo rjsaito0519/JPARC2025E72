@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import calib_recovery, config
+from . import calib_recovery, calib_state_io, config
 
 _SCHEMA = 1
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -74,7 +74,7 @@ def _paths(identity: dict[str, Any], requested: str, source: Path):
 
 @contextmanager
 def _exclusive_lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    calib_state_io.ensure_runtime_directory(path.parent)
     with path.open("a+b") as stream:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
         try:
@@ -264,7 +264,7 @@ def _copy_stable(source: Path, temporary: Path) -> tuple[str, int, int]:
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    calib_state_io.ensure_runtime_directory(path.parent)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -326,7 +326,7 @@ def pin_executable(requested_bin: str | os.PathLike[str]) -> str:
             calib_recovery.assert_current()
 
             blob = root / "cache" / sha[:2] / sha / f"{pinned_mode:04o}" / source.name
-            blob.parent.mkdir(parents=True, exist_ok=True)
+            calib_state_io.ensure_runtime_directory(blob.parent)
             with _exclusive_lock(blob.with_name(blob.name + ".lock")):
                 if blob.exists():
                     _verify_blob(blob, sha, pinned_mode)

@@ -7,7 +7,7 @@
 # - dc_chamber runs t0→drift→resi→reso for one chamber (BcOut by default).
 # - D5 needs BcIn chamber done as well; uncomment the bcin dc_chamber line, or
 #   finish BcIn separately before enabling d5_align
-#   (see analyzer docs/d5_beam/D5_CALIBRATION_FLOW.md).
+#   (see analyzer docs/beam/report/d5_calibration/d5_calibration.pdf).
 # - dc_resi alone remains available if only residual iteration is needed.
 
 run: 3774

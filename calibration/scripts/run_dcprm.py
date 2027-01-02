@@ -119,6 +119,16 @@ def after_qa_slack(run, mode, args, rc, session=None):
 @serialized
 def fit_and_update(run, suffix, args, exe_name, ptype, mode):
     """One chamber: run exe_name on its decode, then update_param.py ptype for that chamber."""
+    if mode == "resi" and args.bcin:
+        from common.lib import calib_anomaly, d5_geometry_integrity
+        geometry = (Path(config.PARAM_DIR) / "DCGEO" / config.SUB_DIR
+                    / f"DCGeomParam_run{int(run):05d}_{suffix}")
+        try:
+            d5_geometry_integrity.validate_standard_geometry(geometry)
+        except (OSError, ValueError) as error:
+            reason = f"write_blocked:d5_standard_geometry: {error}"
+            calib_anomaly.remember_check_reason(run, reason)
+            runner.fail(reason)
     (exe,) = runner.require_bins(exe_name)
     root = runner.input_root(run, chamber(args), suffix, args.force)
     try:

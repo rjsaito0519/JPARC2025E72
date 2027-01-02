@@ -10,8 +10,17 @@ from common.lib import calib_approval as approval, d5_alignment_proof as proof
 
 
 class FinalProofTests(unittest.TestCase):
-    TEXT = ("1 BLC1a-U1 0 0 0 0 0 0 0 .2 0 8 .01\n"
-            "1001 BLC2a-U1 0 0 0 0 0 0 0 .2 0 5 .02\n")
+    TEXT = (proof.config.PARAM_DIR / "DCGEO/example/DCGeomParam_e72_example").read_text()
+
+    def change_row(self, text, row_id, column, value):
+        output=[]
+        for line in text.splitlines():
+            fields=line.split("#",1)[0].split()
+            if len(fields)==13 and fields[0]==str(row_id):
+                fields[column]=str(value)
+                line="\t".join(fields)
+            output.append(line)
+        return "\n".join(output)+"\n"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -25,6 +34,7 @@ class FinalProofTests(unittest.TestCase):
         for path in self.roots.values():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("decoded input")
+        self.TEXT = (proof.config.ANALYZER_DIR / "param/DCGEO/example/DCGeomParam_e72_example").read_text()
         self.geometry = proof.config.PARAM_DIR / "DCGEO" / proof.config.SUB_DIR / "DCGeomParam_run00001_K"
         self.geometry.parent.mkdir(parents=True)
         self.geometry.write_text(self.TEXT)
@@ -198,7 +208,7 @@ class FinalProofTests(unittest.TestCase):
         self.assertBlocked()
 
     def test_changed_geometry_invalidates_proof(self):
-        self.geometry.write_text(self.TEXT.replace("8 .01", "8 .02"))
+        self.geometry.write_text(self.change_row(self.TEXT, 1, 12, "0.02"))
         self.assertBlocked()
 
     def test_stale_bcout_nongeometry_inputs_block_final_approval(self):
@@ -322,7 +332,7 @@ class FinalProofTests(unittest.TestCase):
         self.assertBlocked()
 
     def test_changed_geometry_invalidates_saved_position_check(self):
-        self.geometry.write_text(self.TEXT.replace("8 .01", "8 .02"))
+        self.geometry.write_text(self.change_row(self.TEXT, 1, 12, "0.02"))
         with self.assertRaises(ValueError):
             proof.load_position_evidence(1, "K")
 

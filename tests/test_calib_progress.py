@@ -1,8 +1,10 @@
 """progress.jsonl substages and awaiting summary."""
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -37,6 +39,22 @@ class CalibProgressTests(unittest.TestCase):
         self.assertEqual(latest["stage"], "hdphc[1]")
         self.assertEqual(latest["rc"], 3)
         self.assertEqual(latest["step"], "hodo")
+
+    def test_append_progress_supports_legacy_state_io_already_imported(self):
+        path = self.out / "calib" / "run01234" / "progress.jsonl"
+        with patch.object(self.progress, "progress_path", return_value=path), \
+             patch.object(self.progress.calib_lanes, "active_lane", return_value="bcout"), \
+             patch.object(self.progress.calib_recovery, "context", return_value={}), \
+             patch.object(self.progress.calib_state_io, "ensure_runtime_directory", None), \
+             patch.object(self.progress.calib_state_io, "set_runtime_record_mode", None):
+            self.progress.append_progress(1234, "substage", step="dc_reso", rc=2,
+                                          status="running", stage="reso[pass=1]")
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["lane"], "bcout")
+        self.assertEqual(rows[0]["event"], "substage")
+        self.assertEqual(rows[0]["rc"], 2)
+        self.assertEqual(rows[0]["stage"], "reso[pass=1]")
 
     def test_awaiting_stage_summary(self):
         self.progress.note_substage(

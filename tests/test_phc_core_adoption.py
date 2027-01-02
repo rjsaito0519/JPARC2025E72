@@ -75,7 +75,7 @@ class CoreAdoptionTests(unittest.TestCase):
         parameter=rounds.hdphc_param_path(1,"Pi");parameter.parent.mkdir(parents=True)
         parameter.write_text("existing")
         rounds.snapshot_round(1,1,"Pi",initial)
-        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3)
+        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3,group=None)
         with patch.object(iterator,"stage_prepare_and_decode"), \
              patch.object(monitor,"initial_candidate") as new_series, \
              patch.object(monitor,"score_btof",return_value=initial) as scorer, \
@@ -188,7 +188,7 @@ class CoreAdoptionTests(unittest.TestCase):
         iterator=adaptive.iterator
         parameter=rounds.hdphc_param_path(1,"Pi");parameter.parent.mkdir(parents=True)
         parameter.write_text("initial")
-        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3)
+        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3,group=None)
         initial=score()
         with patch.object(iterator,"stage_prepare_and_decode"), \
              patch.object(monitor,"initial_candidate",return_value=initial), \
@@ -208,7 +208,7 @@ class CoreAdoptionTests(unittest.TestCase):
         initial=score();parameter.write_text("original");rounds.snapshot_round(1,0,"Pi",initial)
         parameter.write_text("partly-updated")
         seen=[]
-        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3,only="hdphc")
+        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3,only="hdphc",group=None)
         def fit(*args):
             seen.append(parameter.read_text());parameter.write_text("successful-retry")
             from common.lib import phc_shared,qa_session
@@ -239,7 +239,7 @@ class CoreAdoptionTests(unittest.TestCase):
         parameter.write_text("first-update");rounds.snapshot_round(1,1,"Pi",update(initial,sigma=.28))
         changed=copy.deepcopy(initial)
         changed["scoring_context"]["fixed_parameters"]["HDPRM"]="changed"
-        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3)
+        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3,group=None)
         with patch.object(iterator,"stage_prepare_and_decode"), \
              patch.object(monitor,"initial_candidate",return_value=changed), \
              patch.object(iterator,"run_hodo_ok") as fit:
@@ -263,7 +263,7 @@ class CoreAdoptionTests(unittest.TestCase):
         initial["per_det"]["BHT"].update(width=.3,n_entries=8000.,n_seg=1)
         parameter.write_text("initial");rounds.snapshot_round(1,0,"Pi",initial)
         parameter.write_text("partial-update")
-        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,adopt="0")
+        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,adopt="0",group=None)
         with patch.object(iterator,"stage_prepare_and_decode"), \
              patch.object(monitor,"score_btof",return_value=initial), \
              patch.object(iterator,"run_hodo_ok") as qa:
@@ -327,7 +327,7 @@ class CoreAdoptionTests(unittest.TestCase):
     def test_missing_initial_input_audit_stops_before_fit(self):
         iterator=adaptive.iterator
         initial=score();initial["scoring_context"]["fixed_parameters"]["USER"]=None
-        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3)
+        args=SimpleNamespace(run=1,kaon=False,ftof=False,force=False,local=True,hdphc_iter=4,hdphc_patience=3,group=None)
         with patch.object(iterator,"stage_prepare_and_decode"), \
              patch.object(monitor,"initial_candidate",return_value=initial), \
              patch.object(iterator,"run_hodo_ok") as fit:

@@ -1,5 +1,7 @@
 """Sealed QA resend routing and two-stage review actions."""
+import grp
 import json
+import os
 import sys
 import tempfile
 import time
@@ -9,7 +11,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from common.lib import calib_approval, config, qa_delivery, qa_session
+from common.lib import calib_approval, config, qa_delivery, qa_session, sealed_qa_archive
 from common.lib.calib_state_io import write_json
 
 
@@ -26,7 +28,7 @@ class QADeliveryTests(unittest.TestCase):
         self.sealed_dir = qa_session.manifest_dir(self.run) / self.exec_id
         self.sealed_dir.mkdir(parents=True)
         self.pdf = self.sealed_dir / "run02977_BLC2_DRIFT_K.pdf"
-        self.pdf.write_bytes(b"%PDF sealed drift QA")
+        self.pdf.write_bytes(b"%PDF-1.4 sealed drift QA")
         self.manifest = {
             "run": self.run,
             "exec_id": self.exec_id,
@@ -54,6 +56,118 @@ class QADeliveryTests(unittest.TestCase):
         self.assertFalse(qa_delivery.manifest_for_resend(
             self.run, self.exec_id, step="dc_drift",
         )[0])
+
+    def test_archived_dc_resend_requires_the_exact_archive_slot_and_hash(self):
+        archive = self.output / "archive"
+        target = archive / "sealed_qa" / self.sealed_dir.relative_to(self.output / "calib") / self.pdf.name
+        target.parent.mkdir(parents=True)
+        archive.chmod(0o750)
+        self.pdf.rename(target)
+        target.chmod(0o640)
+        settings = self.output / ".private" / "sealed-qa-archive.json"
+        write_json(settings, {"directory": str(archive), "group": grp.getgrgid(os.getgid()).gr_name})
+        self.pdf.symlink_to(target.resolve())
+        with mock.patch.object(Path, "home", return_value=self.output):
+            ok, message, _, paths = qa_delivery.manifest_for_resend(self.run, self.exec_id)
+            self.assertTrue(ok, message)
+            self.assertEqual(paths, [self.pdf])
+            self.assertTrue(qa_session.resolve_sealed_outputs(self.manifest, run=self.run)[0])
+
+            changed = dict(self.manifest, meta={**self.manifest["meta"], "family": "d5"})
+            manifest_path = qa_session.manifest_dir(self.run) / f"{self.exec_id}.json"
+            write_json(manifest_path, changed)
+            self.assertFalse(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+            write_json(manifest_path, self.manifest)
+
+            wrong_slot = target.parent.parent / target.name
+            wrong_slot.write_bytes(target.read_bytes())
+            wrong_slot.chmod(0o640)
+            self.pdf.unlink()
+            self.pdf.symlink_to(wrong_slot)
+            self.assertFalse(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+
+            self.pdf.unlink()
+            intermediary = self.sealed_dir / "intermediary"
+            intermediary.symlink_to(target.resolve())
+            self.pdf.symlink_to(intermediary)
+            self.assertFalse(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+
+    def test_mirrored_qa_layout_accepts_old_and_new_exact_paths_during_switch(self):
+        old_root = self.output / "old"
+        new_root = self.output / "new"
+        slot = self.sealed_dir.relative_to(self.output / "calib") / self.pdf.name
+        old = old_root / "sealed_qa" / slot
+        new = new_root / slot
+        for root, target in ((old_root, old), (new_root, new)):
+            target.parent.mkdir(parents=True)
+            root.chmod(0o750)
+        self.pdf.rename(old)
+        old.chmod(0o640)
+        os.link(old, new)
+        config_path = self.output / ".private" / "sealed-qa-archive.json"
+        settings = {"directory": str(new_root), "layout": "calib",
+                    "group": grp.getgrgid(os.getgid()).gr_name, "legacy_directory": str(old_root)}
+        write_json(config_path, settings)
+        with mock.patch.object(Path, "home", return_value=self.output):
+            for target in (old, new):
+                self.pdf.unlink(missing_ok=True)
+                self.pdf.symlink_to(target.resolve())
+                self.assertTrue(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+            settings.pop("legacy_directory")
+            write_json(config_path, settings)
+            self.assertTrue(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+            self.pdf.unlink()
+            self.pdf.symlink_to(old.resolve())
+            self.assertFalse(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+
+    def test_only_configured_chamber_approval_archives_its_pinned_pdf(self):
+        archive = self.output / "archive"
+        archive.mkdir()
+        archive.chmod(0o750)
+        settings = self.output / ".private" / "sealed-qa-archive.json"
+        config = {"directory": str(archive), "group": grp.getgrgid(os.getgid()).gr_name}
+        write_json(settings, config)
+        subject = {"qa_manifests": [{
+            "exec_id": self.exec_id, "required": True, "checks_ok": True,
+            "family": "dc", "mode": "drift", "chamber": "bcout",
+            "sealed": self.manifest["outputs"],
+        }]}
+        apply = sealed_qa_archive.archive_approved_dc_pdfs
+        with mock.patch.object(Path, "home", return_value=self.output):
+            self.assertEqual(apply(self.run, "bcout", subject), 0)
+            self.assertFalse(self.pdf.is_symlink())
+            write_json(settings, {**config, "archive_on_approval": ["bcout"]})
+            self.assertEqual(apply(self.run, "bcin", subject), 0)
+            self.assertFalse(self.pdf.is_symlink())
+            self.assertEqual(apply(self.run, "bcout", subject), 1)
+            self.assertTrue(self.pdf.is_symlink())
+            self.assertEqual(apply(self.run, "bcout", subject), 0)
+            self.assertTrue(qa_delivery.manifest_for_resend(self.run, self.exec_id)[0])
+
+    def test_resealing_does_not_overwrite_an_existing_manifest_pdf(self):
+        incoming = self.output / self.pdf.name
+        original = self.pdf.read_bytes()
+        incoming.write_bytes(original)
+        self.assertEqual(qa_session.seal_outputs(self.manifest, [incoming]), [self.pdf])
+        incoming.write_bytes(b"changed QA after the manifest was written")
+        with self.assertRaisesRegex(ValueError, "already sealed"):
+            qa_session.seal_outputs(self.manifest, [incoming])
+        self.assertEqual(self.pdf.read_bytes(), original)
+
+    def test_resealing_does_not_overwrite_archived_pdf(self):
+        target = self.output / self.pdf.name
+        self.pdf.rename(target)
+        self.pdf.symlink_to(target)
+        incoming = self.output / "fresh" / self.pdf.name
+        incoming.parent.mkdir()
+        original = target.read_bytes()
+        incoming.write_bytes(original)
+        self.assertEqual(qa_session.seal_outputs(self.manifest, [incoming]), [self.pdf])
+        incoming.write_bytes(b"different QA")
+        with self.assertRaisesRegex(ValueError, "already sealed"):
+            qa_session.seal_outputs(self.manifest, [incoming])
+        self.assertEqual(target.read_bytes(), original)
+        self.assertTrue(self.pdf.is_symlink())
 
     def test_resend_posts_only_the_sealed_drift_pdf(self):
         ok, message, manifest, paths = qa_delivery.manifest_for_resend(

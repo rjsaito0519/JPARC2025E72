@@ -35,12 +35,15 @@ class D5WriteReviewScopeTests(unittest.TestCase):
         self.lane_path.parent.mkdir(parents=True)
         self.lane_path.write_text(json.dumps({"status": "running"}))
         self.geo = self.root / "DCGeomParam_run00001_K"
-        self.geo.write_text("fixture geometry\n")
+        template = config.PARAM_DIR / "DCGEO/example/DCGeomParam_e72_example"
+        self.geo.write_bytes(template.read_bytes())
         mock.patch.object(run_d5, "dcgeo_path", return_value=self.geo).start()
+        mock.patch.object(run_d5, "require_standard_d5_geometry", return_value=None).start()
+        mock.patch.object(run_d5.qa_session, "input_token", return_value="fixture-token").start()
         self.backup = mock.patch.object(run_d5.runner, "backup_file").start()
         self.command = mock.patch.object(run_d5.runner, "sh", return_value=(0, "fixture applied")).start()
         self.reason = mock.patch.object(run_d5.calib_anomaly, "remember_check_reason").start()
-        self.row = {"s": .01, "dy_a": -.02, "dy_b": -.03}
+        self.row = {"s": .01, "dy_a": -.02, "dy_b": -.03, "dy_err": .001, "dy_err_a": .001, "dy_err_b": .001}
 
     def flag(self, mode="hdphc", det="BHT", family="hodo"):
         channel_flags.append_flag(1, family=family, mode=mode, det=det,

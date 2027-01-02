@@ -9,7 +9,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from common.lib import calib_slack_status as status, config, slack_notify
+from common.lib import calib_progress, calib_slack_status as status, config, slack_notify
 from common.lib.calib_state_io import locked_path, write_json
 
 class ParentStatusTests(unittest.TestCase):
@@ -402,6 +402,25 @@ class ParentStatusTests(unittest.TestCase):
         self.assertEqual(errors, [])
         notify.assert_not_called()
 
+    def test_pending_reference_does_not_claim_use(self):
+        ref = {"raw_status": "reference", "status": "pending", "reference_run": 2702,
+               "label": "参照元の承認・設定待ち（run02702）"}
+        with mock.patch.object(status.calib_reference, "snapshot_lanes", return_value={"d5": ref}):
+            text = status.summary_text(2977)
+        self.assertNotIn("参照値使用", text)
+        self.assertIn("参照元の承認・設定待ち", text)
+
+    def test_changed_parent_approval_has_no_green_header_or_actions(self):
+        self.lane("d5", status="awaiting_final_approval", step="d5_pass")
+        write_json(self.directory/"calib_dispatch_state.json", {
+            "status": "approved", "plan": {"steps": []}, "approval": {"subject_sha": "old"}})
+        with mock.patch.object(status.calib_approval, "build_subject", return_value={}), \
+             mock.patch.object(status.calib_approval, "approval_subject_matches", return_value=False):
+            text, links = status.summary_text(2977, include_review_targets=True)
+        self.assertIn("現行版と不一致", text)
+        self.assertNotIn("✅ 承認済み", text)
+        self.assertFalse(links)
+
     def test_reference_lanes_are_not_shown_as_independently_approved(self):
         references = {
             lane: {"status": "approved", "raw_status": "reference",
@@ -515,6 +534,140 @@ class ParentStatusTests(unittest.TestCase):
              mock.patch.object(status.calib_approval, "is_process_complete", return_value=True):
             _text, stale_targets = status.summary_text(2977, include_review_targets=True)
         self.assertEqual(stale_targets, {})
+
+    def test_stop_requested_lane_with_stale_worker_is_not_displayed_as_running(self):
+        state = self.lane("bcout", status="running", stop_requested=True,
+                          worker_execution={"execution_id": "e1", "generation": "g1"})
+        with mock.patch.object(status.calib_recovery, "authority", return_value={
+                "execution_id": "e1", "generation": "g1", "phase": "active", "owner": {}}), \
+             mock.patch.object(status.calib_lanes, "heartbeat_status", return_value="stale"):
+            phase, label = status._display_phase(2977, "bcout", state)
+        self.assertEqual(phase, "check")
+        self.assertIn("worker状態未確認", label)
+        with mock.patch.object(status.calib_recovery, "authority", return_value={
+                "execution_id": "e1", "generation": "g1", "phase": "active", "owner": {}}), \
+             mock.patch.object(status.calib_lanes, "heartbeat_status", return_value="active"):
+            phase, label = status._display_phase(2977, "bcout", state)
+        self.assertEqual(phase, "running")
+        self.assertIn("停止要求中", label)
+
+    def test_progress_from_old_execution_is_ignored_for_fenced_lane(self):
+        self.lane("d5", status="running", updated_at="2026-12-28T00:00:00Z",
+                  worker_execution={"execution_id": "current", "generation": "g2"})
+        (self.directory / "progress.jsonl").write_text(
+            '{"event":"substage","lane":"d5","stage":"ref[pass=9]",'
+            '"at":"2026-12-28T00:30:00Z","execution_id":"old","generation":"g1"}\n'
+            '{"event":"substage","lane":"d5","stage":"pos[pass=2]",'
+            '"at":"2026-12-27T23:59:00Z","execution_id":"current","generation":"g2"}\n',
+            encoding="utf-8")
+        text = status.summary_text(2977)
+        self.assertIn("位置補正・反復2", text)
+        self.assertNotIn("反復9", text)
+
+    def test_progress_writer_stamps_only_matching_execution_context(self):
+        with mock.patch.object(calib_progress.calib_lanes, "active_lane", return_value="d5"), \
+             mock.patch.object(calib_progress.calib_recovery, "context", return_value={
+                 "run": 2977, "lane": "d5", "execution_id": "e1", "generation": "g1"}):
+            calib_progress.append_progress(2977, "substage", stage="pos[pass=2]")
+        row = json.loads((self.directory / "progress.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["execution_id"], "e1")
+        self.assertEqual(row["generation"], "g1")
+        with mock.patch.object(calib_progress.calib_lanes, "active_lane", return_value="d5"), \
+             mock.patch.object(calib_progress.calib_recovery, "context", return_value={
+                 "run": 2978, "lane": "d5", "execution_id": "other", "generation": "g2"}):
+            calib_progress.append_progress(2977, "substage", stage="pos[pass=3]")
+        row = json.loads((self.directory / "progress.jsonl").read_text().splitlines()[-1])
+        self.assertNotIn("execution_id", row)
+
+    def test_old_d5_position_warning_is_history_only_after_distinct_current_hold(self):
+        warning_ts = "1798353894.717719"  # 2026-12-27 15:44 JST
+        hold = {"id": "current-exit", "source": "exit_check", "step": "d5_pass",
+                "index": 1, "decision": None, "lane": "d5",
+                "at": "2026-12-27T19:20:54Z",
+                "reason": "write_blocked:d5_translation blocked_candidate_validation"}
+        self.lane("d5", status="held", step="d5_pass", index=1, rc=3, hold=hold)
+        key = "exit_check:1:d5_pass:current-exit"
+        self.thread(failures={
+            "d5_pos_settled_K": {"text": "[CHECK] d5_pos_uncertain_outside_tolerance: "
+                "dy_b=+12.2um err=11.3um; tolerance=10um; no position update", "ts": warning_ts},
+            key: {"text": "current exit check", "ts": "1798399274.854089"},
+        })
+        text, targets = status.summary_text(2977, include_review_targets=True)
+        self.assertIn("補正候補の検証が通らず、位置の更新を保留しています。", text)
+        self.assertIn("過去の位置警告（12/27 15:44 JST）は履歴・操作不要", text)
+        self.assertNotIn("write_blocked", text)
+        self.assertNotIn("rc=3", text)
+        self.assertNotIn("candidate_qa.pdf", text)
+        self.assertNotIn("d5", targets)
+        self.assertNotIn("確認メッセージから", text)
+        self.assertIn("履歴・操作不要", text)
+        with mock.patch.object(slack_notify, "try_update_failure_message",
+                               return_value=(True, "updated failure d5_pos_settled_K")) as update:
+            ok, _ = status.refresh_stale_action_messages(2977)
+        self.assertTrue(ok)
+        update.assert_called_once()
+        self.assertEqual(update.call_args.args[1], "d5_pos_settled_K")
+        self.assertIn("過去の警告・操作不要", update.call_args.args[2])
+        self.assertIn("dy_b=+12.2 µm", update.call_args.args[2])
+        self.assertIn("err=11.3 µm", update.call_args.args[2])
+        self.assertIn("許容値=10 µm", update.call_args.args[2])
+        self.assertNotIn("write_blocked", update.call_args.args[2])
+        self.assertNotIn("candidate_qa.pdf", update.call_args.args[2])
+        self.assertNotIn("確認・操作", update.call_args.args[2])
+        self.assertNotIn("blocks", update.call_args.kwargs)
+
+    def test_historical_warning_is_idempotent_across_two_refresh_cycles(self):
+        warning_ts = "1798353894.717719"
+        hold = {"id": "current-exit", "source": "exit_check", "step": "d5_pass",
+                "index": 1, "decision": None, "lane": "d5",
+                "at": "2026-12-27T19:20:54Z",
+                "reason": "write_blocked:d5_translation blocked_candidate_validation"}
+        self.lane("d5", status="held", step="d5_pass", index=1, rc=3, hold=hold)
+        original = ("[CHECK] d5_pos_uncertain_outside_tolerance: "
+                    "dy_b=+12.2um err=11.3um; tolerance=10um; no position update")
+        self.thread(failures={"d5_pos_settled_K": {"text": original, "ts": warning_ts}})
+        first = status.summary_text(2977)
+        self.assertIn("補正候補の検証が通らず、位置の更新を保留しています。", first)
+        self.assertIn("過去の位置警告（12/27 15:44 JST）は履歴・操作不要", first)
+
+        def persist_history(_run, key, text):
+            saved = slack_notify.load_state(2977)
+            saved["failures"][key]["text"] = text
+            write_json(slack_notify.state_path(2977), saved)
+            return True, f"updated failure {key}"
+
+        with mock.patch.object(slack_notify, "try_update_failure_message", side_effect=persist_history) as update:
+            ok, _ = status.refresh_stale_action_messages(2977)
+            self.assertTrue(ok)
+            second = status.summary_text(2977)
+            ok, _ = status.refresh_stale_action_messages(2977)
+            self.assertTrue(ok)
+            third = status.summary_text(2977)
+        self.assertEqual(update.call_count, 1)
+        self.assertEqual(first, second)
+        self.assertEqual(second, third)
+        self.assertIn("dy_b=+12.2 µm", slack_notify.load_state(2977)["failures"]["d5_pos_settled_K"]["text"])
+
+    def test_current_candidate_hold_is_shown_without_old_warning(self):
+        hold = {"id": "current-exit", "source": "exit_check", "step": "d5_pass",
+                "index": 1, "decision": None, "lane": "d5",
+                "at": "2026-12-27T19:20:54Z",
+                "reason": "write_blocked:d5_translation blocked_candidate_validation"}
+        self.lane("d5", status="held", step="d5_pass", index=1, rc=3, hold=hold)
+        text = status.summary_text(2977)
+        self.assertIn("補正候補の検証が通らず、位置の更新を保留しています。", text)
+        self.assertNotIn("過去の位置警告", text)
+
+    def test_uncertain_or_current_d5_position_warning_is_preserved(self):
+        note = {"text": "dy_b=+12.2um err=11.3um; tolerance=10um", "ts": "1798353894.717719"}
+        unknown = {"status": "held", "hold": {"source": "exit_check", "decision": None,
+                   "reason": "write_blocked:unknown", "at": "bad-time", "id": "x"}}
+        current = {"status": "running", "updated_at": "2026-12-28T00:00:00Z"}
+        same_reason = {"status": "held", "hold": {"source": "exit_check", "decision": None,
+                       "reason": "d5_pos_settled_K", "at": "2026-12-27T20:00:00Z", "id": "x"}}
+        self.assertFalse(status._historical_d5_position_warning(note, unknown))
+        self.assertFalse(status._historical_d5_position_warning(note, current))
+        self.assertFalse(status._historical_d5_position_warning(note, same_reason))
 
     def test_stale_or_nonwaiting_lane_has_no_direct_review_link(self):
         hold = {"id": "new-hold", "source": "step_gate", "step": "dc_drift",

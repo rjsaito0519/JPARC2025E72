@@ -26,7 +26,7 @@ import numpy as np
 from termcolor import colored
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from common.lib import calib_anomaly, calib_auto, config, runner  # noqa: E402
+from common.lib import calib_anomaly, calib_auto, config, d5_geometry_integrity, runner  # noqa: E402
 from common.lib.param import ParamFile, exclusive_param_lock  # noqa: E402
 import calib_convergence as conv  # noqa: E402
 import phc_conf  # noqa: E402
@@ -618,12 +618,43 @@ def report_residual(corr, sigma, state, threshold_mm, minimum_write_pass=None):
     print(colored(f"  - Status: {status[0]}\n", status[1], attrs=["bold"]))
 
 
+def residual_update_expected_ids(blc):
+    if blc == "BLC1":
+        first = 1
+    elif blc == "BLC2":
+        first = 1001
+    else:
+        raise ValueError(f"unsupported residual chamber {blc}")
+    return {str(row_id) for row_id in range(first, first + 16)}
+
+
+def validate_residual_update_scope(fit, current, blc):
+    """Require exactly the 16 native rows and their current parameter IDs."""
+    expected = residual_update_expected_ids(blc)
+    fit_ids, current_ids = set(map(str, fit)), set(map(str, current))
+    if fit_ids != expected:
+        raise ValueError(
+            f"{blc} native Gaussian IDs differ from standard 16-plane mapping; "
+            f"missing={sorted(expected - fit_ids)}, extra={sorted(fit_ids - expected)}"
+        )
+    if not expected <= current_ids:
+        raise ValueError(f"{blc} DCGEO is missing residual IDs {sorted(expected - current_ids)}")
+    return expected
+
+
 def collect_residual(a, pf):
     """New Ofs = current Ofs + correction (BLC_residual, relative to plane U1a).
 
     Returns (data, states, pending_records). Journal pending/written is recorded around the write.
     """
     threshold_mm = conv.residual_threshold_mm(a.blc)
+    if a.blc == "BLC1":
+        try:
+            d5_geometry_integrity.validate_standard_geometry(pf.path)
+        except (OSError, ValueError) as error:
+            reason = f"write_blocked:d5_standard_geometry: {error}"
+            calib_anomaly.remember_check_reason(a.run, reason)
+            runner.fail(reason)
     try:
         residual_pass = int(os.environ.get("E72_CALIB_RESIDUAL_PASS", ""))
     except ValueError:
@@ -648,9 +679,12 @@ def collect_residual(a, pf):
         return {}, [conv.SETTLED], []
     current = pf.get_data_dict(key_len=1)
     col = CATEGORIES["residual"]["start_col"] - 1
-    missing = sorted(k for k in fit if k not in current)
-    if not fit or missing:
-        runner.fail(f"{path.name}: no planes, or Ids not in the DCGEO: {missing}")
+    try:
+        validate_residual_update_scope(fit, current, a.blc)
+    except ValueError as error:
+        reason = f"write_blocked:residual_plane_scope: {error}"
+        calib_anomaly.remember_check_reason(a.run, reason)
+        runner.fail(f"{path.name}: {reason}")
     corr = {k: float(v[0]) for k, v in fit.items()}
     if not all(math.isfinite(c) for c in corr.values()):
         hist = conv.history_path(a.run, a.blc, "resi", a.suffix)

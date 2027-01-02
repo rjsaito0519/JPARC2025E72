@@ -55,6 +55,11 @@ class CalibOpsTests(unittest.TestCase):
         )
         self.assertEqual((op, run, err), ("approve", 12, ""))
         self.assertEqual(extras.get("subject_sha"), "abcdefghijklmnop")
+        op, run, err, extras = self.ops.parse_calib_text(
+            "approve-warning 3019:warning-subject",
+        )
+        self.assertEqual((op, run, err), ("approve-warning", 3019, ""))
+        self.assertEqual(extras.get("subject_sha"), "warning-subject")
         op, run, err, extras = self.ops.parse_calib_text("revoke 12")
         self.assertEqual((op, run, err), ("revoke", 12, ""))
         op, run, err, extras = self.ops.parse_calib_text("hold 12 human flag")
@@ -199,6 +204,23 @@ class CalibOpsTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--subject-sha") + 1], "viewed-subject")
                 self.assertEqual(ok, rc == 0)
                 self.assertIn("native result", message)
+
+    def test_warning_approval_records_structured_ack_note_and_subject(self):
+        yml = self.ops.session_yml(7)
+        yml.parent.mkdir(parents=True, exist_ok=True)
+        yml.write_text("run: 7\nsteps: []\n", encoding="utf-8")
+        with mock.patch.object(self.ops.subprocess, "run",
+                               return_value=mock.Mock(returncode=0, stdout="approved", stderr="")) as invoke:
+            ok, _message = self.ops.run_dispatch(
+                "approve-warning", 7, user_id="U1", subject_sha="warning-subject")
+        self.assertTrue(ok)
+        cmd = invoke.call_args.args[0]
+        self.assertIn("approve", cmd)
+        self.assertEqual(cmd[cmd.index("--via") + 1], "slack")
+        self.assertEqual(cmd[cmd.index("--user-id") + 1], "U1")
+        self.assertEqual(cmd[cmd.index("--subject-sha") + 1], "warning-subject")
+        self.assertEqual(cmd[cmd.index("--note") + 1],
+                         "d5_translation_warning_acknowledged")
 
     def test_nonapproval_dispatch_keeps_deadline(self):
         yml = self.ops.session_yml(7)

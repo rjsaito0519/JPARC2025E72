@@ -24,8 +24,8 @@ class DcgeoRunlistTests(unittest.TestCase):
         paths["BACKUP_DIR"].chmod(0o2750)
         self.addCleanup(patch.stopall)
         patch.multiple(create.config, **paths, SUB_DIR='e72').start()
-        self.template = paths['PARAM_DIR']/'DCGEO/example/DCGeomParam_e72_example'
         patch('common.lib.param._verify_parent_chain').start()
+        self.template = paths['PARAM_DIR']/'DCGEO/example/DCGeomParam_e72_example'
         self.template.parent.mkdir(parents=True)
         self.template.write_text('1001 BLC2a-U1 0 0 0 0 0 0 0 .2 16 -5 .35\n')
         conf = paths['PARAM_DIR']/'conf/example/analyzer_e72_example1.conf'
@@ -34,7 +34,7 @@ class DcgeoRunlistTests(unittest.TestCase):
         self.phc_template=paths['PARAM_DIR']/'HDPHC/example/HodoPHCParam_e72_example'
         self.phc_template.parent.mkdir(parents=True)
         self.phc_template.write_text('initial correction\n')
-        for mode in ('hodo','bcin','bcout','d5','d5g4'):
+        for mode in ('hodo','bcin','bcout','d5','d5g4','tpchit'):
             runlist = paths['ANALYZER_DIR']/f"runmanager/runlist/{create.MODES[mode]['tpl_yml']}"
             runlist.parent.mkdir(parents=True, exist_ok=True)
             runlist.write_text('DEFAULT: {}\nRUN:\n')
@@ -50,14 +50,21 @@ class DcgeoRunlistTests(unittest.TestCase):
             'bcout': (600000, '-n 2'),
             'd5': (125000, '-n 2'),
             'd5g4': (125000, '-n 2'),
+            'tpchit': (2500, ''),
         }
         for mode, (unit, option) in expected.items():
             with self.subTest(mode=mode):
                 self.assertEqual(create.MODES[mode]['unit'], unit)
                 target = create.config.ANALYZER_DIR/'runmanager/runlist'/f'unit_{mode}.yml'
-                info = {'label': f'run00012_K_unit_{mode}:', 'bin': create.MODES[mode]['bin'],
-                        'conf': 'private.conf', 'data': 'private.dat',
-                        'root': f'/scratch/run00012_{mode}.root', 'unit': unit, 'option': option}
+                info = {
+                    'label': f'run00012_K_unit_{mode}:',
+                    'bin': create.MODES[mode]['bin'],
+                    'conf': 'private.conf',
+                    'data': 'private.dat',
+                    'root': f'/scratch/run00012_{mode}.root',
+                    'unit': unit,
+                    'option': option,
+                }
                 create.write_runlist(target, create.MODES[mode], [info])
                 text = target.read_text()
                 self.assertIn(f'    unit: {unit}\n', text)
@@ -65,16 +72,23 @@ class DcgeoRunlistTests(unittest.TestCase):
                     self.assertIn(f'    option: {option}\n', text)
                 else:
                     self.assertNotIn('    option:', text)
+
         unit = create.MODES['d5']['unit']
         self.assertEqual(unit, create.MODES['d5g4']['unit'])
-        for events, expected_segments, expected_tail in ((1,1,1),(125000,1,125000),(125001,2,1),(1000000,8,125000),(1000001,9,1)):
+        for events, expected_segments, expected_tail in (
+            (1, 1, 1),
+            (125000, 1, 125000),
+            (125001, 2, 1),
+            (1000000, 8, 125000),
+            (1000001, 9, 1),
+        ):
             with self.subTest(events=events):
-                d5_segments=(events-1)//unit+1
-                d5g4_segments=(events-1)//create.MODES['d5g4']['unit']+1
-                d5_tail=events-(d5_segments-1)*unit
-                d5g4_tail=events-(d5g4_segments-1)*create.MODES['d5g4']['unit']
-                self.assertEqual((d5_segments,d5_tail),(expected_segments,expected_tail))
-                self.assertEqual((d5g4_segments,d5g4_tail),(expected_segments,expected_tail))
+                d5_segments = (events - 1)//unit + 1
+                d5g4_segments = (events - 1)//create.MODES['d5g4']['unit'] + 1
+                d5_tail = events - (d5_segments - 1)*unit
+                d5g4_tail = events - (d5g4_segments - 1)*create.MODES['d5g4']['unit']
+                self.assertEqual((d5_segments, d5_tail), (expected_segments, expected_tail))
+                self.assertEqual((d5g4_segments, d5g4_tail), (expected_segments, expected_tail))
 
     def setup_run(self, mode='bcin', stage='resi', ref=None):
         create.setup_calibration_run(12, create.MODES[mode], ['K_'+stage], ref, None)

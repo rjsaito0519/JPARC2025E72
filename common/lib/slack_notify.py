@@ -931,6 +931,15 @@ def colored_notice(text, blocks=None):
 
 
 #_____________________________________________________________________________
+def _message_layout(text, blocks=None, *, native_blocks=False):
+    """Render selected interactive notices using top-level Block Kit blocks."""
+    if native_blocks and blocks is not None:
+        # Top-level blocks avoid legacy attachments containing interactive blocks.
+        return {"blocks": blocks, "attachments": []}
+    return colored_notice(text, blocks)
+
+
+#_____________________________________________________________________________
 def review_blocks(blocks):
     """Keep the stage prominent, explanations readable, and actions last."""
     if not blocks or blocks[0].get("type") != "section":
@@ -971,12 +980,13 @@ def notify_failure(
     config_path: Path | None = None,
     dry_run: bool = False,
     blocks: list | None = None,
+    native_blocks: bool = False,
 ) -> tuple[bool, str, bool]:
     """Post a short clear-failure note to the run thread.
 
     Returns (ok, message, posted). Same key+text already recorded → dedup (posted=False).
     No quality tracking beyond that. Does not change calibration exit codes.
-    Optional Block Kit `blocks` are attached to chat.postMessage.
+    Optional Block Kit `blocks` use the standard colored wrapper unless native_blocks is true.
     """
     if dry_run:
         return True, f"dry-run: failure {key}", True
@@ -1016,7 +1026,7 @@ def notify_failure(
                         "ts": previous_ts,
                         "text": text,
                     }
-                    update_payload.update(colored_notice(text, blocks))
+                    update_payload.update(_message_layout(text, blocks, native_blocks=native_blocks))
                     ok, _body, msg = _api(
                         "chat.update", cfg["token"], update_payload,
                     )
@@ -1035,7 +1045,7 @@ def notify_failure(
                 "thread_ts": thread_ts,
                 "text": text,
             }
-            payload.update(colored_notice(text, blocks))
+            payload.update(_message_layout(text, blocks, native_blocks=native_blocks))
             ok, body, msg = _api(
                 "chat.postMessage",
                 cfg["token"],
@@ -1058,11 +1068,12 @@ def notify_failure(
 #_____________________________________________________________________________
 def try_notify_failure(
     run: int, key: str, text: str, *, blocks: list | None = None,
+    native_blocks: bool = False,
 ) -> tuple[bool, str]:
     """Best-effort failure note for run_*. Skip if Slack config missing/disabled."""
     try:
         ok, msg, _posted = notify_failure(
-            run, key, text, dry_run=False, blocks=blocks,
+            run, key, text, dry_run=False, blocks=blocks, native_blocks=native_blocks,
         )
         return ok, msg
     except _NOTIFY_TRANSPORT_ERRORS as exc:
@@ -1078,6 +1089,7 @@ def update_failure_message(
     *,
     blocks: list | None = None,
     config_path: Path | None = None,
+    native_blocks: bool = False,
 ) -> tuple[bool, str]:
     """chat.update an earlier failure note (same key) when its ts is known."""
     try:
@@ -1104,7 +1116,7 @@ def update_failure_message(
                 "ts": ts,
                 "text": text,
             }
-            payload.update(colored_notice(text, blocks))
+            payload.update(_message_layout(text, blocks, native_blocks=native_blocks))
             ok, _body, msg = _api("chat.update", cfg["token"], payload)
             if not ok:
                 return False, msg
@@ -1120,10 +1132,11 @@ def update_failure_message(
 #_____________________________________________________________________________
 def try_update_failure_message(
     run: int, key: str, text: str, *, blocks: list | None = None,
+    native_blocks: bool = False,
 ) -> tuple[bool, str]:
     try:
         return update_failure_message(
-            int(run), key, text, blocks=blocks,
+            int(run), key, text, blocks=blocks, native_blocks=native_blocks,
         )
     except _NOTIFY_TRANSPORT_ERRORS as exc:
         return False, _exc_message("try_update_failure_message", exc)

@@ -335,7 +335,7 @@ void make_figs(const char* data_dir = "/group/had/sks/Users/sryuta/JPARC2025E72"
       TFile f(Form("%s/run%s_TPCHelixHTOF.root", data_dir, r));
       TTreeReader rd("htof", &f);
       TTreeReaderValue<std::vector<Int_t>> tv(rd, "tof_valid"), isb(rd, "is_beam"), isa(rd, "is_accidental"), pid(rd, "pid"), q(rd, "charge");
-      TTreeReaderValue<std::vector<Double_t>> dt(rd, "dt_pi"), m2(rd, "m2"), pv(rd, "p_vtx"), seg(rd, "extrap_seg");
+      TTreeReaderValue<std::vector<Double_t>> dt(rd, "dt_pi"), m2(rd, "mass_square"), pv(rd, "p_vtx"), seg(rd, "extrap_seg");
       while (rd.Next()) for (size_t i = 0; i < tv->size(); i++) {
         if ((*tv)[i] != 1 || (*isb)[i] || (*isa)[i]) continue;
         const Bool_t is_pi = ((*pid)[i] & 1) && !((*pid)[i] & 4);

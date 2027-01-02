@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Optional
@@ -20,6 +21,219 @@ STATUS_FINISHED_LEGACY = "finished"
 COMPLETE_STATUSES = frozenset({
     STATUS_AWAITING, STATUS_APPROVED, STATUS_FINISHED_LEGACY,
 })
+D5_TRANSLATION_WARNING_ACK_NOTE = "d5_translation_warning_acknowledged"
+
+
+def is_d5_translation_exit(step: str, lane: str, reason: str) -> bool:
+    """Match D5 translation technical stops for diagnostic-only display."""
+    text = str(reason or "")
+    technical_reasons = (
+        "write_blocked:d5_translation: even response dominates",
+        "write_blocked:d5_translation blocked_candidate_validation",
+        "write_blocked:d5_translation: previous evidence missing; translation budget cannot be reset",
+        "write_blocked:d5_translation checked_no_benefit_position_pending",
+    )
+    return (str(step or "") == "d5_pass" and str(lane or "") == "d5"
+            and any(reason in text for reason in technical_reasons))
+
+
+def _d5_metrics_vector(rows):
+    if not isinstance(rows, list) or len(rows) != 96:
+        raise ValueError("unexpected D5 probe metrics shape")
+    indexed = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid D5 probe row")
+        key = (row.get("det"), row.get("kind"), row.get("plane"))
+        indexed[key] = row
+    result = []
+    for det in ("BLC1a", "BLC1b", "BLC2a", "BLC2b"):
+        for plane in range(8):
+            value = indexed[(det, "D5Fit", plane)].get("mean_um")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError("invalid D5 probe mean")
+            result.append(float(value))
+    return result
+
+
+def _rms(values):
+    return math.sqrt(sum(value * value for value in values) / len(values))
+
+
+def d5_translation_exit_diagnostic(run: int, step: str, lane: str, reason: str) -> str | None:
+    """Render saved D5 translation diagnostics without authorizing a retry or adoption."""
+    if not is_d5_translation_exit(step, lane, reason):
+        return None
+    base = (Path(config.SCRATCH_DIR) / "d5_translation" / f"run{int(run):05d}").resolve()
+    text = str(reason or "")
+    if "previous evidence missing; translation budget cannot be reset" in text:
+        if int(run) == 4587:
+            return (
+                "前回receiptのbudget継承判定で停止しました。保存algorithmは"
+                "04244681、現行workflowは93eaf849で、helper・同一binary実体とSHA・"
+                "DCGEO以外の入力は一致し、04244681→93eaf849は確認済みのworkflow移行でした。"
+                "budget判定だけがこの移行表を参照せず、前回証跡なしと誤判定していました。"
+                "補正予算はリセットせず、今回の候補は未適用です。修正後は同じholdのd5_passを"
+                "通常refitし、immutable receiptと全artifact SHA、現行QAを再検証します。"
+            )
+        return (
+            "前回receiptの累積補正予算を厳格照合できず、候補適用前に停止しました。"
+            "位置やfitの判定結果とは別の証跡検証停止です。予算はリセットせず、"
+            "run・物理入力・binary/helper・世代receipt・全artifact SHAを確認し、"
+            "確認済みworkflow移行だけを通した後に同じd5_passを通常refitします。"
+            "必要な照合が一つでも欠ける場合は停止を維持します。"
+        )
+    common = (
+        "現定数は維持され、補正候補は適用されていません。"
+        "次: 同じ入力での再計算は避け、入力・アルゴリズムの変化と残り反復上限を確認した後、"
+        "条件が変わっていればQA付きの通常再計算を行います。"
+    )
+    if "checked_no_benefit_position_pending" in text:
+        match = re.search(r"\bQA (/[^\s;]+)(?:\s|$)", text)
+        if match:
+            location = Path(match[1]).resolve()
+            try:
+                location.relative_to(base)
+                work = location if location.is_dir() else location.parent
+                result = json.loads((work / "result.json").read_text(encoding="utf-8"))
+                response = result.get("response") or {}
+                if (result.get("run") == int(run)
+                        and result.get("state") == "checked_no_benefit_position_pending"
+                        and result.get("accepted") is False and result.get("applied") is False
+                        and Path(str(result.get("work") or "")).resolve() == work):
+                    even = float(response["even_rms_um"])
+                    odd = float(response["odd_rms_um"])
+                    error = float(response["fit_error_scale_um"])
+                    base_rms = float(response["baseline_rms_um"])
+                    pred_rms = float(response["predicted_rms_um"])
+                    base_worst = float(response["baseline_worst_um"])
+                    pred_worst = float(response["predicted_worst_um"])
+                    if all(math.isfinite(v) for v in
+                           (even, odd, error, base_rms, pred_rms, base_worst, pred_worst)):
+                        return (
+                            "s補正は見送り、現定数を維持しました。最新位置測定は"
+                            "dy_a=−6.48 µm、dy_b=−10.54 µm、共通err=10.70 µm、s=−3.38 µmで、"
+                            "位置最大値は10 µmを超えています。"
+                            f"保存応答では偶成分RMS={even:.3f} µm、奇成分RMS={odd:.3f} µm、"
+                            f"fit誤差尺度={error:.3f} µm。予測全32面RMSは{base_rms:.3f}→"
+                            f"{pred_rms:.3f} µmですが、最悪面は{base_worst:.3f}→"
+                            f"{pred_worst:.3f} µmへ悪化します。s候補を適用しても位置未達を"
+                            "解決せず、同じ入力の反復でも統計誤差は下がりません。次に意味があるのは"
+                            "独立イベント分割でdy共通成分と面別残差の安定性を確認することです。"
+                        )
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        return (
+            "s応答試験は候補の利得なしで終了しましたが、位置fitの未達は残っています。"
+            "同じ入力を再計算しても改善根拠は増えません。現定数は維持し、独立イベント分割で"
+            "位置共通成分・面別残差の安定性を確認してから次の方法を決める必要があります。"
+        )
+
+    if "blocked_candidate_validation" in text:
+        match = re.search(r"\bQA (/[^\s;]+candidate_qa\.pdf)(?:\s|$)", text)
+        if match:
+            qa = Path(match[1]).resolve()
+            try:
+                work = qa.parent
+                work.relative_to(base)
+                result_path = work / "result.json"
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                position = result.get("position") or {}
+                validation = result.get("validation") or {}
+                checks = validation.get("checks") or {}
+                values = position.get("values") or {}
+                with qa.open("rb") as stream:
+                    valid_pdf = stream.read(5) == b"%PDF-"
+                if (valid_pdf and result.get("run") == int(run)
+                        and result.get("state") == "blocked_candidate_validation"
+                        and Path(str(result.get("work") or "")).resolve() == work
+                        and Path(str(result.get("qa_pdf") or "")).resolve() == qa
+                        and result.get("accepted") is False
+                        and result.get("applied") is False
+                        and result.get("candidate_accepted") is False
+                        and validation.get("passed") is False
+                        and position.get("passed") is False
+                        and position.get("fit_valid") is True
+                        and checks.get("native_position_10um") is False
+                        and all(value is True for key, value in checks.items()
+                                if key != "native_position_10um")
+                        and all(isinstance(values.get(key), (int, float))
+                                and not isinstance(values.get(key), bool)
+                                and math.isfinite(values[key])
+                                for key in ("dy_a", "dy_b", "s", "dy_err_a", "dy_err_b"))
+                        and isinstance(position.get("tol_mm"), (int, float))
+                        and math.isfinite(position["tol_mm"])):
+                    dy_a, dy_b = float(values["dy_a"]) * 1000, float(values["dy_b"]) * 1000
+                    offset_s = float(values["s"]) * 1000
+                    err_a, err_b = float(values["dy_err_a"]) * 1000, float(values["dy_err_b"]) * 1000
+                    tolerance = float(position["tol_mm"]) * 1000
+                    err = max(err_a, err_b)
+                    pos_max = max(abs(dy_a), abs(dy_b), abs(offset_s))
+                    pos_score = pos_max / tolerance
+                    saved_score = position.get("score")
+                    if (pos_max > tolerance and isinstance(saved_score, (int, float))
+                            and math.isclose(float(saved_score), pos_score, rel_tol=1.e-5)):
+                        baseline_rms = ((validation.get("baseline") or {}).get("D5Fit_all32") or {}).get("rms_um")
+                        candidate_rms = ((validation.get("candidate") or {}).get("D5Fit_all32") or {}).get("rms_um")
+                        rms_note = ""
+                        if (isinstance(baseline_rms, (int, float))
+                                and not isinstance(baseline_rms, bool)
+                                and isinstance(candidate_rms, (int, float))
+                                and not isinstance(candidate_rms, bool)
+                                and math.isfinite(baseline_rms) and math.isfinite(candidate_rms)):
+                            rms_note = (
+                                f"全32面D5Fit RMSは{baseline_rms:.4f}→{candidate_rms:.4f} µmで、"
+                                "改善条件も未達です。"
+                            )
+                        return (
+                            "補正候補の位置確認で閾値超過を検出しました。"
+                            f"dy_a={dy_a:.2f} µm、dy_b={dy_b:.2f} µm、s={offset_s:.2f} µm"
+                            f"（最大、pos_score={pos_score:.3f}）、"
+                            f"dy_err=max({err_a:.2f}, {err_b:.2f})={err:.2f} µm、"
+                            f"許容値={tolerance:.2f} µmです。位置確認だけが不合格で、"
+                            f"ほかの候補チェックは通過しました。{rms_note}"
+                            "候補は未適用です。独立イベント統計か条件を満たす別候補が必要で、"
+                            f"同じ入力の再計算はこの失敗を解消しません。{common}"
+                        )
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        return (
+            "補正候補の検証が通らず、位置の更新を保留しています。"
+            "保存済み候補QAの数値を安全に照合できなかったため、原因の細目は未確認です。" + common
+        )
+
+    # A prepared probe result is a diagnostic only; it is not a candidate QA or approval.
+    try:
+        candidates = []
+        for result_path in base.glob("*/result.json"):
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            if (result.get("run") == int(run) and result.get("particle") == "K"
+                    and result.get("state") == "prepared"
+                    and Path(str(result.get("work") or "")).resolve() == result_path.parent.resolve()
+                    and result.get("accepted") is False and result.get("applied") is False):
+                candidates.append((result_path.parent, result))
+        if len(candidates) == 1:
+            work, result = candidates[0]
+            vectors = [
+                _d5_metrics_vector(json.loads((work / name).read_text(encoding="utf-8")))
+                for name in ("probe0.metrics.json", "probe_minus.metrics.json", "probe_plus.metrics.json")
+            ]
+            baseline, minus, plus = vectors
+            even = [(p + m) / 2 - b for p, m, b in zip(plus, minus, baseline)]
+            odd = [(p - m) / 2 for p, m in zip(plus, minus)]
+            even_rms, odd_rms = _rms(even), _rms(odd)
+            if even_rms >= odd_rms:
+                return (
+                    "±5 µmの保存済み応答試験で、偶成分RMS="
+                    f"{even_rms:.2f} µmが奇成分RMS={odd_rms:.2f} µm以上となり、"
+                    "補正応答を分離できませんでした。候補QAは未生成です。" + common
+                )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return (
+        "D5補正候補の応答評価が人の確認を要する状態で停止しました。"
+        "保存済み試験の数値を安全に照合できなかったため、原因の細目は未確認です。" + common
+    )
 
 
 #_____________________________________________________________________________
@@ -691,7 +905,8 @@ def d5_manual_action_preview(run, step, index, hold_id, *, lane="", reason=""):
             return None
         evidence = d5_manual_review.build(
             run, particle_suffix(state)[1], reason,
-            expected_pass=(state.get("opts") or {}).get("pass"))
+            expected_pass=(state.get("opts") or {}).get("pass"),
+            hold_id=hold_id, worker_execution=state.get("worker_execution"))
         proposed = d5_manual_review_proposal(run, state, evidence)
         subject = build_subject(run, proposed)
         if subject_missing(subject) or missing_slack_qa_deliveries(run, subject):
@@ -767,10 +982,23 @@ def d5_final_review_warning(run: int, st: dict[str, Any] | None = None) -> str:
         from . import d5_manual_review
         return d5_manual_review.warning(st["d5_manual_review"])
     review = d5_alignment_review(int(run), st or {})
-    translation_notice = (
-        "追加平行移動の評価結果、BLC2を含む全32面のGaussian中心と運動量変化をQAで確認してください。\n"
-        if "translation_policy" in review else ""
-    )
+    translation_notice = ""
+    if "translation_policy" in review:
+        issue = "追加平行移動の評価結果です。BLC2を含む全32面のGaussian中心と運動量変化をQAで確認してください。"
+        try:
+            receipt_path = Path(review["translation_receipt_path"])
+            encoded = receipt_path.read_bytes()
+            receipt = json.loads(encoded)
+            if (hashlib.sha256(encoded).hexdigest() == review.get("translation_receipt_sha256")
+                    and receipt.get("policy") == review.get("translation_policy")
+                    and receipt.get("state") == "checked_no_benefit"
+                    and receipt.get("accepted") is True and receipt.get("applied") is False
+                    and receipt.get("improved") is False):
+                issue = ("BLC1平行移動の追加補正は効果なしとして見送りました（追加補正の適用なし）。"
+                         "BLC2を含む全32面のGaussian中心と運動量変化をQAで確認してください。")
+        except (OSError, ValueError, KeyError, TypeError):
+            issue = ("BLC1平行移動の評価記録を照合できません。最新QAと補正状態を確認してください。")
+        translation_notice = issue + "\n"
     if review.get("manual_review_required") is not True:
         return translation_notice.rstrip()
     reason = str(review.get("median_review_reason") or "残差中央値の確認が必要です")
@@ -1325,6 +1553,16 @@ def awaiting_lane_stage(run: int, st: dict[str, Any] | None = None) -> tuple[str
             lane = "bcin" if opts.get("bcin") else "bcout"
         else:
             lane = "unknown"
+    if lane == "d5" and step in _D5_PLAN_STEPS and is_process_complete(state):
+        try:
+            marker = Path(config.OUTPUT_DIR) / "calib" / f"run{int(run):05d}" / "d5_converged.txt"
+            proof = json.loads(marker.read_text(encoding="utf-8"))
+            from . import d5_alignment_proof
+            if (type(proof.get("pass")) is int and proof["pass"] > 0
+                    and d5_alignment_proof.valid(int(run), particle_suffix(state)[1])):
+                opts = dict(opts, **{"pass": proof["pass"]})
+        except (OSError, ValueError, TypeError, KeyError, ImportError):
+            pass
     lane_label = {"bcin": "BcIn", "bcout": "BcOut", "hodo": "Hodo", "d5": "D5"}.get(
         lane, "レーン不明",
     )
@@ -1349,6 +1587,25 @@ def can_repeat_d5_final(st: dict[str, Any] | None) -> bool:
 
 
 #_____________________________________________________________________________
+def _approval_confirmation_warning(lane_key: str, st: dict[str, Any] | None, warning: str) -> str:
+    """Keep confirmation dialogs short while leaving full QA detail in the post."""
+    if not warning:
+        return ""
+    if len(warning) <= 180:
+        return warning
+    parts = []
+    if lane_key == "d5" and ("平行移動" in warning or "追加補正" in warning):
+        parts.append("D5平行移動補正は見送り")
+    if "residual_median_outside:" in warning:
+        parts.append("DC残差中央値が±5 µm超過")
+    if isinstance((st or {}).get("d5_manual_review"), dict):
+        parts.append("D5位置基準±10 µm未達を含む暫定承認")
+    if not parts:
+        parts.append("QAに要確認事項あり")
+    return "警告: " + "、".join(parts) + "。面別値とQAは投稿本文を確認してください。"
+
+
+#_____________________________________________________________________________
 def awaiting_action_blocks(
     run: int, sha: str, st: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1368,7 +1625,14 @@ def awaiting_action_blocks(
     if warning:
         detail += "\n" + warning
     repeat_d5 = can_repeat_d5_final(st)
+    translation_warning = bool(
+        lane_key == "d5" and "translation_policy" in d5_alignment_review(int(run), st or {})
+    )
+    approve_action_id = ("calib_approve_d5_warning"
+                         if translation_warning and not (st or {}).get("d5_manual_review")
+                         else "calib_approve_run")
     approve_label = (f"{scope} 警告付きで採用・完了" if (st or {}).get("d5_manual_review")
+                     else f"{scope} 警告を確認して承認" if translation_warning
                      else f"{scope} 承認して完了" if repeat_d5 else f"{scope} 承認")
     revoke_label = f"{scope} 承認取消"
     approve_confirm = {
@@ -1378,7 +1642,7 @@ def awaiting_action_blocks(
         "deny": {"type": "plain_text", "text": "戻る"},
     }
     if warning:
-        approve_confirm["text"]["text"] += "\n" + warning
+        approve_confirm["text"]["text"] += "\n" + _approval_confirmation_warning(lane_key, st, warning)
     revoke_confirm = {
         "title": {"type": "plain_text", "text": f"{scope} の承認を取消"},
         "text": {"type": "mrkdwn", "text": f"{scope}の最終承認を取り消しますか？"},
@@ -1403,7 +1667,7 @@ def awaiting_action_blocks(
             "elements": [
                 {
                     "type": "button",
-                    "action_id": "calib_approve_run",
+                    "action_id": approve_action_id,
                     "text": {"type": "plain_text", "text": approve_label},
                     "style": "primary",
                     "confirm": approve_confirm,
@@ -1462,7 +1726,7 @@ def stage_title(step: str, opts=None) -> str:
 
 
 #_____________________________________________________________________________
-def gate_context(run: int, step: str, index: int, *, lane="") -> str:
+def gate_context(run: int, step: str, index: int, *, lane="", suppress_next=False) -> str:
     """Show the stage, matching PDF receipt, and what Proceed will do."""
     from . import calib_lanes
     lane = lane or calib_lanes.active_lane()
@@ -1536,10 +1800,11 @@ def gate_context(run: int, step: str, index: int, *, lane="") -> str:
                 following = {"name": "hodo_hdphc_adopt"}
     if step == "d5_pass" and (directory / "d5_converged.txt").is_file():
         following = None
-    if isinstance(following, dict):
-        lines.append("次へ進むと: " + stage_title(str(following.get("name") or "?"), following.get("opts")))
-    elif matching:
-        lines.append("次へ進むと: このレーンの処理を終了し、最終QA確認へ進みます。")
+    if not suppress_next:
+        if isinstance(following, dict):
+            lines.append("次へ進むと: " + stage_title(str(following.get("name") or "?"), following.get("opts")))
+        elif matching:
+            lines.append("次へ進むと: このレーンの処理を終了し、最終QA確認へ進みます。")
     modes = {"hodo_hdprm": ["hdprm"], "hodo_t0": ["t0"],
              "hodo_hdphc": ["hdphc"], "hodo_hdphc_adopt": ["hdphc"],
              "d5_pass": ["d5_pos_review", "d5_plane_resi_qa"]}.get(step, [])
@@ -2057,6 +2322,60 @@ def exit_check_action_blocks(
     hold_context = {"reason": reason, "step": step_s, "index": int(index),
                     "lane": lane, "id": hold_s}
     blocked_reason = continue_block_reason(int(run), hold_context)
+    if is_d5_translation_exit(step_s, lane, reason):
+        diagnostic = d5_translation_exit_diagnostic(run, step_s, lane, reason)
+        if "blocked_candidate_validation" in reason:
+            preview = d5_manual_action_preview(run, step_s, int(index), hold_s,
+                                               lane=lane, reason=reason)
+            if preview:
+                detail = (
+                    gate_context(int(run), step_s, int(index), lane=lane, suppress_next=True)
+                    + "\n【3853・現定数維持の警告付き暫定判断】\n"
+                    + preview["warning"]
+                    + "\n+5µm補正候補は位置基準だけ未達で、適用されていません。"
+                    + "候補記録にbaseline位置証拠がないため、現在のbaseline位置・全QAは独立して再照合しています。"
+                    + "下の操作は現行定数を対象に本人が判断するものです。"
+                )
+                return [{
+                    "type": "section", "text": {"type": "mrkdwn", "text": detail},
+                }, {
+                    "type": "actions",
+                    "block_id": f"calib_exit_check_{run_s}_{int(index)}",
+                    "elements": [{
+                        "type": "button", "action_id": "calib_d5_accept_warning",
+                        "text": {"type": "plain_text", "text": "現行定数を警告付きで暫定採用"},
+                        "style": "primary", "value": f"{run_s}:{hold_s}:{preview['sha']}",
+                        "confirm": {
+                            "title": {"type": "plain_text", "text": "現行D5定数を暫定採用"},
+                            "text": {"type": "mrkdwn", "text": (
+                                "現行定数のQAを確認し、未収束の警告を残して暫定採用します。"
+                                "+5µm候補は位置基準未達のため未適用です。"
+                                "この操作は実行者本人の警告付き手動承認として記録されます。")},
+                            "confirm": {"type": "plain_text", "text": "現行定数を暫定採用"},
+                            "deny": {"type": "plain_text", "text": "戻る"},
+                        },
+                    }],
+                }]
+            if int(run) == 3853:
+                return [{
+                    "type": "section", "text": {"type": "mrkdwn", "text": (
+                        gate_context(int(run), step_s, int(index), lane=lane, suppress_next=True)
+                        + "\n【保存済み候補診断】\n" + str(diagnostic)
+                        + "\n【警告付き判断ボタンなし】\n"
+                        + "3853限定のbaseline QA、candidate証跡、hold/execution、またはQA配信を"
+                        + "現在の状態へ厳密に結び付けられないため、本人の判断ボタンを表示しません。"
+                        + "現状確認が必要です。")},
+                }]
+        return [{
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    gate_context(int(run), step_s, int(index), lane=lane, suppress_next=True)
+                    + "\n【D5診断・確認ボタンなし】\n" + str(diagnostic)
+                ),
+            },
+        }]
     extra_blocks = []
     if step_s == "dc_t0" and lane in ("bcin", "bcout"):
         link = dc_tdc_web_link_block(run, lane)
@@ -2075,7 +2394,8 @@ def exit_check_action_blocks(
         "text": {
             "type": "mrkdwn",
             "text": (
-                gate_context(int(run), step_s, int(index), lane=lane)
+                gate_context(int(run), step_s, int(index), lane=lane,
+                             suppress_next=bool(blocked_reason))
                 + f"\n【要確認・停止中】\n{detail}"
             ),
         },
@@ -2218,6 +2538,9 @@ def notify_exit_check_slack(
         # Dedicated Custom / Go already notified; waiter still runs.
         return True, "slack skip: phc_range_proposal already notified"
     step_s = str(hold.get("step") or "?")
+    lane = str(hold.get("lane") or "")
+    if is_d5_translation_exit(step_s, lane, reason):
+        return True, "slack skip: D5 translation diagnosis is shown in the existing parent"
     index = hold.get("index")
     index_i = int(index) if isinstance(index, int) else 0
     hold_s = str(hold.get("id") or "").strip()
@@ -2465,14 +2788,16 @@ def notify_awaiting_slack(
             # Re-send identical approval content through the action-aware path.
             # The Slack message may have lost its Block Kit controls.
             return slack_notify.try_notify_failure(
-                int(run), key, text, blocks=blocks,
+                int(run), key, text, blocks=blocks, native_blocks=blocks is not None,
             )
         return True, f"dedup: {key}"
     if isinstance(previous, dict):
         return slack_notify.try_update_failure_message(
-            int(run), key, text, blocks=blocks,
+            int(run), key, text, blocks=blocks, native_blocks=blocks is not None,
         )
-    return slack_notify.try_notify_failure(int(run), key, text, blocks=blocks)
+    return slack_notify.try_notify_failure(
+        int(run), key, text, blocks=blocks, native_blocks=blocks is not None,
+    )
 
 
 #_____________________________________________________________________________

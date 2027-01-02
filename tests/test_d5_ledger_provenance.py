@@ -169,6 +169,44 @@ class D5LedgerProvenanceTests(unittest.TestCase):
         self.assertEqual("版不一致・要確認", result["snapshot"]["lanes"]["bcin"]["approval"])
         self.assertFalse(result["issues"])
 
+    def test_only_verified_manual_d5_position_exception_is_annotated_in_sheet_row(self):
+        result = self.record()
+        row = result['display_snapshot']['lanes']['d5']
+        row.update(status='approved', approval='照合済み', rc=3,
+                   label='警告付き手動採用（D5位置基準未達）',
+                   manual_acceptance_position={
+                       'outside': [{'key': 'dy_b', 'value_um': -10.54}],
+                       'tolerance_um': 10.0},
+                   manual_acceptance_dc_medians=[
+                       {'detector': 'BLC1a', 'name': 'U1', 'value_um': 5.21, 'tolerance_um': 5.0}],
+                   particle='kaon', step='d5_pass')
+        sheet_row = run_ledger.sheet_row(result)
+        self.assertEqual(
+            '警告付き承認（暫定・最終版ではありません）[K]｜'
+            'D5位置ずれ10 µm超過：dy_b = −10.54 µm｜'
+            'DC中央値±5 µm超過：BLC1a/U1 = +5.21 µm', sheet_row['D5'])
+
+    def test_normal_translation_only_and_unapproved_d5_have_no_position_warning(self):
+        cases = [
+            {'status': 'approved', 'approval': '照合済み', 'rc': 0,
+             'label': 'D5警告付き手動承認（平行移動QA確認）',
+             'manual_acceptance_warning': '追加平行移動の評価結果です。'},
+            {'status': 'approved', 'approval': '照合済み', 'rc': 0,
+             'label': '対象範囲の承認済み'},
+            {'status': 'awaiting_final_approval', 'approval': '未承認', 'rc': 3,
+             'label': '警告付き手動採用（D5位置基準未達）',
+             'manual_acceptance_position': {'outside': [{'key': 'dy_b', 'value_um': -12.3}]}},
+            {'status': 'approved', 'approval': '検証不能・要確認', 'rc': 3,
+             'label': '状態不整合・要確認',
+             'manual_acceptance_position': {'outside': [{'key': 'dy_b', 'value_um': -12.3}]}},
+        ]
+        for lane in cases:
+            with self.subTest(label=lane['label'], status=lane['status']):
+                result = self.record()
+                result['display_snapshot']['lanes']['d5'].update(
+                    lane, particle='kaon', step='d5_pass')
+                self.assertNotIn('D5位置ずれ10 µm超過', run_ledger.sheet_row(result)['D5'])
+
     def test_hodo_group_pending_is_never_completed_or_green(self):
         for status, text in [("running", "Hodo実行中"), ("awaiting_final_approval", "Hodo最終確認待ち")]:
             row = run_ledger.sheet_row(self.record({"raw_status": status, "status": text, "display": "group"}))

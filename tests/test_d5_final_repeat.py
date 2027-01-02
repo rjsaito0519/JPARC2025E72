@@ -107,7 +107,8 @@ class D5FinalRepeatTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         populate_dispatch_lib(REPO, self.root)
         for name in ("calib_ops.py", "calib_recovery.py", "d5_alignment_proof.py",
-                     "dcgeo_scope.py", "dc_residual_summary.py", "residual_tolerance.py"):
+                     "d5_geometry_integrity.py", "dcgeo_scope.py", "dc_residual_summary.py",
+                     "residual_tolerance.py"):
             shutil.copy2(REPO / "common/lib" / name, self.root / "common/lib")
         shutil.copy2(REPO / "calibration/scripts/calib_slack_bot.py", self.root / "calibration/scripts")
         for name in ["local_notify_config.py", "phc_range_gate.py"]:
@@ -312,6 +313,7 @@ for payload, rotating in ((slack_button('1:subject','D5 again',thread_ts='99.1')
 handler.assert_not_called()
 """)
 
+
     def test_real_run_steps_reaches_new_manual_qa_then_approval(self):
         self.check(INTEGRATION+r"""
 new,_=cd.apply_d5_again(run,sha)
@@ -444,10 +446,13 @@ assert 'approval' not in fresh
 """)
 
 
-    def test_d5_intermediate_gate_and_check_remain_explicit(self):
+    def test_current_d5_convergence_skips_intermediate_gate_but_stale_proof_keeps_it(self):
         self.check(INTEGRATION+r"""
 assert marker.is_file()
-assert cd.should_gate_after_step(run,'d5_pass',0,has_next=True,automatic=False)
+with mock.patch.object(cd,'d5_convergence_is_current',return_value=True):
+    assert not cd.should_gate_after_step(run,'d5_pass',0,has_next=True,automatic=False,kaon=True)
+with mock.patch.object(cd,'d5_convergence_is_current',return_value=False):
+    assert cd.should_gate_after_step(run,'d5_pass',0,has_next=True,automatic=False,kaon=True)
 assert not cd.should_gate_after_step(run,'d5_pass',0,has_next=False,automatic=False)
 assert not cd.should_gate_after_step(run,'d5_pass',3,has_next=False,automatic=False)
 # Existing approved-state revoke behavior still uses the same subject.

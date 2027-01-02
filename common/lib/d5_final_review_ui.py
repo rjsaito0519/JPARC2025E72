@@ -87,4 +87,6 @@ def notify(run, sha, state, subject):
                ("【中止】", "【承認済み", "【停止・再開", "【置き換え済み")):
             return True, "terminal D5 review preserved"
         blocks = action_blocks(run, sha, current, current_subject)
-        return slack_notify.try_notify_failure(run, key, blocks[0]["text"]["text"], blocks=blocks)
+        return slack_notify.try_notify_failure(
+            run, key, blocks[0]["text"]["text"], blocks=blocks, native_blocks=True,
+        )
