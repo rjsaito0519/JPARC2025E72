@@ -8,7 +8,7 @@ Usage: run_dcprm.py <run...> {t0,drift,resi,reso} [--bcout|--bcin|--all] [--sepa
   reso   BLC_pull: exclusive pull width p -> common Res_new = p * mean(Res in group) in DCGEO
          (default one Res for a+b; --separate one each for a and b; --all one for BLC1+BLC2).
          Iterate: decode BcIn/BcOut -> reso -> decode.
-Chamber: BcOut by default, --bcin for BcIn. Input: DATA_DIR/runXXXXX_<BcIn|BcOut>.root (create_runlist.py).
+Chamber: BcOut by default, --bcin for BcIn. Input paths come from the generated calibration runlists.
 Runs are processed one by one. resi and reso judge convergence (calibration/scripts/calib_convergence.py);
 the exit code is the worst of the runs: 3 check/settled over 2 written (decode again) over 4 skip
 (--debug / no results) over 0 converged; 1 failed.
@@ -31,6 +31,7 @@ from common.lib import (  # noqa: E402
     slack_notify,
 )
 
+import run_d5  # noqa: E402
 
 def chamber(args):
     return "BcIn" if args.bcin else "BcOut"
@@ -116,6 +117,12 @@ def after_qa_slack(run, mode, args, rc, session=None):
     return rc
 
 
+def input_root(run, detector, suffix, force):
+    path = run_d5.chamber_root(run, detector, suffix)
+    keys = input_check.BC_TRACKING_PARAM_KEYS
+    return runner.checked_root(path, suffix, force, keys=keys)
+
+
 @serialized
 def fit_and_update(run, suffix, args, exe_name, ptype, mode):
     """One chamber: run exe_name on its decode, then update_param.py ptype for that chamber."""
@@ -130,7 +137,7 @@ def fit_and_update(run, suffix, args, exe_name, ptype, mode):
             calib_anomaly.remember_check_reason(run, reason)
             runner.fail(reason)
     (exe,) = runner.require_bins(exe_name)
-    root = runner.input_root(run, chamber(args), suffix, args.force)
+    root = input_root(run, chamber(args), suffix, args.force)
     try:
         input_check.require_run_chamber_identity(root, run, chamber(args))
     except ValueError as error:
@@ -210,7 +217,7 @@ def do_resi(run, suffix, args):
 def do_drift(run, suffix, args):
     """BLC_DRFT writes the DCDRFT ROOT param itself; back it up first."""
     (exe,) = runner.require_bins("BLC_DRFT")
-    root = runner.input_root(run, chamber(args), suffix, args.force)
+    root = input_root(run, chamber(args), suffix, args.force)
     try:
         input_check.require_run_chamber_identity(root, run, chamber(args))
     except ValueError as error:
@@ -261,7 +268,7 @@ def do_drift(run, suffix, args):
 def do_reso(run, suffix, args):
     (exe,) = runner.require_bins("BLC_pull")
     dets = ["BcIn", "BcOut"] if args.all else [chamber(args)]
-    roots = [runner.input_root(run, d, suffix, args.force) for d in dets]
+    roots = [input_root(run, d, suffix, args.force) for d in dets]
     try:
         for detector, root in zip(dets, roots):
             input_check.require_run_chamber_identity(root, run, detector)

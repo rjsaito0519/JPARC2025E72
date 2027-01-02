@@ -39,6 +39,7 @@ import re
 import shlex
 import sys
 from pathlib import Path
+import yaml
 from termcolor import colored
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
@@ -117,15 +118,44 @@ def ref_conf_path(run, s):
     return REF_DIR / run_tag(run) / f"analyzer_{run_tag(run)}_d5_{s}_{TAG}.conf"
 
 
+def generated_root(run, mode, particle):
+    """Read the formal generated output path from this run's current runlist."""
+    runlist = (config.ANALYZER_DIR / "runmanager" / "runlist" / config.SUB_DIR
+               / f"{mode}_run{int(run):05d}.yml")
+    if not runlist.is_file():
+        raise FileNotFoundError(f"generated {mode} runlist not found: {runlist}")
+    document = yaml.safe_load(runlist.read_text(encoding="utf-8"))
+    rows = document.get("RUN", {}) if isinstance(document, dict) else {}
+    matches = []
+    for key, entry in rows.items() if isinstance(rows, dict) else ():
+        if (not str(key).startswith(run_tag(run) + "_") or not isinstance(entry, dict)
+                or particle not in str(key)):
+            continue
+        binary = Path(str(entry.get("bin", ""))).name
+        expected = {"d5": "D5Tracking", "bcin": "BcInTracking", "bcout": "BcOutTracking"}.get(mode)
+        if binary == expected and entry.get("root"):
+            path = Path(str(entry["root"]))
+            if not path.is_absolute():
+                path = Path(str(document.get("WORKDIR", config.ANALYZER_DIR))) / path
+            matches.append(path)
+    if len(matches) != 1:
+        raise ValueError(f"expected one formal {mode}/{particle} output in {runlist}; found {len(matches)}")
+    return matches[0]
+
+
 def d5_root(run, s, tag=None):
-    """D5 normal in DECODE_DIR; the BLC2-referenced (throw-away) one in SCRATCH_DIR."""
+    """Use the formal generated D5 path; reference output sits beside that generation."""
+    path = generated_root(run, "d5", s)
     if tag:
-        return config.SCRATCH_DIR / run_tag(run) / f"{run_tag(run)}_D5_{s}_{tag}.root"
-    return config.DECODE_DIR / run_tag(run) / f"{run_tag(run)}_D5_{s}.root"
+        return path.with_name(f"{run_tag(run)}_D5_{s}_{tag}.root")
+    return path
 
 
 def chamber_root(run, det, s):
-    return config.DECODE_DIR / run_tag(run) / f"{run_tag(run)}_{det}_resi_{s}.root"
+    mode = {"BcIn": "bcin", "BcOut": "bcout"}.get(det)
+    if mode is None:
+        raise ValueError(f"unsupported chamber: {det}")
+    return generated_root(run, mode, s)
 
 
 def txt_dir(run):

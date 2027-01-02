@@ -256,7 +256,9 @@ class D5IterationQaTests(unittest.TestCase):
         from common.lib import runner
         args = SimpleNamespace(runs=[2977])
         with mock.patch.object(d5, "check_pos_inputs"), \
+             mock.patch.object(d5, "d5_root", return_value=Path("/fixture/d5.root")), \
              mock.patch.object(d5.qa_session, "begin", return_value={}), \
+             mock.patch.object(d5.qa_session, "input_token", return_value="fixture-token"), \
              mock.patch.object(d5.qa_session, "attach_params"), \
              mock.patch.object(d5.d5_qa_slack, "pass_metadata", return_value={}), \
              mock.patch.object(d5, "measure", return_value={"dy_a": 0.0}), \
@@ -274,7 +276,9 @@ class D5IterationQaTests(unittest.TestCase):
         from common.lib import runner
         args = SimpleNamespace(runs=[2977], force=False, debug=False, tol=.01)
         with mock.patch.object(d5, "check_pos_inputs"), \
+             mock.patch.object(d5, "d5_root", return_value=Path("/fixture/d5.root")), \
                 mock.patch.object(d5.qa_session, "begin", return_value={}), \
+             mock.patch.object(d5.qa_session, "input_token", return_value="fixture-token"), \
                 mock.patch.object(d5.qa_session, "attach_params"), \
                 mock.patch.object(d5.d5_qa_slack, "pass_metadata", return_value={}), \
                 mock.patch.object(d5, "measure", return_value={"dy_a":.1,"dy_b":.1,"dy_err":.01,"s":.1}), \

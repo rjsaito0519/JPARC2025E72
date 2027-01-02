@@ -108,6 +108,7 @@ class D5WriteReviewScopeTests(unittest.TestCase):
         row = dict(self.row, score=2.0, hist_path=self.root / "journal.txt",
                    apply_key="fixture", details_extra="fixture", state=run_d5.conv.WRITTEN)
         mock.patch.object(run_d5, "check_pos_inputs").start()
+        mock.patch.object(run_d5, "d5_root", return_value=self.root / "D5.root").start()
         mock.patch.object(run_d5.qa_session, "begin", return_value={"exec_id": "fixture"}).start()
         mock.patch.object(run_d5.qa_session, "attach_params").start()
         mock.patch.object(run_d5, "measure", return_value=row).start()

@@ -3,6 +3,7 @@ from contextlib import nullcontext, redirect_stdout
 import io
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -183,11 +184,12 @@ class D5HardToleranceTests(unittest.TestCase):
 
 class D5PositionEvidenceFlowTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(prefix="d5-position-flow-")
-        self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
+        self.tmp=tempfile.TemporaryDirectory(prefix="d5-position-flow-", dir=Path(os.environ["D5_TEST_TMPDIR"]))
+        self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name);self.root.chmod(0o750)
         self.order=[];self.row=dict(dy_a=.001,dy_b=-.001,dy_err=.0001,s=.001,ddxu=0.,dv=0.)
         for target,opts in [
             ("run_d5.check_pos_inputs",{}),
+            ("run_d5.d5_root",{"return_value":self.root/"d5.root"}),
             ("run_d5.qa_session.begin",{"return_value":{}}),
             ("run_d5.qa_session.input_token",{"return_value":"fixture-token"}),
             ("run_d5.qa_session.attach_params",{}),

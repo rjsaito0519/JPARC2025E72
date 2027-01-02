@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from common.lib import config, decode_run, input_check, runner  # noqa: E402
+from run_d5 import generated_root  # noqa: E402
 from common.lib.dcgeo_calibration_lock import serialized  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -91,13 +92,14 @@ def resolve_runlist(run, bcin, explicit, require_exists=True):
 
 
 #_____________________________________________________________________________
-def chamber_root(run, bcin):
-    return config.DATA_DIR / f"run{run:05d}_{chamber_tag(bcin)}.root"
+def chamber_root(run, bcin, kaon=False):
+    mode = "bcin" if bcin else "bcout"
+    return generated_root(run, mode, "K" if kaon else "Pi")
 
 
 #_____________________________________________________________________________
-def root_mtime_msg(run, bcin):
-    path = chamber_root(run, bcin)
+def root_mtime_msg(run, bcin, kaon=False):
+    path = chamber_root(run, bcin, kaon)
     if not path.exists():
         return f"{path.name}: missing"
     return f"{path.name} mtime_ns={path.stat().st_mtime_ns}"
@@ -162,7 +164,7 @@ def run_fit_loop(
         print(f"[dry-run] {fit_cmd(run, mode, bcin, kaon, force, separate)}")
         decode_run.run_decode(runlist, dry_run=True, local=local)
         print(f"[dry-run] … repeat {mode} until exit 0/1/3/4 or max-iter={max_iter}")
-        runner.info(f"chamber root: {root_mtime_msg(run, bcin)}")
+        runner.info(f"chamber root: {root_mtime_msg(run, bcin, kaon)}")
         return runner.EXIT_OK
 
     if not MYRUN.is_file():
@@ -172,7 +174,7 @@ def run_fit_loop(
 
     if do_preflight:
         suffix = "K" if kaon else "Pi"
-        root = chamber_root(run, bcin)
+        root = chamber_root(run, bcin, kaon)
         stale = input_check.stale_params(
             root, suffix, keys=input_check.BC_TRACKING_PARAM_KEYS,
         ) if root.exists() else []
@@ -180,7 +182,7 @@ def run_fit_loop(
             reason = "missing" if not root.exists() else ("stale vs " + "; ".join(stale))
             runner.info(f"preflight decode ({reason})")
             decode_run.run_decode(runlist, local=local)
-            runner.info(f"after preflight decode: {root_mtime_msg(run, bcin)}")
+            runner.info(f"after preflight decode: {root_mtime_msg(run, bcin, kaon)}")
 
     ok_rc = (runner.EXIT_OK, runner.EXIT_FAIL, runner.EXIT_NOT_CONVERGED,
              runner.EXIT_CHECK, runner.EXIT_SKIP)
@@ -189,7 +191,7 @@ def run_fit_loop(
 
     for i in range(1, max_iter + 1):
         runner.step(f"{tag} pass {i}/{max_iter}")
-        runner.info(f"before {mode}: {root_mtime_msg(run, bcin)}")
+        runner.info(f"before {mode}: {root_mtime_msg(run, bcin, kaon)}")
         cmd = fit_cmd(run, mode, bcin, kaon, force, separate)
         rc, _ = runner.sh(
             cmd, ok=ok_rc,
@@ -234,9 +236,9 @@ def run_fit_loop(
             runner.warn(f"max-iter {max_iter} reached after NOT_CONVERGED; stop as CHECK")
             return runner.EXIT_CHECK
 
-        runner.info(f"before decode: {root_mtime_msg(run, bcin)}")
+        runner.info(f"before decode: {root_mtime_msg(run, bcin, kaon)}")
         decode_run.run_decode(runlist, local=local)
-        runner.info(f"after decode: {root_mtime_msg(run, bcin)}")
+        runner.info(f"after decode: {root_mtime_msg(run, bcin, kaon)}")
 
     runner.warn("loop ended without terminal state; stop as CHECK")
     if last_rc in (runner.EXIT_OK, runner.EXIT_FAIL, runner.EXIT_CHECK, runner.EXIT_SKIP):

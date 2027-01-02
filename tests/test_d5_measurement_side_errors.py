@@ -38,7 +38,8 @@ class PositionSideErrorTests(unittest.TestCase):
                     output.write_text(text, encoding="utf-8")
                     return 0, ""
 
-                with patch.object(run_d5, "txt_dir", return_value=base), \
+                with patch.object(run_d5, "d5_root", return_value=base / "d5.root"), \
+                     patch.object(run_d5, "txt_dir", return_value=base), \
                      patch.object(run_d5.runner, "sh", side_effect=fake_runner), \
                      patch.object(run_d5, "pos_hist_path", return_value=base / "history.txt"), \
                      patch.object(run_d5, "pos_apply_key", return_value="input=fixture+corr=fixture"), \
