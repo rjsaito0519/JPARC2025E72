@@ -14,7 +14,7 @@ class PublicationTransactionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve(strict=True)
         self.base.chmod(0o750)
         self.scratch, self.decode, self.data, self.history = [self.base / n for n in ("scratch", "decode", "data", "history")]
         self.run_dir = self.scratch / "run12345" / "g1"
@@ -39,6 +39,7 @@ class PublicationTransactionTests(unittest.TestCase):
 
     def test_slack_beam_rejects_content_mismatch_and_revoke_before_switch(self):
         import json
+        from python.e72.provenance.history import append_event
         from common.lib import calib_approval as qa, qa_session
 
         pins = self.doc["slack_subjects"] = {}
