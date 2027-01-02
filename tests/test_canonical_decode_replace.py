@@ -15,6 +15,7 @@ class CanonicalDecodeReplaceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+        self.base.chmod(0o750)
         self.scratch = self.base / "scratch_root"
         self.decode = self.base / "root"
         self.output = self.base / "results"
@@ -23,10 +24,20 @@ class CanonicalDecodeReplaceTests(unittest.TestCase):
         self.stat = self.analyzer / "runmanager/stat"
         for path in (self.scratch, self.decode, self.work, self.stat):
             path.mkdir(parents=True, exist_ok=True)
+            for directory in (path, *path.parents):
+                if directory == self.base:
+                    break
+                if directory.is_relative_to(self.base):
+                    directory.chmod(0o750)
+        self.folder_patch = patch.object(calib_recovery, "folder", side_effect=self._group_fixture_folder)
+        self.folder_patch.start()
+        self.addCleanup(self.folder_patch.stop)
         self.run_scratch = self.scratch / "run02710"
         self.run_scratch.mkdir()
+        self._make_group_dirs(self.run_scratch)
         self.root_dir = self.decode / "run02710"
         self.root_dir.mkdir()
+        self._make_group_dirs(self.root_dir)
         self.root = self.root_dir / "run02710_D5_Pi.root"
         self.root.write_bytes(b"old verified ROOT")
         self.yml = self.base / "d5_run02710.yml"
@@ -37,6 +48,7 @@ class CanonicalDecodeReplaceTests(unittest.TestCase):
         )
         self.old_receipt = self.output / "calib/run02710/executions/old/decode_attempts/a/decode_execution.json"
         self.old_receipt.parent.mkdir(parents=True)
+        self._make_group_dirs(self.old_receipt.parent)
         self.old_receipt.write_text(json.dumps({
             "schema": 1, "status": "verified", "run": 2710, "lane": "d5",
             "execution_id": "old", "roots": [{"run_key": "run02710_Pi_d5",
@@ -61,6 +73,24 @@ class CanonicalDecodeReplaceTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
+    def _make_group_dirs(self, path):
+        for directory in (path, *path.parents):
+            if directory == self.base:
+                break
+            if directory.is_relative_to(self.base):
+                directory.chmod(0o750)
+
+    def _group_fixture_folder(self, run, lane):
+        path = self.output / "calib" / f"run{int(run):05d}" / "lanes" / lane
+        path.mkdir(parents=True, exist_ok=True)
+        for directory in path.parents:
+            if directory == self.base:
+                break
+            if directory.is_relative_to(self.base):
+                directory.chmod(0o750)
+        path.chmod(0o750)
+        return path
+
     def _myrun(self, *, rc=0):
         def dispatch(command, **_kwargs):
             effective = next(Path(word) for word in shlex.split(command) if word.endswith(".yml"))
@@ -75,6 +105,42 @@ class CanonicalDecodeReplaceTests(unittest.TestCase):
             }))
             return rc, ""
         return dispatch
+
+    def test_canonical_lock_is_group_readable_under_private_umask(self):
+        lock = self.base / "canonical_decode.lock"
+        previous = os.umask(0o077)
+        try:
+            fd = decode_run._open_canonical_decode_lock(lock, os.getgid())
+        finally:
+            os.umask(previous)
+        os.close(fd)
+        self.assertEqual(0o640, lock.stat().st_mode & 0o777)
+
+    def test_canonical_lock_closes_fd_when_group_repair_fails(self):
+        lock = self.base / "canonical_decode.lock"
+        with patch.object(decode_run.os, "fchown", side_effect=OSError("fixture failure")), \
+             patch.object(decode_run.os, "close", wraps=os.close) as close:
+            with self.assertRaises(OSError):
+                decode_run._open_canonical_decode_lock(lock, os.getgid())
+        close.assert_called_once()
+        self.assertTrue(lock.exists())
+
+    def test_canonical_lock_repairs_only_owned_existing_file(self):
+        lock = self.base / "canonical_decode.lock"
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
+        fd = decode_run._open_canonical_decode_lock(lock, os.getgid())
+        os.close(fd)
+        self.assertEqual(0o640, lock.stat().st_mode & 0o777)
+
+    def test_canonical_lock_preserves_existing_file_not_owned_by_caller(self):
+        lock = self.base / "canonical_decode.lock"
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
+        with patch.object(decode_run.os, "getuid", return_value=os.getuid() + 1):
+            fd = decode_run._open_canonical_decode_lock(lock)
+        os.close(fd)
+        self.assertEqual(0o600, lock.stat().st_mode & 0o777)
 
     def test_success_replaces_only_owned_root_and_removes_backup_after_verify(self):
         old = self.root.read_bytes()

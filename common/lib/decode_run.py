@@ -144,6 +144,37 @@ def canonical_roots_preflight(runlist):
 
 
 #_____________________________________________________________________________
+def _open_canonical_decode_lock(lock_path, group_gid=None):
+    """Open a lease lock with durable group-read mode, repairing only our file."""
+    lock_path = Path(lock_path)
+    flags = os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    fd = None
+    try:
+        try:
+            fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o640)
+            if group_gid is not None:
+                os.fchown(fd, os.getuid(), group_gid)
+            os.fchmod(fd, 0o640)
+        except FileExistsError:
+            info = lock_path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise PermissionError("canonical decode lease is not a regular file")
+            fd = os.open(lock_path, flags)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise PermissionError("canonical decode lease is not a regular file")
+            if info.st_uid == os.getuid():
+                if group_gid is not None and info.st_gid != group_gid:
+                    os.fchown(fd, os.getuid(), group_gid)
+                os.fchmod(fd, 0o640)
+        return fd
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
+#_____________________________________________________________________________
 @contextmanager
 def canonical_decode_lease(run, lane):
     """Reject a competing worker before it can write a canonical ROOT file."""
@@ -154,7 +185,7 @@ def canonical_decode_lease(run, lane):
         runner.fail(f"canonical decode lease directory is missing or linked: {base}")
     base_real = base.resolve(strict=True)
     lock_path = base_real / "canonical_decode.lock"
-    group_root = Path("/group/had/sks")
+    group_root = Path("/group/had/sks").resolve(strict=True)
     group_path = base_real.is_relative_to(group_root)
     gid = None
     if group_path:
@@ -181,18 +212,10 @@ def canonical_decode_lease(run, lane):
                 or not (mode & stat.S_ISGID or os.getgid() == gid)):
             runner.fail(f"canonical decode lease directory is not safely writable: {base_real}")
     try:
-        try:
-            fd = os.open(
-                lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o640,
-            )
-            os.fchmod(fd, 0o640)
-        except FileExistsError:
-            if lock_path.is_symlink() or not lock_path.is_file():
-                runner.fail(f"canonical decode lease is not a regular file: {lock_path}")
-            fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC)
+        fd = _open_canonical_decode_lock(lock_path, gid if group_path else None)
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode)
-                or (base.is_relative_to(group_root)
+                or (group_path
                     and (info.st_uid != os.getuid() or info.st_gid != gid
                          or stat.S_IMODE(info.st_mode) != 0o640))):
             os.close(fd)
