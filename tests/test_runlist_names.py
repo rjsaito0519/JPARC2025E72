@@ -8,6 +8,35 @@ from common.lib import runlist_names
 REPO = Path(__file__).resolve().parents[1]
 
 
+class GenerationTests(unittest.TestCase):
+    def test_only_mkdir_winner_can_use_a_generation(self):
+        from unittest.mock import call, patch
+        from calibration.scripts import create_runlist as runs
+
+        parent = Path("scratch/run03774")
+        winner = parent / "generation0003"
+        with patch.object(runs, "_ensure_new_study_dir") as check, \
+                patch.object(Path, "mkdir", autospec=True, side_effect=[
+                    FileExistsError(), FileExistsError(), None]) as mkdir, \
+                patch.object(runs.os, "chmod") as chmod:
+            self.assertEqual(runs._next_generation_dir(parent), winner)
+            self.assertEqual(mkdir.call_args_list, [
+                call(parent / f"generation{i:04d}", mode=0o750) for i in range(1, 4)])
+            chmod.assert_called_once_with(winner, 0o2750)
+            self.assertEqual(check.call_args_list, [call(parent.parent), call(parent), call(winner)])
+
+    def test_permission_failure_is_not_a_collision(self):
+        from unittest.mock import patch
+        from calibration.scripts import create_runlist as runs
+
+        with patch.object(runs, "_ensure_new_study_dir"), \
+                patch.object(Path, "mkdir", side_effect=PermissionError()), \
+                patch.object(runs.os, "chmod") as chmod:
+            with self.assertRaises(PermissionError):
+                runs._next_generation_dir(Path("scratch/run03774"))
+            chmod.assert_not_called()
+
+
 class RunlistNameTests(unittest.TestCase):
     def test_d5_collision_pair_has_distinct_names(self):
         first = [2652, 2653, 2656]

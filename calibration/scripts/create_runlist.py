@@ -572,9 +572,13 @@ def _next_generation_dir(run_parent: Path) -> Path:
     generation = 1
     while True:
         candidate = run_parent / f"generation{generation:04d}"
-        if candidate.exists() or candidate.is_symlink():
+        # Only the process that wins mkdir may write this generation.
+        try:
+            candidate.mkdir(mode=0o750)
+        except FileExistsError:
             generation += 1
             continue
+        os.chmod(candidate, 0o2750)
         _ensure_new_study_dir(candidate)
         return candidate
 
