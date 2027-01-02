@@ -3,7 +3,7 @@ from pathlib import Path
 # Import environment-dependent paths
 try:
     from .paths import (ANALYZER_DIR, PARAM_DIR, DATA_DIR, OUTPUT_DIR, SCRATCH_DIR, DECODE_DIR,
-                        BACKUP_DIR, WORK_DIR)
+                        BACKUP_DIR, WORK_DIR, DISPOSABLE_ROOT)
 except ImportError:
     raise ImportError(
         "common/lib/paths.py not found. "
