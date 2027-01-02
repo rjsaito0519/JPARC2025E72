@@ -126,19 +126,21 @@ def _check_scope_declaration(doc: dict, scope: str) -> None:
         raise PolicyError("formal output is not marked as the final stage")
 
 
-def _check_event_limits(value: object, where: str = "runlist") -> None:
-    """Fail closed on explicit finite event/entry caps in effective YAML."""
+def _check_event_limits(value: object, where: str = "runlist", *, study: bool = False) -> None:
+    """Allow explicit event caps only for an isolated study."""
     if isinstance(value, dict):
         for key, child in value.items():
             normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
             if normalized in {re.sub(r"[^a-z0-9]", "", item) for item in EVENT_LIMIT_KEYS}:
-                if isinstance(child, bool) or not isinstance(child, (int, float)) or child > 0:
+                if type(child) is not int:
+                    raise PolicyError(f"event/entry limit must be an integer: {where}.{key}")
+                if not study and child > 0:
                     raise PolicyError(f"explicit event/entry limit is not allowed for full-statistics scope: {where}.{key}")
-            _check_event_limits(child, f"{where}.{key}")
+            _check_event_limits(child, f"{where}.{key}", study=study)
     elif isinstance(value, list):
         for index, child in enumerate(value):
-            _check_event_limits(child, f"{where}[{index}]")
-    elif isinstance(value, str) and where.endswith(".option"):
+            _check_event_limits(child, f"{where}[{index}]", study=study)
+    elif not study and isinstance(value, str) and where.endswith(".option"):
         if re.search(
             r"(?:^|\s)--?(?:max[-_]?events?|n[-_]?events?|events?[-_]?limit|entry[-_]?limit)"
             r"(?:=|\s+)\s*[1-9][0-9]*(?:\s|$)", value, re.IGNORECASE
@@ -187,7 +189,9 @@ def _verify_formal_approval(run: int, lane: str | None) -> None:
         )
 
 
-def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | None = None, generation: str | None = None, collect_run_errors: bool = False) -> dict:
+def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | None = None,
+                    generation: str | None = None, collect_run_errors: bool = False,
+                    _rendered: str | None = None) -> dict:
     """Validate paths and scope without writing files or starting a decode."""
     if (calib and study is not None) or (calib and generation is None) or (not calib and generation is not None):
         raise PolicyError("--calib requires --generation; generation cannot be combined with --study or formal scope")
@@ -197,7 +201,7 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
         raise PolicyError("study CASE must be a simple name without path components")
     source = Path(runlist).expanduser().resolve(strict=True)
     try:
-        doc = load_runlist_yaml(source.read_text(encoding="utf-8"))
+        doc = load_runlist_yaml(source.read_text(encoding="utf-8") if _rendered is None else _rendered)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise PolicyError(f"cannot read effective runlist: {type(exc).__name__}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("RUN"), dict) or not doc["RUN"]:
@@ -214,7 +218,7 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
 
     scope = "study" if study is not None else "calib" if calib else "formal"
     _check_scope_declaration(doc, scope)
-    _check_event_limits(doc)
+    _check_event_limits(doc, study=scope == "study")
     rows = []
     errors = []
     seen_roots = set()
@@ -413,17 +417,8 @@ def main(argv: list[str] | None = None) -> int:
             entry["root"] = str(Path(os.path.abspath(base)) / old_root.name)
         rendered = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
         # Re-parse and validate the exact YAML sent to stdout before exposing it.
-        import tempfile
-        scratch = Path(os.environ.get("TMPDIR", "")).resolve(strict=True)
-        import getpass
-        allowed = (Path("/group/had/sks/Users") / getpass.getuser() / "tmp").resolve(strict=True)
-        if not os.environ.get("TMPDIR") or allowed not in scratch.parents or not scratch.is_dir() or scratch.stat().st_uid != os.getuid() or scratch.stat().st_mode & 0o027:
-            raise PolicyError("TMPDIR must name an existing task-specific directory")
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yml", dir=scratch) as handle:
-            handle.write(rendered)
-            handle.flush()
-            os.chmod(handle.name, 0o640)
-            inspect_runlist(handle.name, calib=args.calib, study=args.study, generation=args.generation)
+        inspect_runlist(source, calib=args.calib, study=args.study, generation=args.generation,
+                        _rendered=rendered)
     except (OSError, PolicyError, ValueError) as exc:
         print(f"e72-decode: REFUSED: {exc}", file=sys.stderr)
         return 2

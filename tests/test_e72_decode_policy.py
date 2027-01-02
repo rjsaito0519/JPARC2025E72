@@ -116,6 +116,33 @@ class E72DecodePolicyTests(unittest.TestCase):
             plan = policy.inspect_runlist(self.runlist)
         self.assertEqual(str(root), plan["rows"][0]["root"])
 
+    def test_partial_study_plan_is_checked_without_tempfile(self):
+        import io
+        from contextlib import redirect_stdout
+
+        root = self.base / "disposable_root" / "probe" / "run01234" / "run01234_TPC.root"
+        self.write(root, "study", "run01234_tpchit:")
+        doc = yaml.safe_load(self.runlist.read_text(encoding="utf-8"))
+        del doc["E72_DECODE_POLICY"]
+        doc["DEFAULT"] = {"nevents": 250}
+        self.runlist.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        original = self.runlist.read_bytes()
+        output = io.StringIO()
+        with patch("tempfile.NamedTemporaryFile", side_effect=AssertionError("temporary write")), redirect_stdout(output):
+            rc = policy.main([str(self.runlist), "--study", "probe", "--plan"])
+        self.assertEqual(rc, 0)
+        planned = yaml.safe_load(output.getvalue())
+        self.assertEqual(planned["DEFAULT"]["nevents"], 250)
+        self.assertEqual(next(iter(planned["RUN"].values()))["root"], str(root))
+        self.assertEqual(self.runlist.read_bytes(), original)
+        self.assertFalse(root.exists())
+        for kwargs in ({}, {"calib": True, "generation": "g1"}):
+            with self.assertRaisesRegex(policy.PolicyError, "event/entry limit"):
+                policy.inspect_runlist(self.runlist, **kwargs)
+        for invalid in (True, 1.5, float("nan"), "250"):
+            with self.assertRaisesRegex(policy.PolicyError, "integer"):
+                policy._check_event_limits({"RUN": [{"nevents": invalid}]}, study=True)
+
     def test_analyzer_run_and_workdir_are_unambiguous(self):
         root = self.scratch / "run01234" / "g1" / "run01234_Hodo_hdphc_Pi.root"
         self.write(root, "calib")
