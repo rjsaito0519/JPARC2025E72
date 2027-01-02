@@ -37,9 +37,64 @@ def _alias_name(root_name: str) -> str | None:
     return f"{run_tag}_{prefix}.root"
 
 
-def _lexical_target(link: Path) -> Path:
-    raw = os.readlink(link)
+def _open_inventory_dir(path: Path) -> int:
+    """Open each component without ever traversing a symlink."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("inventory requires absolute paths without '..'")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _regular_roots(run_dir: Path, run: int) -> list[Path]:
+    try:
+        fd = _open_inventory_dir(run_dir)
+    except FileNotFoundError:
+        return []
+    try:
+        roots = []
+        for name in sorted(os.listdir(fd)):
+            match = _ROOT_RUN.fullmatch(name)
+            if match and int(match.group(1)) == run:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    roots.append(run_dir / name)
+        return roots
+    finally:
+        os.close(fd)
+
+
+def _alias_info(alias: Path):
+    fd = _open_inventory_dir(alias.parent)
+    try:
+        mode = os.stat(alias.name, dir_fd=fd, follow_symlinks=False).st_mode
+        raw = os.readlink(alias.name, dir_fd=fd) if stat.S_ISLNK(mode) else None
+        return mode, raw
+    finally:
+        os.close(fd)
+
+
+def _lexical_target(link: Path, raw: str) -> Path | None:
     target = Path(raw)
+    # A leading ../ can refer to a sibling tree. Once a named directory
+    # occurs, collapsing .. could hide an intervening symlink or missing path.
+    if raw.endswith(("/", "/.")) or target.name == "..":
+        return None
+    named = False
+    for part in target.parts:
+        if part == "..":
+            if named:
+                return None
+        elif part != target.anchor:
+            named = True
     if not target.is_absolute():
         target = link.parent / target
     return Path(os.path.abspath(target))
@@ -53,17 +108,7 @@ def inventory(runs: list[int], data_dir: Path | None = None, decode_dir: Path | 
     for run in runs:
         run_tag = f"run{run:05d}"
         run_dir = decode_dir / run_tag
-        roots = []
-        try:
-            run_dir_mode = run_dir.lstat().st_mode
-        except FileNotFoundError:
-            run_dir_mode = 0
-        if stat.S_ISDIR(run_dir_mode):
-            for entry in sorted(run_dir.iterdir(), key=lambda p: p.name):
-                if _ROOT_RUN.fullmatch(entry.name) and int(_ROOT_RUN.fullmatch(entry.name).group(1)) == run:
-                    mode = entry.lstat().st_mode
-                    if stat.S_ISREG(mode):
-                        roots.append(entry)
+        roots = _regular_roots(run_dir, run)
         row = {"run": run, "formal_dir": str(run_dir), "roots": [], "status": "ok"}
         for root in roots:
             alias_name = _alias_name(root.name)
@@ -73,7 +118,7 @@ def inventory(runs: list[int], data_dir: Path | None = None, decode_dir: Path | 
             alias = data_dir / alias_name
             result = {"root": str(root), "alias": str(alias), "particle": _particle(root.name), "origin": "UNKNOWN"}
             try:
-                alias_mode = alias.lstat().st_mode
+                alias_mode, raw = _alias_info(alias)
             except FileNotFoundError:
                 result["status"] = "missing_symlink"
             else:
@@ -82,21 +127,38 @@ def inventory(runs: list[int], data_dir: Path | None = None, decode_dir: Path | 
                 elif not stat.S_ISLNK(alias_mode):
                     result["status"] = "unexpected_alias_type"
                 else:
-                    target = _lexical_target(alias)
+                    target = _lexical_target(alias, raw)
+                    if target is None:
+                        result["status"] = "broken_or_unknown_target"
+                        result["reason"] = "ambiguous_link_path"
+                        row["roots"].append(result)
+                        continue
                     result["target"] = str(target)
                     if target.parent != run_dir or not target.name.startswith(run_tag + "_") or not target.name.endswith(".root"):
                         result["status"] = "out_of_range"
                     elif target == root:
                         result["status"] = "matched"
                         result["origin"] = "formal_root"
-                    elif target in [decode_dir / run_tag / p.name for p in roots]:
-                        result["status"] = "particle_mismatch"
-                        result["target_particle"] = _particle(target.name)
+                    elif target in roots:
+                        particle = result["particle"]
+                        other = _particle(target.name)
+                        result["target_particle"] = other
+                        result["status"] = "broken_or_unknown_target"
+                        if _alias_name(target.name) != alias_name:
+                            result["reason"] = "component_mismatch"
+                        elif particle is None or other is None:
+                            result["reason"] = "particle_unknown"
+                        elif particle.casefold() != other.casefold():
+                            result["status"] = "particle_mismatch"
+                        else:
+                            result["reason"] = "different_root_same_particle"
                     else:
                         result["status"] = "broken_or_unknown_target"
             row["roots"].append(result)
-        # A normal file at the alias implied by an enumerated ROOT is reported above.
-        if not roots:
+        # A matched alias proves link correspondence only, never approval.
+        row["matched_count"] = sum(item["status"] == "matched" for item in row["roots"])
+        row["unresolved_count"] = len(row["roots"]) - row["matched_count"]
+        if not roots or row["unresolved_count"]:
             row["status"] = "UNKNOWN"
             row["origin"] = "UNKNOWN"
         rows.append(row)
