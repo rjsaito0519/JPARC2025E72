@@ -1,6 +1,9 @@
 """Quota failures must never truncate published calibration parameters."""
+import datetime
 import errno
+import grp
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -28,7 +31,7 @@ class AtomicParameterTests(unittest.TestCase):
         before = self.target.read_bytes()
         backup = self.base / "backup"
         with patch.object(param.config, "BACKUP_DIR", backup):
-            with patch.object(param.os, "fsync", side_effect=OSError(errno.EDQUOT, "quota")):
+            with patch.object(param.os, "fsync", side_effect=[None, OSError(errno.EDQUOT, "quota")]):
                 pf = param.ParamFile(self.target)
                 pf.update({"101-0-0": [123]}, key_len=3, start_col=3)
                 with self.assertRaises(OSError):
@@ -37,6 +40,48 @@ class AtomicParameterTests(unittest.TestCase):
         copies = [p for p in backup.rglob("*") if p.is_file()]
         self.assertEqual(1, len(copies))
         self.assertEqual(before, copies[0].read_bytes())
+
+    def test_backup_permissions_and_collision_protection(self):
+        self.target.write_text("original parameter\n")
+        self.target.chmod(0o640)
+        backup_root = self.base / "backup"
+        fixed = datetime.datetime(2027, 1, 2, 3, 4, 5, 678000)
+
+        class FixedDateTime:
+            @classmethod
+            def now(cls):
+                return fixed
+
+        with patch.object(param.config, "BACKUP_DIR", backup_root):
+            with patch.object(param, "datetime", SimpleNamespace(datetime=FixedDateTime)):
+                first = param.backup_file(self.target)
+                self.target.write_text("new parameter\n")
+                with self.assertRaises(FileExistsError):
+                    param.backup_file(self.target)
+                executable = self.base / "executable_param"
+                executable.write_text("parameter\n")
+                executable.chmod(0o740)
+                executable_copy = param.backup_file(executable)
+
+        gid = grp.getgrnam("had_sks").gr_gid
+        self.assertEqual(b"original parameter\n", first.read_bytes())
+        self.assertEqual(0o640, first.stat().st_mode & 0o777)
+        self.assertEqual(0o740, executable_copy.stat().st_mode & 0o777)
+        self.assertEqual(gid, first.stat().st_gid)
+        for directory in (backup_root, backup_root / "param_history", first.parent):
+            info = directory.stat()
+            self.assertEqual(gid, info.st_gid)
+            self.assertEqual(0, info.st_mode & 0o007)
+            self.assertEqual(0o050, info.st_mode & 0o050)
+
+    def test_backup_rejects_group_inaccessible_root_without_fallback(self):
+        self.target.write_text("original parameter\n")
+        backup_root = self.base / "backup"
+        backup_root.mkdir(mode=0o700)
+        with patch.object(param.config, "BACKUP_DIR", backup_root):
+            with self.assertRaises(PermissionError):
+                param.backup_file(self.target)
+        self.assertFalse((backup_root / "param_history").exists())
 
     def test_replace_failure_preserves_existing_target(self):
         self.target.write_text("unchanged")

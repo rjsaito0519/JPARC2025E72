@@ -11,6 +11,7 @@ OUTPUT_DIR = Path("/home/had/sryuta/JPARC2025E72/results")
 SCRATCH_DIR = DATA_DIR / "scratch_root"
 DECODE_DIR = DATA_DIR / "root"
 
-# Backups of params before they are overwritten, and scratch work (numbers, throw-away copies)
-BACKUP_DIR = Path("/group/had/sks/Users/sryuta/backup")
+# Root for the single shared Param history under calibration results.
+# common.lib.param writes only below BACKUP_DIR / "param_history".
+BACKUP_DIR = DATA_DIR / "myanalysis" / "results" / "calib"
 WORK_DIR = Path("/group/had/sks/Users/sryuta/tmp")

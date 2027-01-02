@@ -1,9 +1,11 @@
 import datetime
 import fcntl
+import grp
 import os
 import secrets
-import stat
 import shutil
+import stat
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -49,17 +51,114 @@ def exclusive_param_lock(path, *, timeout_s=600.0):
             lock_file.close()
 
 
+def _acl_entries(path):
+    result = subprocess.run(
+        ["getfacl", "-cp", str(path)], check=True, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def _verify_history_directory(path, gid):
+    path = Path(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    mode = stat.S_IMODE(info.st_mode)
+    if (not stat.S_ISDIR(info.st_mode) or path.is_symlink() or info.st_gid != gid
+            or mode & 0o050 != 0o050 or mode & 0o027):
+        raise PermissionError(f"unsafe Param history directory: {path}")
+    if not os.access(path, os.R_OK | os.X_OK):
+        raise PermissionError(f"Param history directory is not readable/traversable: {path}")
+    if _acl_entries(path) != {"user::rwx", "group::r-x", "other::---"}:
+        raise PermissionError(f"unexpected ACL on Param history directory: {path}")
+    return True
+
+
+def _ensure_history_directory(path, gid):
+    path = Path(path)
+    if _verify_history_directory(path, gid):
+        return
+    for parent in reversed(path.parents):
+        if not parent.is_dir() or not os.access(parent, os.X_OK):
+            raise PermissionError(f"Param history parent is not traversable: {parent}")
+    try:
+        path.mkdir(mode=0o2750)
+    except FileExistsError:
+        _verify_history_directory(path, gid)
+        return
+    try:
+        os.chown(path, -1, gid)
+        subprocess.run(["setfacl", "-b", "-k", str(path)], check=True)
+        os.chmod(path, 0o2750)
+        _verify_history_directory(path, gid)
+    except Exception:
+        try:
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+        except OSError:
+            pass
+        raise
+
+
+def _verify_history_file(path, gid, mode):
+    info = Path(path).lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_gid != gid
+            or stat.S_IMODE(info.st_mode) != mode):
+        raise PermissionError(f"unsafe Param history file: {path}")
+    expected_owner = "rwx" if mode & 0o100 else "rw-"
+    if _acl_entries(path) != {f"user::{expected_owner}", "group::r--", "other::---"}:
+        raise PermissionError(f"unexpected ACL on Param history file: {path}")
+
+
 def backup_file(path):
-    """Copy path to BACKUP_DIR/param_history/<date>/<name>.<time> before it is overwritten; the copy, or None.
-    (Not BACKUP_DIR/param: that directory is an rsync --delete mirror of param/ and loses anything else.)"""
+    """Save a collision-protected copy under the single shared Param history root."""
     path = Path(path)
     if not path.exists():
         return None
+    gid = grp.getgrnam("had_sks").gr_gid
+    root = Path(config.BACKUP_DIR)
+    history = root / "param_history"
     now = datetime.datetime.now()
-    dst = config.BACKUP_DIR / "param_history" / f"{now:%Y%m%d}" / f"{path.name}.{now:%H%M%S}.{now.microsecond // 1000:03d}"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(path, dst)
-    print(f"backup: {dst}")
+    day = history / f"{now:%Y%m%d}"
+    for directory in (root, history, day):
+        _ensure_history_directory(directory, gid)
+
+    src_mode = path.stat().st_mode
+    file_mode = 0o740 if src_mode & stat.S_IXUSR else 0o640
+    name = f"{path.name}.{now:%H%M%S}.{now.microsecond // 1000:03d}"
+    dst = day / name
+    staged = day / f".{name}.write_{secrets.token_hex(8)}"
+    fd = None
+    linked = False
+    try:
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_mode)
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, file_mode)
+        with os.fdopen(fd, "wb") as output:
+            fd = None
+            with path.open("rb") as source:
+                shutil.copyfileobj(source, output)
+            output.flush()
+            os.fsync(output.fileno())
+        subprocess.run(["setfacl", "-b", str(staged)], check=True)
+        os.chown(staged, -1, gid)
+        os.chmod(staged, file_mode)
+        _verify_history_file(staged, gid, file_mode)
+        os.link(staged, dst)
+        linked = True
+        staged.unlink()
+        _verify_history_file(dst, gid, file_mode)
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        if staged.exists():
+            staged.unlink()
+        if linked and dst.exists():
+            dst.unlink()
+        raise
+    print(f"param history: {dst}")
     return dst
 
 

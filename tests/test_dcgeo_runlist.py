@@ -21,6 +21,7 @@ class DcgeoRunlistTests(unittest.TestCase):
         paths["BACKUP_DIR"] = root / "backup"
         for directory in paths.values():
             directory.mkdir(parents=True, exist_ok=True)
+        paths["BACKUP_DIR"].chmod(0o2750)
         self.addCleanup(patch.stopall)
         patch.multiple(create.config, **paths, SUB_DIR='e72').start()
         self.template = paths['PARAM_DIR']/'DCGEO/example/DCGeomParam_e72_example'
