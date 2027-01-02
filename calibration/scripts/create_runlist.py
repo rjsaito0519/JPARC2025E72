@@ -17,7 +17,7 @@ project_root = Path(__file__).resolve().parent.parent.parent
 sys.path.append(str(project_root))
 
 from common.lib import calib_binary_pin, calib_hodo_binding, calib_runlist, config, hodo_group, runlist_names
-from common.lib.param import backup_file
+from common.lib.param import _atomic_parameter_bytes, backup_file
 
 SCRATCH_RUNLIST_DIR = "scratch"
 BEAM_GEANT4_DIR = Path("/group/had/sks/Users/sryuta/BeamE72Geant4")
@@ -172,7 +172,7 @@ def set_central_momentum(path, mom):
     updated = "".join(out)
     if updated != original:
         backup_file(path)
-        path.write_text(updated)
+        _atomic_parameter_bytes(path, updated.encode("utf-8"))
 
 
 def check_cobo_consistency():
