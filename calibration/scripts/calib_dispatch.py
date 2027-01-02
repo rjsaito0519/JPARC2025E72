@@ -631,18 +631,21 @@ def step_cmd(name, opts, cfg, dry_run):
 
 
 #_____________________________________________________________________________
-def write_state(run, payload, *, lane=None):
+def write_state(run, payload, *, lane=None, completing=False):
     path = state_path(run, lane=lane)
     path.parent.mkdir(parents=True, exist_ok=True)
     from common.lib import calib_recovery
     with locked_path(path):
-        if payload.get("status") in ("running", "stopped"):
+        if completing or payload.get("status") in ("running", "stopped"):
             # Fresh step payloads do not include the preceding decision. Never copy
             # approval status or QA inputs into the new scratch generation.
             previous = read_state_file(path) if path.is_file() else None
             payload = dict(payload)
             payload.pop("last_approval_event", None)
-            if isinstance(previous, dict) and previous.get("status") in ("approved", "running", "stopped"):
+            sources = ("running", "stopped") if completing else (
+                "approved", "running", "stopped", calib_approval.STATUS_AWAITING,
+            )
+            if isinstance(previous, dict) and previous.get("status") in sources:
                 event = previous.get("last_approval_event")
                 if isinstance(event, dict) and event.get("event") == "approve":
                     payload["last_approval_event"] = event
@@ -1339,7 +1342,7 @@ def mark_awaiting_final(run, payload, *, automatic=False):
     payload.pop("approval", None)
     payload["updated_at"] = utc_now()
     # Preserve plan/hold/steps already on payload; ensure subject can be built.
-    write_state(run, payload)
+    write_state(run, payload, completing=True)
     sync_hodo_group_status(
         run, payload, "awaiting_final_approval", exit_code=payload.get("rc"),
     )

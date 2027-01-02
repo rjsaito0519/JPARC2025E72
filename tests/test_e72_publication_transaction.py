@@ -93,7 +93,7 @@ class PublicationTransactionTests(unittest.TestCase):
                 decision = dict(event="approve", event_id="qa1", lane=lane, via="slack", user_id="fixture",
                                 subject_sha=pins[lane], suffix="Pi", at="2026-12-01T00:00:00Z")
                 journal.write_text(json.dumps(decision) + "\n", encoding="utf-8")
-                for status in ("running", "stopped"):
+                for status in ("running", "stopped", qa.STATUS_AWAITING):
                     path.write_text(json.dumps(dict(status=status, last_approval_event=decision)), encoding="utf-8")
                     self.assertEqual(promotion.resolve_beam(self.doc, self.history)["transaction"], result["transaction"])
                 with journal.open("a", encoding="utf-8") as stream:

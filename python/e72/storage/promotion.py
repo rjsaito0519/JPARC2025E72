@@ -124,7 +124,8 @@ def verify_slack_beam(document: dict, *, check_content: bool = True, adopted: bo
         raw = path.read_bytes()
         snapshots[path] = raw
         state = json.loads(raw)
-        if adopted and isinstance(state, dict) and state.get("status") in ("running", "stopped"):
+        if adopted and isinstance(state, dict) and state.get("status") in (
+                "running", "stopped", qa.STATUS_AWAITING):
             # A scratch rerun cannot authorize a switch. Retain only the pinned decision.
             event = state.get("last_approval_event")
             _need(not state.get("hold") and not state.get("unverified") and isinstance(event, dict)

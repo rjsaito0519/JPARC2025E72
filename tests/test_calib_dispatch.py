@@ -1011,6 +1011,18 @@ p.write_text(json.dumps(st) + '\\n')
         self.assertEqual(state['hold']['reason'], 'mid-chain flag')
         self.assertFalse((self.root / 'next').exists())
 
+    def test_rerun_carries_review_record_but_requires_new_approval(self):
+        self.run_to_awaiting(steps=self.SEQ_STEPS)
+        self.seed_subject_files(hodo=True, dc=True)
+        result = self.dispatch_extra("approve", "--note", "original")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        event = self.read_primary_state()["last_approval_event"]
+        self.run_to_awaiting(steps=self.SEQ_STEPS)
+        state = self.read_primary_state()
+        self.assertEqual(state["status"], "awaiting_final_approval")
+        self.assertNotIn("approval", state)
+        self.assertEqual(state["last_approval_event"], event)
+
     def test_dispatch_replays_missing_approval_and_revoke_once(self):
         self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)
         self.seed_subject_files(hodo=True, dc=True)
