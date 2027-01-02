@@ -9,6 +9,7 @@ receipt for these facts.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -157,7 +158,7 @@ def _verify_formal_approval(run: int, lane: str | None) -> None:
         )
 
 
-def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | None = None, generation: str | None = None) -> dict:
+def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | None = None, generation: str | None = None, collect_run_errors: bool = False) -> dict:
     """Validate paths and scope without writing files or starting a decode."""
     if (calib and study is not None) or (calib and generation is None) or (not calib and generation is not None):
         raise PolicyError("--calib requires --generation; generation cannot be combined with --study or formal scope")
@@ -176,75 +177,100 @@ def inspect_runlist(runlist: str | Path, *, calib: bool = False, study: str | No
     if not workdir.is_absolute():
         workdir = source.parent / workdir
     workdir = Path(os.path.abspath(workdir))
+    if collect_run_errors and not workdir.is_dir():
+        raise PolicyError(f"common WORKDIR is not a directory: {workdir}")
+    defaults = doc.get("DEFAULT") if isinstance(doc.get("DEFAULT"), dict) else {}
+    if collect_run_errors and defaults.get("bin") is not None:
+        _check_input(defaults["bin"], workdir, "common default binary", executable=True)
 
     scope = "study" if study is not None else "calib" if calib else "formal"
     _check_scope_declaration(doc, scope)
     _check_event_limits(doc)
     rows = []
+    errors = []
     seen_roots = set()
     for key, entry in doc["RUN"].items():
-        if not isinstance(entry, dict) or "root" not in entry:
-            raise PolicyError(f"RUN entry {key!r} must be a mapping with root")
-        run = _run_number(key, entry)
-        defaults = doc.get("DEFAULT") if isinstance(doc.get("DEFAULT"), dict) else {}
-        binary = _check_input(entry.get("bin", defaults.get("bin")), workdir,
-                              f"binary for {key}", executable=True)
-        conf = _check_input(entry.get("conf"), workdir, f"conf for {key}")
-        data_value = entry.get("data")
-        if data_value is not None:
-            _check_input_run_match(str(_abs(data_value, workdir)), run, "input data")
-        conf_value = entry.get("conf")
-        if conf_value is not None:
-            _check_input_run_match(str(_abs(conf_value, workdir)), run, "conf")
-        data = _check_input(data_value, workdir, f"input data for {key}")
-        unit = entry.get("unit")
-        if not isinstance(unit, int) or isinstance(unit, bool) or unit <= 0:
-            raise PolicyError(f"runlist unit must be a positive integer for {key}")
-        root = _abs(entry["root"], workdir)
-        run_tag = f"run{run:05d}"
-        if scope == "formal":
-            base = Path(config.DECODE_DIR) / run_tag
-            expected_parent = base
-            # Refuse stage or scratch labels even if a path happens to look canonical.
-            label = str(entry.get("label", key)).lower()
-            if any(word in label for word in ("_tdc", "_drift", "_hdprm", "_t0")):
-                raise PolicyError(f"formal output contains a non-final stage label: {key}")
-        elif scope == "calib":
-            base = Path(config.SCRATCH_DIR) / run_tag / str(generation)
-            expected_parent = base
-        else:
-            base = Path(config.DISPOSABLE_ROOT) / str(study) / run_tag
-            expected_parent = base
-        base = Path(os.path.abspath(base))
-        if not _inside(root, base) or root.parent != expected_parent:
-            raise PolicyError(f"ROOT path escapes selected {scope} directory: {root}")
-        if root.name != f"{run_tag}_{root.name.split('_', 1)[-1]}" or not root.name.endswith(".root"):
-            raise PolicyError(f"unexpected ROOT filename for {run_tag}: {root.name}")
-        if str(root) in seen_roots:
-            raise PolicyError(f"runlist maps multiple entries to the same ROOT output: {root}")
-        seen_roots.add(str(root))
-        state = _status(root)
-        if state != "missing":
-            raise PolicyError(f"output target is already present ({state}); preserving it: {root}")
-        # Inspect all ancestors so an intermediate symlink cannot redirect a
-        # lexically in-scope path outside the selected storage tree.
-        parent = root.parent
-        while True:
-            status = _status(parent)
-            if status not in ("missing", "directory"):
-                raise PolicyError(f"output parent is not a real directory: {parent}")
-            if parent == parent.parent:
-                break
-            parent = parent.parent
-        lane = _lane_for_binary(binary)
-        if scope == "formal":
-            _verify_formal_approval(run, lane)
-        rows.append({"run": run, "key": str(key), "root": str(root), "state": state,
-                     "binary": binary, "conf": conf, "data": data, "unit": unit, "lane": lane})
+        try:
+            row = _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_roots)
+            rows.append(row)
+        except PolicyError as exc:
+            message = str(exc)
+            global_failure = any(token in message.lower() for token in (
+                "root path", "output target", "output parent", "same root output",
+                "selected ", "directory", "storage", "unexpected root filename",
+                "non-final stage label",
+            ))
+            if not collect_run_errors or global_failure:
+                raise
+            errors.append({"key": str(key), "reason": message, "retry": True})
 
+    if collect_run_errors:
+        return {"runlist": str(source), "scope": scope, "rows": rows, "errors": errors,
+                "retry_runs": [item["key"] for item in errors], "writes_performed": False,
+                "execution": "disabled; check only"}
     return {"runlist": str(source), "scope": scope, "rows": rows, "writes_performed": False,
             "execution": "disabled; dry-run only"}
 
+
+def _inspect_run_entry(key, entry, doc, workdir, scope, study, generation, seen_roots):
+    if not isinstance(entry, dict) or "root" not in entry:
+        raise PolicyError(f"RUN entry {key!r} must be a mapping with root")
+    run = _run_number(key, entry)
+    defaults = doc.get("DEFAULT") if isinstance(doc.get("DEFAULT"), dict) else {}
+    binary = _check_input(entry.get("bin", defaults.get("bin")), workdir,
+                          f"binary for {key}", executable=True)
+    conf = _check_input(entry.get("conf"), workdir, f"conf for {key}")
+    data_value = entry.get("data")
+    if data_value is not None:
+        _check_input_run_match(str(_abs(data_value, workdir)), run, "input data")
+    conf_value = entry.get("conf")
+    if conf_value is not None:
+        _check_input_run_match(str(_abs(conf_value, workdir)), run, "conf")
+    data = _check_input(data_value, workdir, f"input data for {key}")
+    unit = entry.get("unit")
+    if not isinstance(unit, int) or isinstance(unit, bool) or unit <= 0:
+        raise PolicyError(f"runlist unit must be a positive integer for {key}")
+    root = _abs(entry["root"], workdir)
+    run_tag = f"run{run:05d}"
+    if scope == "formal":
+        base = Path(config.DECODE_DIR) / run_tag
+        expected_parent = base
+        # Refuse stage or scratch labels even if a path happens to look canonical.
+        label = str(entry.get("label", key)).lower()
+        if any(word in label for word in ("_tdc", "_drift", "_hdprm", "_t0")):
+            raise PolicyError(f"formal output contains a non-final stage label: {key}")
+    elif scope == "calib":
+        base = Path(config.SCRATCH_DIR) / run_tag / str(generation)
+        expected_parent = base
+    else:
+        base = Path(config.DISPOSABLE_ROOT) / str(study) / run_tag
+        expected_parent = base
+    base = Path(os.path.abspath(base))
+    if not _inside(root, base) or root.parent != expected_parent:
+        raise PolicyError(f"ROOT path escapes selected {scope} directory: {root}")
+    if root.name != f"{run_tag}_{root.name.split('_', 1)[-1]}" or not root.name.endswith(".root"):
+        raise PolicyError(f"unexpected ROOT filename for {run_tag}: {root.name}")
+    if str(root) in seen_roots:
+        raise PolicyError(f"runlist maps multiple entries to the same ROOT output: {root}")
+    seen_roots.add(str(root))
+    state = _status(root)
+    if state != "missing":
+        raise PolicyError(f"output target is already present ({state}); preserving it: {root}")
+    # Inspect all ancestors so an intermediate symlink cannot redirect a
+    # lexically in-scope path outside the selected storage tree.
+    parent = root.parent
+    while True:
+        status = _status(parent)
+        if status not in ("missing", "directory"):
+            raise PolicyError(f"output parent is not a real directory: {parent}")
+        if parent == expected_parent or parent == parent.parent:
+            break
+        parent = parent.parent
+    lane = _lane_for_binary(binary)
+    if scope == "formal":
+        _verify_formal_approval(run, lane)
+    return {"run": run, "key": str(key), "root": str(root), "state": state,
+            "binary": binary, "conf": conf, "data": data, "unit": unit, "lane": lane}
 
 def format_plan(plan: dict) -> str:
     lines = [f"scope={plan['scope']}", f"runlist={plan['runlist']}"]
@@ -264,10 +290,17 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--calib", action="store_true", help="full-statistics calibration scratch output")
     mode.add_argument("--study", metavar="CASE", help="partial-statistics disposable study output")
     parser.add_argument("--generation", metavar="NAME", help="required with --calib; isolate a calibration generation")
-    parser.add_argument("--plan", "--dry-run", action="store_true", required=True,
-                        help="print the reassigned YAML plan; never submits or starts a decode")
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--plan", "--dry-run", action="store_true",
+                         help="print the reassigned YAML plan; never submits or starts a decode")
+    actions.add_argument("--check", action="store_true", help="check all runs and emit JSON retry details")
     args = parser.parse_args(argv)
     try:
+        if args.check:
+            result = inspect_runlist(args.runlist, calib=args.calib, study=args.study,
+                                     generation=args.generation, collect_run_errors=True)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if not result["errors"] else 1
         source = Path(args.runlist).expanduser().resolve(strict=True)
         doc = yaml.safe_load(source.read_text(encoding="utf-8"))
         if not isinstance(doc, dict) or not isinstance(doc.get("RUN"), dict) or not doc["RUN"]:
