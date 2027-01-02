@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Read-only E72 decode coverage evidence checker."""
+from pathlib import Path
+import sys
+
+repo = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(repo / "python"))
+from e72.decode.coverage import main
+
+raise SystemExit(main())
