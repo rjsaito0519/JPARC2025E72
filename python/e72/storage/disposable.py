@@ -12,6 +12,13 @@ def _open_dir(name, parent=None):
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
 
 
+def _check_directory(fd, before, relative, errors):
+    # An unchanged directory does not prove that files are idle or jobs have ended.
+    after = os.fstat(fd)
+    if (before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+        errors.append({"path": str(relative), "error": "DirectoryChanged", "errno": None})
+
+
 def _count(parent, name, device, totals, relative, seen, errors):
     run = None
     start = len(errors)
@@ -45,6 +52,7 @@ def _count(parent, name, device, totals, relative, seen, errors):
                     raise OSError("directory changed during inventory")
                 for entry in sorted(os.listdir(child)):
                     _count(child, entry, device, totals, relative / entry, seen, errors)
+                _check_directory(child, info, relative, errors)
             finally:
                 os.close(child)
             return
@@ -73,7 +81,8 @@ def inventory(data_dir, disposable_root):
             child = _open_dir(part, fd)
             os.close(fd)
             fd = child
-        device = os.fstat(fd).st_dev
+        root_info = os.fstat(fd)
+        device = root_info.st_dev
         rows, errors, seen = [], [], set()
         for name in sorted(os.listdir(fd)):
             row = dict(name=name, runs=[], files=0, logical_bytes=0, allocated_bytes=0,
@@ -81,6 +90,7 @@ def inventory(data_dir, disposable_root):
                        skip_reasons=dict(other_device=0, symlink=0, special_file=0))
             _count(fd, name, device, row, Path(name), seen, errors)
             rows.append(row)
+        _check_directory(fd, root_info, Path("."), errors)
         return {"root": str(root), "entries": rows, "deleted": 0,
                 "complete": not errors, "errors": errors,
                 "allocation_basis": "regular files, hard links counted at first sorted path only",

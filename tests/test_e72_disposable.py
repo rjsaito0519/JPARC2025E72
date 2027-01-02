@@ -15,6 +15,33 @@ from python.e72.storage import disposable
 
 
 class DisposableTests(unittest.TestCase):
+    def test_directory_changes_make_inventory_incomplete(self):
+        from types import SimpleNamespace
+
+        def directory(inode, stamp=1):
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=1, st_ino=inode,
+                                   st_mtime_ns=stamp, st_ctime_ns=stamp)
+
+        for changed in (None, 1, 2, 3):
+            with self.subTest(changed=changed):
+                root, case, run = (directory(i) for i in (1, 2, 3))
+                def after(info):
+                    return directory(info.st_ino, 2) if info.st_ino == changed else info
+
+                stats = [root, case, run, after(run), after(case), after(root)]
+                with patch.object(disposable, "_open_dir", return_value=9), \
+                     patch.object(os, "close"), patch.object(os, "fstat", side_effect=stats), \
+                     patch.object(os, "stat", side_effect=[case, run]), \
+                     patch.object(os, "listdir", side_effect=[["scan"], ["run02710"], []]):
+                    report = disposable.inventory("/data", "/data/disposable_root")
+                self.assertEqual(report["complete"], changed is None)
+                self.assertEqual(report["deleted"], 0)
+                item = report["entries"][0]["runs"][0]
+                self.assertEqual(item["job_state"], "unknown")
+                self.assertEqual(item["complete"], changed != 3)
+                paths = {None: [], 1: ["."], 2: ["scan"], 3: ["scan/run02710"]}
+                self.assertEqual([e["path"] for e in report["errors"]], paths[changed])
+
     def test_execute_stops_before_scan(self):
         with patch.object(disposable, "inventory") as scan, contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as stop:
@@ -122,6 +149,8 @@ class DisposableTests(unittest.TestCase):
             first = root / "study/run01234"
             first.mkdir(parents=True)
             (first.parent / "run01235").mkdir()
+            # Ensure the rename changes mtime even on coarse timestamp filesystems.
+            os.utime(first.parent, (1, 1))
             real_open = disposable._open_dir
 
             def replace_run(name, parent=None):
@@ -134,7 +163,8 @@ class DisposableTests(unittest.TestCase):
             with patch.object(disposable, "_open_dir", side_effect=replace_run):
                 report = disposable.inventory(data, root)
             self.assertFalse(report["complete"])
-            self.assertEqual([e["path"] for e in report["errors"]], ["study/run01234"])
+            self.assertEqual([(e["path"], e["error"]) for e in report["errors"]],
+                             [("study/run01234", "OSError"), ("study", "DirectoryChanged")])
             runs = report["entries"][0]["runs"]
             self.assertEqual([(r["path"], r["complete"], r["files"]) for r in runs],
                              [("study/run01234", False, 0), ("study/run01235", True, 0)])
