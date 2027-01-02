@@ -71,7 +71,14 @@ def publish(document: object, history_dir: Path) -> dict:
                          if event.get("kind") == "human_approval"
                          and event.get("candidate_digest") == event_base["candidate_digest"]
                          and event.get("decision") in {"approve", "reject"}]
-            if not decisions or decisions[-1] != "approve":
+            # Only machine-checked DSTs may proceed without a human decision.
+            if component == "dst":
+                tags = ("TPCHitBcOut", "TPCHelix", "TPCTracking", "KpScattering", "PidSample", "TPCHelixHTOF")
+                target = Path(checked["formal_root_path"])
+                if (target.name not in {f"run{run:05d}_{tag}.root" for tag in tags}
+                        or document.get("data_link_path") != str(Path(config.DATA_DIR) / target.name)):
+                    raise PromotionError("DST destination does not match a canonical DST output")
+            if (not decisions and component != "dst") or (decisions and decisions[-1] != "approve"):
                 raise PromotionError("no human approval remains valid for this candidate digest")
             root = Path(checked["formal_root_path"])
             alias = Path(document.get("data_link_path", _alias_for(root, Path(config.DATA_DIR))))

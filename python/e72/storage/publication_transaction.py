@@ -235,6 +235,10 @@ def publish_single(document: dict, history_dir: Path, *, failpoint=None) -> dict
     if alias.is_symlink():
         previous = Path(os.readlink(alias))
         previous = previous if previous.is_absolute() else alias.parent / previous
+        if previous.is_symlink() or not previous.is_file():
+            raise PromotionError("existing DATA_DIR alias is broken or indirect")
+        if document.get("component") == "dst" and previous.name != root.name:
+            raise PromotionError("existing DATA_DIR alias targets a different DST")
         if (previous.resolve(strict=False).parent != root.parent.resolve(strict=False)
                 or not previous.name.startswith(f"run{run:05d}_")):
             raise PromotionError("existing DATA_DIR alias escapes the formal run directory")

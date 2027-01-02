@@ -66,6 +66,53 @@ class ApprovalGuardTests(unittest.TestCase):
             "reviewer": "fixture-reviewer", "decision_record": "fixture decision",
             "candidate_digest": promotion.evidence_digest(document)})
 
+    def dst_document(self):
+        doc = self.document()
+        doc["component"] = "dst"
+        doc["dependencies"]["component_nodes"] = {"dst": ["target"]}
+        name = "run12345_TPCHelix.root"
+        doc["formal_root_path"] = str(self.decode / "run12345" / name)
+        doc["data_link_path"] = str(self.data / name)
+        return doc
+
+    def test_machine_checked_dst_without_human_decision(self):
+        doc = self.dst_document()
+        with patch.object(publisher, "_root_healthy", return_value=True):
+            publisher.publish(doc, self.history)
+        self.assertEqual(Path(doc["data_link_path"]).read_bytes(), self.root.read_bytes())
+
+    def test_dst_rejects_failed_checks_rejection_and_wrong_destination(self):
+        for reason in ("machine", "alias", "reject"):
+            doc = self.dst_document()
+            if reason == "machine":
+                doc["candidate"]["machine_check"] = False
+            elif reason == "alias":
+                doc["data_link_path"] = str(self.data / "run12345_TPC.root")
+            else:
+                self.decision(doc, "reject")
+            with self.subTest(reason=reason), patch.object(publisher, "_root_healthy", return_value=True):
+                with self.assertRaises(promotion.PromotionError):
+                    publisher.publish(doc, self.history)
+                self.assertFalse(Path(doc["formal_root_path"]).exists())
+                self.assertFalse(Path(doc["data_link_path"]).is_symlink())
+
+    def test_dst_keeps_broken_or_misdirected_alias(self):
+        doc = self.dst_document()
+        root = Path(doc["formal_root_path"])
+        alias = Path(doc["data_link_path"])
+        other = root.with_name("run12345_PidSample.root")
+        other.write_bytes(b"existing other DST")
+        other.chmod(0o640)
+        for target, reason in ((root, "broken"), (other, "different DST")):
+            with self.subTest(target=target), patch.object(publisher, "_root_healthy", return_value=True):
+                alias.symlink_to(target)
+                with self.assertRaisesRegex(promotion.PromotionError, reason):
+                    publisher.publish(doc, self.history)
+                self.assertEqual(os.readlink(alias), str(target))
+                self.assertFalse(root.exists())
+                self.assertEqual(other.read_bytes(), b"existing other DST")
+                alias.unlink()
+
     def test_later_rejection_invalidates_prior_approval(self):
         document = self.document()
         self.decision(document, "approve")
