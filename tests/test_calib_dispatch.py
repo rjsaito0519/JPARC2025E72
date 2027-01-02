@@ -1022,6 +1022,13 @@ p.write_text(json.dumps(st) + '\\n')
         self.assertEqual(state["status"], "awaiting_final_approval")
         self.assertNotIn("approval", state)
         self.assertEqual(state["last_approval_event"], event)
+        revoked = self.dispatch_extra("revoke", "--subject-sha", event["subject_sha"])
+        self.assertEqual(revoked.returncode, 0, revoked.stdout + revoked.stderr)
+        after = self.read_primary_state()
+        for key in ("status", "steps", "finished", "index", "session"):
+            self.assertEqual(after.get(key), state.get(key))
+        self.assertEqual(after["last_approval_event"]["event"], "revoke")
+        self.assertEqual(after["last_approval_event"]["revoked_event_id"], event["event_id"])
 
     def test_dispatch_replays_missing_approval_and_revoke_once(self):
         self.run_to_awaiting('pass\n', steps=self.SEQ_STEPS)

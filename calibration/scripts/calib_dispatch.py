@@ -631,12 +631,12 @@ def step_cmd(name, opts, cfg, dry_run):
 
 
 #_____________________________________________________________________________
-def write_state(run, payload, *, lane=None, completing=False):
+def write_state(run, payload, *, lane=None, completing=False, decision=False):
     path = state_path(run, lane=lane)
     path.parent.mkdir(parents=True, exist_ok=True)
     from common.lib import calib_recovery
     with locked_path(path):
-        if completing or payload.get("status") in ("running", "stopped"):
+        if not decision and (completing or payload.get("status") in ("running", "stopped")):
             # Fresh step payloads do not include the preceding decision. Never copy
             # approval status or QA inputs into the new scratch generation.
             previous = read_state_file(path) if path.is_file() else None
@@ -647,7 +647,7 @@ def write_state(run, payload, *, lane=None, completing=False):
             )
             if isinstance(previous, dict) and previous.get("status") in sources:
                 event = previous.get("last_approval_event")
-                if isinstance(event, dict) and event.get("event") == "approve":
+                if isinstance(event, dict) and event.get("event") in ("approve", "revoke"):
                     payload["last_approval_event"] = event
         write_json(path, calib_recovery.stamp_state(path, payload))
     return path
@@ -1883,6 +1883,17 @@ def sync_coordinator_completion(run):
 
 
 #_____________________________________________________________________________
+def _prior_review_matches(state, lane, expected):
+    if not expected or not isinstance(state, dict) or not lane:
+        return False
+    if state.get("status") not in ("running", "stopped", calib_approval.STATUS_AWAITING):
+        return False
+    row = state.get("last_approval_event")
+    return (isinstance(row, dict) and row.get("event") == "approve"
+            and row.get("lane") == lane and bool(row.get("event_id"))
+            and row.get("subject_sha") == expected)
+
+
 def _resolve_revocation(run, expected_subject_sha=None):
     """Match the saved decision even if the original QA files are offline."""
     if expected_subject_sha is None:
@@ -1894,6 +1905,9 @@ def _resolve_revocation(run, expected_subject_sha=None):
     rows.extend((path.parent.name, read_state_file(path)) for path in iter_lane_state_paths(run))
     matches = []
     for lane, state in rows:
+        if _prior_review_matches(state, lane, expected):
+            matches.append((state, lane))
+            continue
         if not isinstance(state, dict) or state.get("status") != calib_approval.STATUS_APPROVED:
             continue
         saved = state.get("approval")
@@ -1911,7 +1925,7 @@ def _persist_decision(run, state, lane, event):
 
     row = dict(event, event_id=uuid.uuid4().hex, at=state["updated_at"], lane=lane or None)
     state["last_approval_event"] = row
-    write_state(run, state, lane=lane)
+    write_state(run, state, lane=lane, decision=True)
     calib_approval.append_approval_journal(run, row)
 
 
@@ -2135,6 +2149,17 @@ def do_revoke(cfg, reason, expected_subject_sha=None):
 #_____________________________________________________________________________
 def _do_revoke_locked(cfg, st, state_lane, expected_subject_sha, reason):
     reason = (reason or "manual revoke").strip() or "manual revoke"
+    expected = str(expected_subject_sha or "").strip()
+    if _prior_review_matches(st, state_lane, expected):
+        # Retire only the previously reviewed generation, leaving this run in progress.
+        previous = st["last_approval_event"]
+        st["updated_at"] = utc_now()
+        _persist_decision(cfg["run"], st, state_lane, {
+            "event": "revoke", "subject_sha": expected, "reason": reason,
+            "revoked_event_id": previous["event_id"], "suffix": previous.get("suffix"),
+        })
+        runner.info(f"run{cfg['run']:05d}: prior approval revoked ({reason})")
+        sys.exit(runner.EXIT_OK)
     if st is None:
         if expected_subject_sha:
             runner.fail(
