@@ -418,6 +418,16 @@ class BuildSubjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not representative"):
             calib_approval.build_subject(1, st)
 
+    def test_matching_digest_does_not_hide_changed_saved_subject(self):
+        current = {"families": ["d5"], "suffix": "K", "decodes": [{"token": "original"}]}
+        pinned = calib_approval.subject_sha(current)
+        matches = calib_approval.approval_subject_matches
+        self.assertTrue(matches({"subject_sha": pinned}, current))
+        self.assertTrue(matches({"subject_sha": pinned, "subject": dict(current)}, current))
+        for saved in (None, [], dict(current, suffix="Pi"), dict(current, decodes=[])):
+            with self.subTest(saved=saved):
+                self.assertFalse(matches({"subject_sha": pinned, "subject": saved}, current))
+
     def test_legacy_d5_approval_requires_verified_subject_body(self):
         current = {"families": ["d5"], "params": [{"key": "DCGEO", "sha": "current"}]}
         legacy = dict(

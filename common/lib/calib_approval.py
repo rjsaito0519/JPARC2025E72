@@ -1400,11 +1400,14 @@ def approval_subject_matches(
     pinned = str(approval.get("subject_sha") or "")
     if not pinned:
         return False
-    if pinned == subject_sha(current_subject):
-        return True
-    saved = approval.get("subject")
+    if "subject" not in approval:
+        # Digest-only legacy records cannot use scope normalization.
+        return pinned == subject_sha(current_subject)
+    saved = approval["subject"]
     if not isinstance(saved, dict) or subject_sha(saved) != pinned:
         return False
+    if pinned == subject_sha(current_subject):
+        return True
     return (_approval_comparison_subject(saved) == _approval_comparison_subject(current_subject)
             or _d5_scope_equivalent_subjects(saved, current_subject))
 
