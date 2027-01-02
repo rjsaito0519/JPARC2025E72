@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Read-only E72 dependency impact report."""
+from pathlib import Path
+import sys
+
+repo = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(repo / "python"))
+from e72.provenance.dependencies import main
+
+raise SystemExit(main())
