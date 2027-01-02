@@ -1,0 +1,210 @@
+"""Crash-recoverable atomic publication of a same-run DC triplet."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+
+from common.lib import config
+from .promotion import PromotionError
+
+_COMPONENTS = ("bcin", "bcout", "d5")
+
+
+def _digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".pending", dir=path.parent)
+    temp = Path(raw)
+    try:
+        os.fchmod(fd, 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            fd = -1
+            json.dump(value, stream, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+        _fsync_dir(path.parent)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        temp.unlink(missing_ok=True)
+
+
+def _atomic_link(target: Path, current: Path) -> None:
+    current.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    temp = current.parent / f".{current.name}.{os.getpid()}.pending"
+    try:
+        temp.symlink_to(target)
+        os.replace(temp, current)
+        _fsync_dir(current.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _safe_current(current: Path) -> Path | None:
+    if not current.is_symlink():
+        if current.exists():
+            raise PromotionError("current publication path is an existing regular file")
+        return None
+    target = Path(os.readlink(current))
+    target = target if target.is_absolute() else current.parent / target
+    run_name = current.name.split("_", 1)[0]
+    allowed = Path(config.DECODE_DIR).absolute() / run_name / ".e72-publications"
+    if target.parent != allowed and (target.parent.parent != allowed or target.parent.name != ".e72-publications"):
+        raise PromotionError("current publication link escapes the configured immutable generations")
+    if not target.is_dir() or target.is_symlink():
+        raise PromotionError("current publication link is unsafe or incomplete")
+    return target
+
+
+def _validate_group(document: object) -> tuple[int, str, dict[str, dict]]:
+    if not isinstance(document, dict) or document.get("component") not in _COMPONENTS:
+        raise PromotionError("group publication requires a BcIn/BcOut/D5 component")
+    identity = document.get("candidate")
+    if not isinstance(identity, dict):
+        raise PromotionError("candidate identity is required")
+    run, particle, generation = identity.get("run"), identity.get("particle"), identity.get("generation")
+    members = document.get("dc_group")
+    if not isinstance(members, list) or len(members) != 3:
+        raise PromotionError("exactly three DC group members are required")
+    by_component = {item.get("component"): item for item in members if isinstance(item, dict)}
+    if set(by_component) != set(_COMPONENTS):
+        raise PromotionError("DC group must contain exactly BcIn, BcOut and D5")
+    for component, item in by_component.items():
+        if (item.get("run"), item.get("particle"), item.get("generation")) != (run, particle, generation):
+            raise PromotionError("DC group members must have the same run, particle and generation")
+        if not isinstance(item.get("qa"), dict) or item["qa"].get("passed") is not True:
+            raise PromotionError(f"{component} QA must pass")
+        path = item.get("root_path")
+        expected = item.get("root_sha256")
+        if not isinstance(path, str) or not isinstance(expected, str) or len(expected) != 64:
+            raise PromotionError(f"{component} ROOT path and SHA-256 are required")
+        source = Path(path)
+        scratch = Path(config.SCRATCH_DIR).absolute() / f"run{run:05d}" / generation
+        if not source.is_absolute() or source.parent != scratch or source.is_symlink() or not source.is_file():
+            raise PromotionError(f"{component} candidate is outside its immutable generation")
+        if _digest(source) != expected:
+            raise PromotionError(f"{component} candidate digest mismatch")
+        artifacts = item.get("artifacts")
+        if not isinstance(artifacts, dict) or set(artifacts) != {"conf", "yaml"}:
+            raise PromotionError(f"{component} requires exact conf and YAML artifact bindings")
+        for kind in ("conf", "yaml"):
+            binding = artifacts[kind]
+            if not isinstance(binding, dict) or not isinstance(binding.get("path"), str) or not isinstance(binding.get("sha256"), str):
+                raise PromotionError(f"{component} {kind} artifact binding is incomplete")
+            artifact = Path(binding["path"])
+            if not artifact.is_absolute() or artifact.is_symlink() or not artifact.is_file() or _digest(artifact) != binding["sha256"]:
+                raise PromotionError(f"{component} {kind} artifact digest mismatch")
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    return run, hashlib.sha256(payload).hexdigest(), by_component
+
+
+def publish_group(document: object, history_dir: Path, *, failpoint=None) -> dict:
+    """Stage an immutable triplet then switch one current symlink; retries recover by digest."""
+    run, transaction, members = _validate_group(document)
+    base = Path(config.DECODE_DIR).absolute() / f"run{run:05d}"
+    base.mkdir(mode=0o750, parents=True, exist_ok=True)
+    generation = base / ".e72-publications" / transaction
+    current = Path(document.get("current_path", Path(config.DATA_DIR).absolute() / f"run{run:05d}_DC.current"))
+    expected_current = Path(config.DATA_DIR).absolute() / f"run{run:05d}_DC.current"
+    if not current.is_absolute() or current != expected_current:
+        raise PromotionError("current_path must be the single configured run DC current link")
+    journal = Path(history_dir).absolute() / "transactions" / f"{transaction}.json"
+    old_target = _safe_current(current)
+    already_current = old_target == generation
+    generation.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    stage = None
+    switched = False
+    try:
+        if generation.exists():
+            if generation.is_symlink() or not generation.is_dir():
+                raise PromotionError("immutable generation path is occupied unsafely")
+            manifest_path = generation / "manifest.json"
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise PromotionError("existing immutable generation has no valid manifest") from exc
+            expected_members = {c: members[c]["root_sha256"] for c in _COMPONENTS}
+            if manifest != {"transaction": transaction, "run": run, "members": expected_members}:
+                raise PromotionError("existing immutable generation does not match this transaction")
+            for component in _COMPONENTS:
+                for name, expected in [(f"{component}.root", members[component]["root_sha256"]),
+                                       (f"{component}.conf", members[component]["artifacts"]["conf"]["sha256"]),
+                                       (f"{component}.yaml", members[component]["artifacts"]["yaml"]["sha256"])]:
+                    artifact = generation / name
+                    if artifact.is_symlink() or not artifact.is_file() or _digest(artifact) != expected:
+                        raise PromotionError(f"immutable generation artifact failed verification: {name}")
+        else:
+            stage = generation.parent / f".{transaction}.{os.getpid()}.pending"
+            stage.mkdir(mode=0o750)
+            for component in _COMPONENTS:
+                item = members[component]
+                for name, source, expected in [
+                    (f"{component}.root", Path(item["root_path"]), item["root_sha256"]),
+                    (f"{component}.conf", Path(item["artifacts"]["conf"]["path"]), item["artifacts"]["conf"]["sha256"]),
+                    (f"{component}.yaml", Path(item["artifacts"]["yaml"]["path"]), item["artifacts"]["yaml"]["sha256"]),
+                ]:
+                    dest = stage / name
+                    with source.open("rb") as src, dest.open("xb") as dst:
+                        os.fchmod(dst.fileno(), 0o640)
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    if _digest(dest) != expected:
+                        raise PromotionError(f"staged artifact digest mismatch: {name}")
+                if failpoint:
+                    failpoint(f"staged_{component}")
+            _atomic_json(stage / "manifest.json", {"transaction": transaction, "run": run, "members": {c: members[c]["root_sha256"] for c in _COMPONENTS}})
+            os.replace(stage, generation)
+            stage = None
+            _fsync_dir(generation.parent)
+        if already_current:
+            _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "generation": str(generation), "previous": str(old_target) if old_target else None})
+            return {"published": True, "recovered": True, "current_path": str(current), "generation": str(generation), "transaction": transaction}
+        _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "prepared", "generation": str(generation), "previous": str(old_target) if old_target else None})
+        if failpoint:
+            failpoint("prepared")
+        # Mark the switch as pending before the operation: _atomic_link can
+        # replace the symlink successfully and then fail while syncing its parent.
+        switched = True
+        _atomic_link(generation, current)
+        if failpoint:
+            failpoint("switched")
+        _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "committed", "generation": str(generation), "previous": str(old_target) if old_target else None})
+        if failpoint:
+            failpoint("committed")
+        return {"published": True, "recovered": False, "current_path": str(current), "generation": str(generation), "transaction": transaction}
+    except BaseException:
+        if switched:
+            if old_target is None:
+                current.unlink(missing_ok=True)
+                _fsync_dir(current.parent)
+            else:
+                _atomic_link(old_target, current)
+            _atomic_json(journal, {"transaction": transaction, "run": run, "phase": "rolled_back",
+                                   "generation": str(generation), "previous": str(old_target) if old_target else None})
+        raise
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)

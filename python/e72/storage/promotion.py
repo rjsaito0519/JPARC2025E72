@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,11 @@ import stat
 from common.lib import config
 from ..decode.coverage import CoverageError, check_coverage
 from ..provenance.dependencies import evaluate
+
+
+def evidence_digest(document: object) -> str:
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class PromotionError(ValueError):
@@ -66,14 +72,15 @@ def _scratch_candidate(value: object, run: int, generation: str) -> Path:
     return path
 
 
-def _formal_destination(value: object, run: int) -> Path:
+def _formal_destination(value: object, run: int, *, allow_existing: bool = False) -> Path:
     _need(isinstance(value, str) and value != "", "formal_root_path is required")
     root = Path(config.DECODE_DIR).absolute()
     path = Path(value)
     _need(path.is_absolute() and path.parent == root / f"run{run:05d}", "formal destination must be directly under configured DECODE_DIR/runXXXXX")
     _need(path.suffix.lower() == ".root", "formal_root_path must be a ROOT path")
     _no_symlink_path(path, root)
-    _need(not path.exists(), "formal ROOT destination already exists")
+    if path.exists() or path.is_symlink():
+        _need(allow_existing and path.is_file() and not path.is_symlink(), "formal ROOT destination already exists or is unsafe")
     return path
 
 
@@ -92,8 +99,8 @@ def _dependency_check(document: object, component: str) -> dict:
     return {"nodes": nodes, "impact": result["impact"], "formally_usable": True}
 
 
-def check_promotion(document: object) -> dict:
-    """Return dry-run eligibility only; never writes or promotes a ROOT file."""
+def check_promotion(document: object, *, for_publish: bool = False) -> dict:
+    """Validate promotion evidence; publication mode permits a safe current target."""
     _need(isinstance(document, dict), "top-level JSON value must be an object")
     _need(document.get("schema") == 1, "schema must be 1")
     _need(document.get("dry_run") is True, "dry_run must be true")
@@ -124,24 +131,48 @@ def check_promotion(document: object) -> dict:
     _need(coverage["evidence_consistent"] is True and adopted_coverage["evidence_consistent"] is True, "candidate or adopted coverage evidence is inconsistent")
     _need(coverage == adopted_coverage, "candidate and adopted coverage evidence differ")
     candidate_root = _scratch_candidate(candidate.get("root_path"), ci["run"], ci["generation"])
-    formal_path = _formal_destination(document.get("formal_root_path"), ci["run"])
+    formal_path = _formal_destination(document.get("formal_root_path"), ci["run"], allow_existing=for_publish)
     dependencies = _dependency_check(document.get("dependencies"), component)
     return {"schema": 1, "read_only": True, "eligible": True, "published": False,
             "component": component, "identity": ci, "candidate_root": str(candidate_root),
             "formal_root_path": str(formal_path), "coverage": coverage,
             "dependencies": dependencies, "approval_checked": component in {"hodo", "beam_tracking"},
-            "formal_root_written": False}
+            "formal_root_written": False, "candidate_digest": evidence_digest(document)}
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Check E72 scratch ROOT promotion eligibility (read only)")
+    parser = argparse.ArgumentParser(description="Check eligibility, record a decision, or publish an approved E72 generation")
     parser.add_argument("evidence", type=Path, help="promotion evidence JSON")
-    parser.add_argument("--dry-run", action="store_true", required=True, help="required; never writes or promotes files")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--dry-run", action="store_true", help="check eligibility without writing")
+    modes.add_argument("--publish", action="store_true", help="recheck under lock and publish")
+    modes.add_argument("--record-approval", choices=("approve", "reject"), help="record an explicit human decision")
+    parser.add_argument("--history-dir", type=Path, help="owner-managed append-only provenance directory")
+    parser.add_argument("--reviewer", help="human reviewer identifier for an approval decision")
+    parser.add_argument("--decision-record", help="reference to the human decision record")
     args = parser.parse_args(argv)
     try:
-        result = check_promotion(json.loads(args.evidence.read_text(encoding="utf-8")))
-    except (OSError, UnicodeError, json.JSONDecodeError, CoverageError, PromotionError) as exc:
-        print(json.dumps({"schema": 1, "read_only": True, "eligible": False, "published": False, "error": str(exc)}, ensure_ascii=False))
+        document = json.loads(args.evidence.read_text(encoding="utf-8"))
+        if args.record_approval:
+            if not args.history_dir or not args.reviewer or not args.decision_record:
+                parser.error("--record-approval requires --history-dir, --reviewer, and --decision-record")
+            checked = check_promotion(document)
+            from ..provenance.history import append_event
+            path = append_event(args.history_dir, {"kind": "human_approval", "decision": args.record_approval,
+                "reviewer": args.reviewer, "decision_record": args.decision_record,
+                "candidate_digest": checked["candidate_digest"], "run": checked["identity"]["run"],
+                "component": checked["component"]})
+            result = {"approval_recorded": True, "path": str(path), "decision": args.record_approval,
+                      "candidate_digest": checked["candidate_digest"]}
+        elif args.publish:
+            if not args.history_dir:
+                parser.error("--publish requires --history-dir")
+            from .publisher import publish
+            result = publish(document, args.history_dir)
+        else:
+            result = check_promotion(document)
+    except (OSError, UnicodeError, json.JSONDecodeError, CoverageError, PromotionError, ValueError) as exc:
+        print(json.dumps({"schema": 1, "read_only": False, "eligible": False, "published": False, "error": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0

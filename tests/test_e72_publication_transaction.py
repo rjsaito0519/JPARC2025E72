@@ -1,0 +1,119 @@
+"""Non-sensitive fixture tests for atomic DC triplet publication and recovery."""
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from python.e72.storage import publication_transaction as tx, promotion, publisher
+from python.e72.storage.promotion import PromotionError
+from python.e72.provenance.history import append_event
+
+
+class PublicationTransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.base.chmod(0o750)
+        self.scratch, self.decode, self.data, self.history = [self.base / n for n in ("scratch", "decode", "data", "history")]
+        self.run_dir = self.scratch / "run12345" / "g1"
+        self.run_dir.mkdir(parents=True, mode=0o750)
+        for d in (self.decode, self.data, self.history):
+            d.mkdir(mode=0o750)
+        self.config = patch.multiple(tx.config, SCRATCH_DIR=self.scratch, DECODE_DIR=self.decode, DATA_DIR=self.data)
+        self.config.start()
+        self.addCleanup(self.config.stop)
+        self.doc = {"component": "bcin", "candidate": {"run": 12345, "particle": "pi-", "generation": "g1"}, "dc_group": []}
+        for comp, body in (("bcin", b"in fixture"), ("bcout", b"out fixture"), ("d5", b"d5 fixture")):
+            path = self.run_dir / f"{comp}.root"
+            path.write_bytes(body)
+            path.chmod(0o640)
+            conf = self.run_dir / f"{comp}.conf"
+            yaml = self.run_dir / f"{comp}.yaml"
+            conf.write_text(f"fixture {comp} conf\n", encoding="utf-8")
+            yaml.write_text(f"fixture {comp} yaml\n", encoding="utf-8")
+            conf.chmod(0o640)
+            yaml.chmod(0o640)
+            self.doc["dc_group"].append({"component": comp, "run": 12345, "particle": "pi-", "generation": "g1", "qa": {"passed": True}, "root_path": str(path), "root_sha256": hashlib.sha256(body).hexdigest(), "artifacts": {"conf": {"path": str(conf), "sha256": hashlib.sha256(conf.read_bytes()).hexdigest()}, "yaml": {"path": str(yaml), "sha256": hashlib.sha256(yaml.read_bytes()).hexdigest()}}})
+
+    def test_one_current_switch_and_idempotent_retry(self):
+        result = tx.publish_group(self.doc, self.history)
+        current = self.data / "run12345_DC.current"
+        self.assertEqual(Path(result["generation"]), Path(os.readlink(current)))
+        self.assertEqual({"bcin.root", "bcout.root", "d5.root", "manifest.json", "bcin.conf", "bcout.conf", "d5.conf", "bcin.yaml", "bcout.yaml", "d5.yaml"}, {p.name for p in Path(result["generation"]).iterdir()})
+        self.assertEqual(0o640, (Path(result["generation"]) / "bcin.root").stat().st_mode & 0o777)
+        retry = tx.publish_group(self.doc, self.history)
+        self.assertTrue(retry["recovered"])
+        self.assertEqual(result["transaction"], retry["transaction"])
+
+    def test_pre_switch_failure_keeps_old_current(self):
+        old = self.decode / "run12345" / ".e72-publications" / "old-generation"
+        old.mkdir(mode=0o750, parents=True)
+        current = self.data / "run12345_DC.current"
+        current.symlink_to(old)
+        def fail(point):
+            if point == "staged_bcout":
+                raise OSError("fixture failure")
+        with self.assertRaises(OSError):
+            tx.publish_group(self.doc, self.history, failpoint=fail)
+        self.assertEqual(old, Path(os.readlink(current)))
+
+    def test_retry_reuses_prepared_generation_after_interruption(self):
+        def interrupt(point):
+            if point == "prepared":
+                raise RuntimeError("fixture interruption")
+        with self.assertRaises(RuntimeError):
+            tx.publish_group(self.doc, self.history, failpoint=interrupt)
+        generation = next((self.decode / "run12345" / ".e72-publications").iterdir())
+        inode = (generation / "bcin.root").stat().st_ino
+        result = tx.publish_group(self.doc, self.history)
+        self.assertTrue(result["published"])
+        self.assertEqual(inode, (generation / "bcin.root").stat().st_ino)
+        self.assertEqual(generation, Path(os.readlink(self.data / "run12345_DC.current")))
+
+    def test_failure_after_current_switch_rolls_back(self):
+        old = self.decode / "run12345" / ".e72-publications" / "old-generation"
+        old.mkdir(mode=0o750, parents=True)
+        current = self.data / "run12345_DC.current"
+        current.symlink_to(old)
+        def fail(point):
+            if point == "switched":
+                raise OSError("fixture failure after switch")
+        with self.assertRaises(OSError):
+            tx.publish_group(self.doc, self.history, failpoint=fail)
+        self.assertEqual(old, Path(os.readlink(current)))
+
+    def test_publisher_routes_beam_cli_contract_to_one_current(self):
+        member = self.doc["dc_group"][0]
+        record = {"run": 12345, "particle": "pi-", "generation": "g1", "input_sha256": "a" * 64,
+                  "conf_sha256": "b" * 64, "param_sha256": "c" * 64, "binary_sha256": "d" * 64,
+                  "root_path": member["root_path"], "root_sha256": member["root_sha256"], "qa": {"passed": True},
+                  "machine_check": True, "coverage": {"expected": 1, "segments": [{"skip": 0, "max_loop": 1,
+                  "processed": 1, "saved": 1, "split_ok": True}], "merge": {"ok": True},
+                  "root": {"checked": True, "healthy": True}}}
+        document = {"schema": 1, "dry_run": True, "component": "bcin", "candidate": record,
+                    "adopted": dict(record), "dc_group": self.doc["dc_group"],
+                    "formal_root_path": str(self.decode / "run12345" / "result.root"),
+                    "dependencies": {"nodes": {"target": {"depends_on": []}}, "changes": [],
+                                     "decisions": {}, "component_nodes": {"bcin": ["target"]}}}
+        digest = promotion.evidence_digest(document)
+        append_event(self.history, {"kind": "human_approval", "decision": "approve", "candidate_digest": digest})
+        with patch.object(publisher, "_root_healthy", return_value=True):
+            result = publisher.publish(document, self.history)
+        self.assertTrue(result["published"])
+        self.assertTrue((self.data / "run12345_DC.current").is_symlink())
+
+    def test_group_identity_and_member_digest_are_enforced(self):
+        self.doc["dc_group"][2]["particle"] = "K-"
+        with self.assertRaises(PromotionError):
+            tx.publish_group(self.doc, self.history)
+        self.doc["dc_group"][2]["particle"] = "pi-"
+        self.doc["dc_group"][1]["root_sha256"] = "0" * 64
+        with self.assertRaises(PromotionError):
+            tx.publish_group(self.doc, self.history)
+
+
+if __name__ == "__main__":
+    unittest.main()

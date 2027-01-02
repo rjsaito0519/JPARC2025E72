@@ -1,0 +1,93 @@
+"""Fixture-only fault injection for DC publication and crash recovery."""
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests import test_e72_publication_transaction as publication_fixtures
+from python.e72.storage import publication_transaction as tx
+
+
+class PublishFaultTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = publication_fixtures.PublicationTransactionTests("runTest")
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.current = self.fixture.data / "run12345_DC.current"
+
+    def test_initial_current_fsync_failure_cleans_alias_and_retry_succeeds(self):
+        directory = self.fixture.data.stat()
+        real_fsync = tx.os.fsync
+        failed = False
+
+        def fail_once_after_alias_replace(fd):
+            nonlocal failed
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (directory.st_dev, directory.st_ino) and not failed:
+                failed = True
+                raise OSError("fixture current directory fsync failure")
+            return real_fsync(fd)
+
+        with patch.object(tx.os, "fsync", side_effect=fail_once_after_alias_replace):
+            with self.assertRaises(OSError):
+                tx.publish_group(self.fixture.doc, self.fixture.history)
+            self.assertFalse(self.current.is_symlink(), "failed first publish must remove its new current alias")
+            generations = list((self.fixture.decode / "run12345" / ".e72-publications").iterdir())
+            self.assertEqual(1, len(generations), "immutable generation should remain available for retry")
+            result = tx.publish_group(self.fixture.doc, self.fixture.history)
+
+        self.assertTrue(failed, "current directory fsync fault must be injected")
+        self.assertTrue(result["published"])
+        self.assertEqual(Path(result["generation"]), Path(os.readlink(self.current)))
+
+    def test_current_fsync_failure_preserves_old_generation(self):
+        old = self.fixture.decode / "run12345" / ".e72-publications" / "old-generation"
+        old.mkdir(mode=0o750, parents=True)
+        self.current.symlink_to(old)
+        directory = self.fixture.data.stat()
+        real_fsync = tx.os.fsync
+        failed = False
+
+        def fail_once_after_replace(fd):
+            nonlocal failed
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (directory.st_dev, directory.st_ino) and not failed:
+                failed = True
+                raise OSError("fixture current directory fsync failure")
+            return real_fsync(fd)
+
+        with patch.object(tx.os, "fsync", side_effect=fail_once_after_replace):
+            with self.assertRaises(OSError):
+                tx.publish_group(self.fixture.doc, self.fixture.history)
+
+        self.assertTrue(failed, "current directory fsync fault must be injected")
+        self.assertEqual(old, Path(os.readlink(self.current)))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX process semantics")
+    def test_killed_after_current_switch_is_recovered_on_retry(self):
+        real_link = tx._atomic_link
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def link_then_exit(target, current):
+                    real_link(target, current)
+                    os._exit(79)
+                tx._atomic_link = link_then_exit
+                tx.publish_group(self.fixture.doc, self.fixture.history)
+            except BaseException:
+                os._exit(80)
+            os._exit(81)
+
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(79, os.waitstatus_to_exitcode(status), "child should stop after durable current switch")
+        first_target = Path(os.readlink(self.current))
+        result = tx.publish_group(self.fixture.doc, self.fixture.history)
+        self.assertTrue(result["recovered"])
+        self.assertEqual(first_target, Path(os.readlink(self.current)))
+
+
+if __name__ == "__main__":
+    unittest.main()

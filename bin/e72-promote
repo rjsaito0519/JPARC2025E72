@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only E72 scratch ROOT promotion eligibility checker."""
+"""Check or publish an E72 ROOT candidate using explicit promotion mode."""
 from pathlib import Path
 import sys
 
